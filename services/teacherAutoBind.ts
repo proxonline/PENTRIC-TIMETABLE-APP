@@ -1,4 +1,4 @@
-import { ALL_CLASSES, ALL_SUBJECTS, PARALLEL_SUBJECTS } from '../constants';
+import { ALL_CLASSES, ALL_SUBJECTS } from '../constants';
 import { Class, Subject, Teacher, TimetableCell, TimetableGrid } from '../types';
 import { isSubjectEligibleForClass, isTeacherQualifiedForSubject } from './curriculum_eligibility';
 
@@ -101,9 +101,10 @@ function extractAssignedTeacherIds(cell: TimetableCell): string[] {
 }
 
 /**
- * Pure, clash-free auto-binder that claims unassigned matching slots (or parallel co-teaching slots)
+ * Pure, clash-free auto-binder that claims unassigned matching slots
  * on an already-published or draft timetable grid when a teacher signs up, gets approved, or logs in,
  * without regenerating a new timetable batch.
+ * Strictly enforces zero Interclash and zero Extraclash (never assigns 2+ teachers to one class slot).
  */
 export function bindTeacherToTimetableGrid(params: {
   teacher: Partial<Teacher> & { id: string; name?: string; approvalStatus?: string; isDisabled?: boolean; status?: string };
@@ -233,11 +234,8 @@ export function bindTeacherToTimetableGrid(params: {
         const existingIds = extractAssignedTeacherIds(cell);
         if (existingIds.includes(teacher.id)) continue;
 
-        const resolvedSubId = resolvedSubject?.id || cell.subjectId;
-        const isParallelSubject = PARALLEL_SUBJECTS.includes(resolvedSubId);
-
-        // Only claim unassigned cells, or parallel split-class subjects that co-assign multiple teachers
-        if (existingIds.length > 0 && !isParallelSubject) continue;
+        // Strict Extraclash Prevention: never assign a 2nd teacher to a class slot that already has a teacher
+        if (existingIds.length > 0) continue;
 
         if (!nextGrid) {
           nextGrid = JSON.parse(JSON.stringify(grid)) as TimetableGrid;
@@ -246,13 +244,10 @@ export function bindTeacherToTimetableGrid(params: {
         const targetCell = nextGrid[classId]?.[d]?.[p];
         if (!targetCell) continue;
 
-        const updatedTeacherIds = Array.from(new Set([...existingIds, teacher.id]));
-        targetCell.teacherIds = updatedTeacherIds;
-        if (isPlaceholderTeacherId(targetCell.teacherId)) {
-          targetCell.teacherId = teacher.id;
-          if (teacher.name) {
-            (targetCell as any).teacherName = teacher.name;
-          }
+        targetCell.teacherIds = [teacher.id];
+        targetCell.teacherId = teacher.id;
+        if (teacher.name) {
+          (targetCell as any).teacherName = teacher.name;
         }
 
         occupiedSlots.add(`${d}:${p}`);

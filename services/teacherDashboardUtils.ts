@@ -1,6 +1,7 @@
 import { ALL_CLASSES, ALL_SUBJECTS, DAYS, PERIODS, TIMETABLE_CONFIG } from '../constants';
-import { Class, Room, Subject, SwapRequest, Teacher, TimetableCell, TimetableGrid } from '../types';
+import { AppSettings, Class, Room, Subject, SwapRequest, Teacher, TimetableCell, TimetableGrid } from '../types';
 import { isSubjectEligibleForClass } from './curriculum_eligibility';
+import { buildBellSchedule } from './bellSchedule';
 
 export interface ResolvedClassRef {
   id: string;
@@ -291,6 +292,7 @@ export function buildTeacherScheduleSummary(params: {
   configuredClasses?: Class[];
   rooms?: Room[];
   currentDate?: Date;
+  settings?: Partial<AppSettings>;
 }): TeacherScheduleSummary {
   const {
     teacher,
@@ -299,7 +301,10 @@ export function buildTeacherScheduleSummary(params: {
     configuredClasses = [],
     rooms = [],
     currentDate = new Date(),
+    settings,
   } = params;
+  const bellPeriods = buildBellSchedule(settings).periods;
+  const maxConsecutiveLimit = settings?.maxConsecutiveTeacherPeriods || 4;
 
   const subjectCatalog = buildSubjectCatalog(configuredSubjects);
   const classCatalog = buildClassCatalog(configuredClasses);
@@ -377,7 +382,7 @@ export function buildTeacherScheduleSummary(params: {
       const className = cell._displayClass || resolveClassDisplayName(classId, configuredClasses);
       const matchedSubject = findSubjectMatch(cell.subjectId, subjectCatalog);
       const roomObj = cell.roomId ? rooms.find(r => r.id === cell.roomId) : undefined;
-      const periodMeta = PERIODS[p];
+      const periodMeta = bellPeriods[p] || PERIODS[p];
 
       todayAgenda.push({
         dayIndex: todayDayIndex,
@@ -408,7 +413,7 @@ export function buildTeacherScheduleSummary(params: {
     freePeriods: Math.max(0, TIMETABLE_CONFIG.INSTRUCTIONAL_SLOTS - totalPeriods),
     dailyBreakdown,
     maxConsecutivePeriods,
-    fatigueWarning: maxConsecutivePeriods > 5,
+    fatigueWarning: maxConsecutivePeriods > maxConsecutiveLimit,
     activeClasses,
     personalGrid: grid ? { MY_SCHEDULE: personalDayGrid } : null,
     todayDayIndex,

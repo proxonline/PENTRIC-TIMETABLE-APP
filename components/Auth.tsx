@@ -3,24 +3,28 @@ import React, { useState, useEffect } from 'react';
 import { storage } from '../services/storage';
 import { Teacher, Availability } from '../types';
 import { User, Lock, Key, ArrowRight, CheckCircle, Copy, AlertCircle, LayoutGrid, Info, ArrowLeft, ShieldCheck, GraduationCap, ChevronRight, Eye, EyeOff, Clock, School, Loader2, Mail, RefreshCw, Sparkles, Check, Calendar, Users } from 'lucide-react';
+import { ThemeToggle } from './ThemeToggle';
 
 interface AuthProps {
   onLogin: (role: 'TEACHER' | 'ADMIN') => void;
   onSelectPublicView?: () => void;
-  onSwitchSchool?: () => void;
 }
 
-export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitchSchool }) => {
+export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
   const [view, setView] = useState<'LOGIN' | 'SIGNUP' | 'RECOVERY' | 'RESET' | 'ABOUT'>('LOGIN');
   const [roleMode, setRoleMode] = useState<'TEACHER' | 'ADMIN'>('TEACHER'); 
   
-  const [formData, setFormData] = useState({ name: '', username: '', email: '', password: '', recoveryCode: '', newPassword: '' });
+  const [formData, setFormData] = useState({ name: '', username: '', email: '', password: '', recoveryCode: '', newPassword: '', confirmNewPassword: '' });
   const [signupStep, setSignupStep] = useState<'DETAILS' | 'VERIFY_CODE'>('DETAILS');
+  const [recoveryMode, setRecoveryMode] = useState<'EMAIL_CODE' | 'ADMIN_KEY'>('EMAIL_CODE');
+  const [recoveryStep, setRecoveryStep] = useState<'REQUEST' | 'VERIFY_CODE'>('REQUEST');
+  const [resetTarget, setResetTarget] = useState<{ accountId: string; role: 'TEACHER' | 'ADMIN'; maskedEmail: string; sender?: string } | null>(null);
   const [verificationCode, setVerificationCode] = useState('');
   const [dispatchSender, setDispatchSender] = useState<string>('');
   const [resendCooldown, setResendCooldown] = useState(0);
   const [isSendingCode, setIsSendingCode] = useState(false);
   const [error, setError] = useState('');
+  const [successNotice, setSuccessNotice] = useState('');
   const [recoveryCodeDisplay, setRecoveryCodeDisplay] = useState<string | null>(null);
   const [pendingVerification, setPendingVerification] = useState<{
     name: string;
@@ -29,7 +33,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
     schoolName: string;
     email?: string;
   } | null>(null);
-  const [recoveringTeacherId, setRecoveringTeacherId] = useState<string | null>(null);
+  const [recoveringAccount, setRecoveringAccount] = useState<{ id: string; role: 'TEACHER' | 'ADMIN' } | null>(null);
   const [copied, setCopied] = useState(false);
   const [showPass, setShowPass] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -125,20 +129,25 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
     };
   }, [pendingVerification, onLogin]);
 
-  const switchView = (newView: typeof view) => {
+  const switchView = (newView: typeof view, preserveIdentifier = false) => {
     setView(newView);
     setError('');
+    if (newView !== 'LOGIN') setSuccessNotice('');
     setSignupStep('DETAILS');
+    setRecoveryMode('EMAIL_CODE');
+    setRecoveryStep('REQUEST');
+    setResetTarget(null);
+    setRecoveringAccount(null);
     setVerificationCode('');
-    setFormData({ name: '', username: '', email: '', password: '', recoveryCode: '', newPassword: '' });
-  };
-
-  const fakeLoad = (cb: () => void) => {
-      setIsLoading(true);
-      setTimeout(() => {
-          setIsLoading(false);
-          cb();
-      }, 800);
+    setFormData(prev => ({
+      name: '',
+      username: preserveIdentifier ? prev.username : '',
+      email: '',
+      password: '',
+      recoveryCode: '',
+      newPassword: '',
+      confirmNewPassword: ''
+    }));
   };
 
   // Step 1: Send 6-Digit Anti-Bot Verification Code to Email
@@ -256,17 +265,37 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
     setError('');
 
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          role: roleMode,
-          username: formData.username.trim(),
-          password: formData.password
-        })
-      });
+      const attemptLogin = () =>
+        fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            role: roleMode,
+            username: formData.username.trim(),
+            password: formData.password
+          })
+        });
 
-      const data = await res.json();
+      let res: Response;
+      try {
+        res = await attemptLogin();
+        if (res.status === 502 || res.status === 503 || res.status === 504) {
+          await new Promise(r => setTimeout(r, 500));
+          res = await attemptLogin();
+        }
+      } catch {
+        await new Promise(r => setTimeout(r, 500));
+        res = await attemptLogin();
+      }
+
+      const rawText = await res.text();
+      let data: any = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error('Invalid authentication server response');
+      }
+
       if (!res.ok) {
         if (data.code === 'USERNAME_NOT_FOUND') {
           setError('Username not found.');
@@ -357,6 +386,77 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
     }
   };
 
+  const handleSendPasswordResetCode = async (isResend = false) => {
+    const identifier = formData.username.trim();
+    if (!identifier) {
+      setError('Please enter your username or registered email address.');
+      return;
+    }
+    setIsSendingCode(true);
+    setError('');
+    try {
+      const res = await fetch('/api/auth/forgot-password/send-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, role: roleMode })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setError(data.error || 'Could not send password reset code.');
+        return;
+      }
+      setResetTarget({
+        accountId: data.accountId,
+        role: data.role,
+        maskedEmail: data.maskedEmail,
+        sender: typeof data.sender === 'string' ? data.sender : undefined
+      });
+      if (!isResend) {
+        setFormData(prev => ({ ...prev, recoveryCode: '' }));
+      }
+      setRecoveryStep('VERIFY_CODE');
+      setResendCooldown(30);
+    } catch {
+      setError('Unable to reach the reset service. Please try again.');
+    } finally {
+      setIsSendingCode(false);
+    }
+  };
+
+  const handleVerifyPasswordResetCode = async () => {
+    const cleanCode = formData.recoveryCode.trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      setError('Please enter the 6-digit code sent to your email.');
+      return;
+    }
+    setIsLoading(true);
+    setError('');
+    try {
+      const res = await fetch('/api/auth/forgot-password/verify-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          identifier: formData.username.trim(),
+          accountId: resetTarget?.accountId,
+          role: resetTarget?.role,
+          code: cleanCode
+        })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setRecoveringAccount({ id: data.accountId, role: data.role });
+        setView('RESET');
+        setError('');
+      } else {
+        setError(data.error || 'Invalid or expired reset code.');
+      }
+    } catch {
+      setError('Unable to contact server. Please try again.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const handleRecovery = async () => {
     const inputIdentifier = formData.username.trim().toLowerCase();
     const inputCode = formData.recoveryCode.trim().toUpperCase();
@@ -374,7 +474,9 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        setRecoveringTeacherId(data.teacherId);
+        const resolvedRole: 'TEACHER' | 'ADMIN' = data.role === 'ADMIN' ? 'ADMIN' : 'TEACHER';
+        const resolvedId = data.teacherId || data.adminId;
+        setRecoveringAccount({ id: resolvedId, role: resolvedRole });
         setView('RESET');
         setError('');
       } else {
@@ -388,27 +490,52 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
   };
 
   const handlePasswordReset = async () => {
-    if (!formData.newPassword || formData.newPassword.length < 6) {
+    const newPass = formData.newPassword.trim();
+    const confirmPass = formData.confirmNewPassword.trim();
+    if (!newPass || newPass.length < 6) {
       setError('Password must be at least 6 characters.');
       return;
     }
-    if (!recoveringTeacherId) return;
+    if (confirmPass && newPass !== confirmPass) {
+      setError('Passwords do not match. Please re-enter carefully.');
+      return;
+    }
     setIsLoading(true);
     setError('');
     try {
-      const res = await fetch('/api/auth/reset-password-recovery', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          teacherId: recoveringTeacherId,
-          recoveryCode: formData.recoveryCode.trim().toUpperCase(),
-          newPassword: formData.newPassword.trim()
-        })
-      });
+      let res: Response;
+      if (recoveryMode === 'EMAIL_CODE' && (resetTarget || recoveringAccount)) {
+        res = await fetch('/api/auth/forgot-password/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            identifier: formData.username.trim(),
+            accountId: resetTarget?.accountId || recoveringAccount?.id,
+            role: resetTarget?.role || recoveringAccount?.role,
+            code: formData.recoveryCode.trim(),
+            newPassword: newPass
+          })
+        });
+      } else {
+        if (!recoveringAccount?.id) {
+          setError('Recovery session missing. Please verify your code again.');
+          setIsLoading(false);
+          return;
+        }
+        res = await fetch('/api/auth/reset-password-recovery', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(recoveringAccount.role === 'ADMIN' ? { adminId: recoveringAccount.id } : { teacherId: recoveringAccount.id }),
+            recoveryCode: formData.recoveryCode.trim().toUpperCase(),
+            newPassword: newPass
+          })
+        });
+      }
       const data = await res.json();
       if (res.ok && data.success) {
-        switchView('LOGIN');
-        setError('');
+        switchView('LOGIN', true);
+        setSuccessNotice('Password updated! You can now sign in with your new password.');
       } else {
         setError(data.error || 'Failed to reset password.');
       }
@@ -427,80 +554,58 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
       }
   };
 
-  const glassBackdrop = (
-    <div className="pointer-events-none absolute inset-0 overflow-hidden bg-gradient-to-br from-[#f6f9ff] via-[#eef3ff] to-[#f4f1ff]">
-      {/* Sculpted Vibrant Color Spheres & Ribbons So White Frosted Glass Visibly Refracts Light */}
-      <div className="absolute -top-24 -left-20 w-[440px] h-[440px] rounded-full bg-gradient-to-br from-sky-400/55 to-blue-500/45 blur-[64px]" />
-      <div className="absolute -bottom-28 -right-16 w-[480px] h-[480px] rounded-full bg-gradient-to-tr from-indigo-500/45 via-violet-400/40 to-fuchsia-300/35 blur-[72px]" />
-      <div className="absolute top-[22%] right-[18%] w-[300px] h-[300px] rounded-full bg-gradient-to-br from-cyan-300/45 to-blue-400/35 blur-[56px]" />
-      <div className="absolute bottom-[18%] left-[24%] w-[260px] h-[260px] rounded-full bg-gradient-to-tr from-blue-300/45 to-emerald-200/40 blur-[56px]" />
-
-      {/* Crisp Hairline Architectural Grid */}
-      <svg className="absolute inset-0 h-full w-full opacity-[0.5]" aria-hidden="true">
-        <defs>
-          <pattern id="pentric-white-glass-grid" width="36" height="36" patternUnits="userSpaceOnUse">
-            <path d="M 36 0 L 0 0 0 36" fill="none" stroke="rgba(100, 116, 139, 0.14)" strokeWidth="1" />
-          </pattern>
-        </defs>
-        <rect width="100%" height="100%" fill="url(#pentric-white-glass-grid)" />
-      </svg>
-
-      {/* Layered Floating Frosted White Glass Accents Framing the Main Card */}
-      <div className="hidden md:block absolute top-10 left-[6%] w-40 h-40 rounded-[2rem] rotate-12 border border-white bg-white/50 backdrop-blur-xl shadow-[0_16px_40px_rgba(37,99,235,0.12),inset_0_1px_1px_rgba(255,255,255,1)]" />
-      <div className="hidden md:block absolute bottom-10 right-[6%] w-44 h-44 rounded-full border border-white bg-white/50 backdrop-blur-xl shadow-[0_16px_40px_rgba(99,102,241,0.12),inset_0_1px_1px_rgba(255,255,255,1)]" />
-    </div>
+  const cleanBackdrop = (
+    <div className="pointer-events-none absolute inset-0 bg-[var(--surface-canvas)] bg-studio-grid transition-colors duration-200" />
   );
 
   // --- COMPONENT: Anti-Imposter Verification Pending State ---
   if (pendingVerification) {
     return (
-      <div className="min-h-screen text-slate-900 flex items-center justify-center p-6 font-teacher-ui relative overflow-hidden">
-        {glassBackdrop}
-        <div className="max-w-md w-full bg-white/75 backdrop-blur-2xl backdrop-saturate-150 rounded-[2rem] shadow-[0_28px_72px_-16px_rgba(37,99,235,0.18),0_10px_30px_-10px_rgba(15,23,42,0.06),inset_0_1.5px_1px_rgba(255,255,255,1)] border border-white ring-1 ring-slate-900/[0.04] p-8 md:p-10 text-center animate-in zoom-in-95 duration-300 relative z-10">
+      <div className="min-h-screen text-slate-900 dark:text-slate-100 flex items-center justify-center p-6 pt-16 sm:pt-6 font-teacher-ui relative overflow-hidden">
+        {cleanBackdrop}
+        <ThemeToggle className="fixed top-4 right-4 z-50" />
+        <div className="max-w-md w-full studio-bento rounded-3xl p-8 md:p-9 text-center relative z-10">
           
-          <div className="w-20 h-20 bg-white/85 text-blue-600 rounded-3xl flex items-center justify-center mx-auto mb-5 shadow-[0_10px_28px_-6px_rgba(37,99,235,0.22),inset_0_1px_1px_rgba(255,255,255,1)] border border-white backdrop-blur-md">
-            <ShieldCheck size={40} />
+          <div className="w-14 h-14 bg-gradient-to-br from-blue-600 to-indigo-600 text-white rounded-2xl flex items-center justify-center mx-auto mb-4 shadow-md shadow-blue-600/20 ring-1 ring-inset ring-white/20">
+            <ShieldCheck size={28} />
           </div>
 
-          <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-blue-50/90 border border-blue-200/80 text-blue-700 text-xs font-bold uppercase tracking-wider mb-4 backdrop-blur-md">
-            <Clock size={13} className="animate-spin text-blue-600" /> Anti-Imposter Verification Required
-          </div>
-
-          <h2 className="text-2xl font-extrabold text-slate-900 mb-2 tracking-tight">Teacher Registration Received</h2>
-          
-          <p className="text-slate-600 text-xs mb-6 leading-relaxed">
-            Welcome, <strong className="text-slate-900 font-bold">{pendingVerification.name}</strong>! To ensure strict security and prevent imposter access for <strong className="text-blue-600 font-bold">{pendingVerification.schoolName}</strong>, your account has been placed under pending approval.
+          <p className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.14em] text-blue-600 dark:text-blue-400 mb-2">
+            <Clock size={12} /> Approval Pending · Faculty Verification
           </p>
 
-          <div className="p-4 bg-white/70 rounded-2xl border border-white ring-1 ring-blue-100 text-left mb-5 space-y-2 backdrop-blur-md shadow-xs">
-            <div className="flex items-center gap-2 text-xs font-bold text-blue-800">
-              <ShieldCheck size={16} className="text-blue-600" /> Alert Dispatched to School Admin
+          <h2 className="text-2xl font-extrabold text-slate-900 dark:text-white mb-2 tracking-tight font-display">Registration Received</h2>
+          
+          <p className="text-slate-600 dark:text-slate-300 text-xs mb-6 leading-relaxed">
+            Welcome, <strong className="text-slate-900 dark:text-white font-bold">{pendingVerification.name}</strong>. To safeguard <strong className="text-blue-600 dark:text-blue-400 font-bold">{pendingVerification.schoolName}</strong>, your faculty account awaits administrator approval before first sign-in.
+          </p>
+
+          <div className="studio-inset p-4 rounded-2xl text-left mb-4 space-y-1.5">
+            <div className="flex items-center gap-2 text-xs font-bold text-blue-700 dark:text-blue-300">
+              <ShieldCheck size={14} className="text-blue-600 dark:text-blue-400" /> Alert Sent to School Admin
             </div>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              A message has been sent to your school administrator telling them to approve that you are an official teacher of the school and not an imposter. Once confirmed, you can log in.
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Your school administrator has been notified to confirm your account. You will be signed in automatically upon approval.
             </p>
           </div>
 
-          {/* Verified Email Badge */}
           {pendingVerification.email && (
-            <div className="flex items-center justify-center gap-2 text-xs text-emerald-700 bg-emerald-50/90 border border-emerald-200/80 py-1.5 px-3.5 rounded-full mb-5 font-semibold w-fit mx-auto backdrop-blur-md">
-              <CheckCircle size={14} className="text-emerald-600 shrink-0" />
-              <span>Email Verified (Anti-Bot): <strong className="font-mono text-emerald-900">{pendingVerification.email}</strong></span>
-            </div>
+            <p className="text-xs text-emerald-700 dark:text-emerald-400 font-semibold flex items-center justify-center gap-1.5 mb-5">
+              <CheckCircle size={14} /> Verified Email · <span className="font-mono">{pendingVerification.email}</span>
+            </p>
           )}
 
-          {/* Secure Faculty Account Notice (Backup codes reserved for Developer Console only) */}
-          <div className="bg-white/75 text-slate-800 p-5 rounded-2xl mb-6 relative group border border-white ring-1 ring-slate-200/70 text-left backdrop-blur-md shadow-xs">
-            <div className="flex items-center gap-2 mb-1.5 text-blue-600 font-bold text-xs uppercase tracking-wider">
-              <ShieldCheck size={16} />
-              <span>Institutional Faculty Escrow</span>
+          <div className="studio-inset p-4 rounded-2xl mb-6 text-left">
+            <div className="flex items-center gap-2 mb-1 text-slate-700 dark:text-slate-300 font-bold text-[11px] uppercase tracking-wider">
+              <ShieldCheck size={14} className="text-blue-600 dark:text-blue-400" />
+              <span>Account Security</span>
             </div>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Your staff credentials have been securely registered and hashed. Backup recovery keys are held strictly in the developer security console to prevent credential theft.
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              Your credentials are encrypted on the server and recovery keys are safely held by school administration.
             </p>
           </div>
 
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             <button 
               type="button"
               onClick={async () => {
@@ -535,7 +640,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
                 setError('Your account is still awaiting school admin verification. Please notify your administrator to approve your staff account.');
               }} 
               disabled={isLoading}
-              className="w-full bg-gradient-to-r from-blue-600 via-indigo-600 to-violet-600 hover:from-blue-500 hover:via-indigo-500 hover:to-violet-500 disabled:opacity-50 text-white py-3.5 rounded-xl font-bold transition shadow-[0_14px_30px_-8px_rgba(79,70,229,0.5),inset_0_1px_1px_rgba(255,255,255,0.4)] text-xs flex items-center justify-center gap-2"
+              className="studio-btn-primary w-full disabled:opacity-50 py-3.5 rounded-xl text-xs flex items-center justify-center gap-2 cursor-pointer"
             >
               {isLoading ? <Loader2 size={15} className="animate-spin" /> : <ArrowRight size={15} />}
               Check Approval Status
@@ -546,7 +651,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
                 setPendingVerification(null);
                 switchView('LOGIN');
               }} 
-              className="w-full py-2.5 text-xs text-slate-500 hover:text-slate-800 font-semibold transition"
+              className="w-full py-2.5 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-semibold transition cursor-pointer"
             >
               Back to Sign In
             </button>
@@ -559,15 +664,16 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
   // --- COMPONENT: Success State (Code hidden from teachers) ---
   if (recoveryCodeDisplay) {
       return (
-          <div className="min-h-screen flex items-center justify-center p-6 font-teacher-ui relative overflow-hidden">
-              {glassBackdrop}
-              <div className="max-w-md w-full bg-white/75 backdrop-blur-2xl backdrop-saturate-150 rounded-[2rem] shadow-[0_28px_72px_-16px_rgba(37,99,235,0.18),0_10px_30px_-10px_rgba(15,23,42,0.06),inset_0_1.5px_1px_rgba(255,255,255,1)] border border-white ring-1 ring-slate-900/[0.04] p-10 text-center animate-in zoom-in-95 duration-300 relative z-10">
-                  <div className="w-20 h-20 bg-emerald-50/90 text-emerald-600 border border-white ring-1 ring-emerald-200/70 rounded-full flex items-center justify-center mx-auto mb-6 shadow-md backdrop-blur-md">
-                      <CheckCircle size={40} />
+          <div className="min-h-screen flex items-center justify-center p-6 pt-16 sm:pt-6 font-teacher-ui relative overflow-hidden">
+              {cleanBackdrop}
+              <ThemeToggle className="fixed top-4 right-4 z-50" />
+              <div className="max-w-md w-full studio-bento rounded-3xl p-10 text-center relative z-10">
+                  <div className="w-14 h-14 bg-gradient-to-br from-emerald-500 to-teal-600 text-white rounded-2xl flex items-center justify-center mx-auto mb-5 shadow-md shadow-emerald-600/20">
+                      <CheckCircle size={28} />
                   </div>
-                  <h2 className="text-3xl font-extrabold text-slate-900 mb-3 tracking-tight">Account Ready</h2>
-                  <p className="text-slate-600 text-sm mb-8 leading-relaxed">
-                      Your faculty account has been registered successfully. Security verification is complete and your schedule is available in your portal.
+                  <h2 className="text-2xl font-extrabold text-slate-900 dark:text-white mb-2.5 tracking-tight font-display">Account Ready</h2>
+                  <p className="text-slate-600 dark:text-slate-300 text-sm mb-8 leading-relaxed">
+                      Your faculty account has been registered and your timetable portal is ready.
                   </p>
                   
                   <button 
@@ -579,9 +685,9 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
                         switchView('LOGIN');
                       }
                     }} 
-                    className="w-full bg-gradient-to-r from-blue-600 via-indigo-600 to-violet-600 hover:from-blue-500 hover:via-indigo-500 hover:to-violet-500 text-white py-4 rounded-xl font-bold transition shadow-[0_14px_30px_-8px_rgba(79,70,229,0.5),inset_0_1px_1px_rgba(255,255,255,0.4)] flex items-center justify-center gap-2"
+                    className="studio-btn-primary w-full py-3.5 rounded-xl flex items-center justify-center gap-2 text-sm cursor-pointer"
                   >
-                      Go to Dashboard <ArrowRight size={18} />
+                      Go to Dashboard <ArrowRight size={17} />
                   </button>
               </div>
           </div>
@@ -590,37 +696,26 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
 
   // --- COMPONENT: Main Auth Layout ---
   return (
-    <div className="min-h-screen flex items-center justify-center p-4 sm:p-6 font-teacher-ui relative overflow-hidden">
-      {glassBackdrop}
+    <div className="min-h-screen flex items-center justify-center p-4 pt-16 sm:p-6 font-teacher-ui relative overflow-hidden">
+      {cleanBackdrop}
+      <ThemeToggle className="fixed top-4 right-4 z-50" />
 
-      <div className="bg-white/65 backdrop-blur-2xl backdrop-saturate-150 w-full max-w-[1060px] min-h-[615px] rounded-[2rem] shadow-[0_30px_80px_-18px_rgba(37,99,235,0.22),0_12px_32px_-12px_rgba(15,23,42,0.08),inset_0_1.5px_1px_rgba(255,255,255,1)] border border-white ring-1 ring-slate-900/[0.04] flex overflow-hidden relative z-10 transition-all duration-500">
+      <div className="studio-bento w-full max-w-[1040px] rounded-3xl flex overflow-hidden relative z-10">
           
-          {/* Top White Crystal Specular Rim */}
-          <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white to-transparent" />
-
-          {/* LEFT: WHITE FROSTED GLASS FORM PANE */}
-          <div className="w-full md:w-[46%] bg-white/60 backdrop-blur-xl border-b md:border-b-0 md:border-r border-white/90 p-7 sm:p-9 md:p-10 flex flex-col justify-center relative">
+          {/* LEFT: FORM PANE */}
+          <div className="w-full md:w-[47%] border-b md:border-b-0 md:border-r border-slate-200/75 dark:border-white/10 p-7 sm:p-9 md:p-10 flex flex-col justify-center relative">
               
-              {/* School Header Badge & Switch Option */}
-              <div className="flex items-center justify-between pb-4 mb-5 border-b border-slate-200/60">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-9 h-9 rounded-xl bg-white/90 text-blue-600 border border-white ring-1 ring-blue-100 flex items-center justify-center shrink-0 backdrop-blur-md shadow-[0_4px_14px_rgba(37,99,235,0.1)]">
+              {/* School Header Badge */}
+              <div className="flex items-center justify-between pb-4 mb-5 border-b border-slate-200/75 dark:border-white/10">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600/12 to-indigo-600/15 dark:from-blue-500/20 dark:to-indigo-500/20 text-blue-600 dark:text-blue-400 border border-blue-200/70 dark:border-blue-500/25 flex items-center justify-center shrink-0">
                     <School size={16} />
                   </div>
                   <div className="min-w-0">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">School Portal</div>
-                    <div className="text-xs font-extrabold text-slate-900 truncate">{currentSchool.name}</div>
+                    <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400 dark:text-slate-500">Official Academy Portal</div>
+                    <div className="text-xs font-extrabold text-slate-900 dark:text-white truncate">{currentSchool.name}</div>
                   </div>
                 </div>
-                {onSwitchSchool && (
-                  <button 
-                    type="button"
-                    onClick={onSwitchSchool}
-                    className="text-[11px] font-bold text-blue-600 hover:text-blue-700 bg-white/85 hover:bg-white px-3 py-1.5 rounded-xl transition border border-white ring-1 ring-blue-200/70 backdrop-blur-md shadow-[0_4px_12px_rgba(37,99,235,0.08)] shrink-0 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                  >
-                    Switch School
-                  </button>
-                )}
               </div>
 
               {/* Contextual Back Action for Non-Login Auth Views */}
@@ -631,462 +726,620 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
                         if (view === 'SIGNUP' && signupStep === 'VERIFY_CODE') {
                           setSignupStep('DETAILS');
                           setError('');
+                        } else if (view === 'RECOVERY' && recoveryMode === 'EMAIL_CODE' && recoveryStep === 'VERIFY_CODE') {
+                          setRecoveryStep('REQUEST');
+                          setError('');
+                        } else if (view === 'RESET') {
+                          setView('RECOVERY');
+                          setError('');
                         } else {
                           switchView('LOGIN');
                         }
                       }}
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-900 mb-3 w-fit py-1 px-2.5 -ml-2 rounded-lg hover:bg-white/80 transition"
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white mb-3 w-fit py-1 px-2.5 -ml-2 rounded-xl hover:bg-slate-100/80 dark:hover:bg-slate-800/80 transition cursor-pointer"
                   >
                       <ArrowLeft size={15}/>
-                      <span>{view === 'SIGNUP' && signupStep === 'VERIFY_CODE' ? 'Back to Details' : 'Back to Sign In'}</span>
+                      <span>
+                        {view === 'SIGNUP' && signupStep === 'VERIFY_CODE'
+                          ? 'Back to Details'
+                          : view === 'RECOVERY' && recoveryMode === 'EMAIL_CODE' && recoveryStep === 'VERIFY_CODE'
+                            ? 'Change Email / Username'
+                            : view === 'RESET'
+                              ? 'Back to Verification'
+                              : 'Back to Sign In'}
+                      </span>
                   </button>
               )}
               
               {view === 'ABOUT' ? (
                   <div className="animate-in slide-in-from-left-8 fade-in duration-300">
-                       <button
-                         type="button"
-                         onClick={() => switchView('LOGIN')}
-                         className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-900 mb-5 py-1 px-2.5 -ml-2 rounded-lg hover:bg-white/80 transition"
-                       >
-                         <ArrowLeft size={16}/>
-                         <span>Back to Sign In</span>
-                       </button>
-                       <div className="flex items-center gap-3 text-slate-900 mb-6">
-                          <div className="w-10 h-10 bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 rounded-xl flex items-center justify-center text-white shadow-[0_8px_20px_-4px_rgba(79,70,229,0.45),inset_0_1px_1px_rgba(255,255,255,0.4)]">
-                              <LayoutGrid size={20} />
-                          </div>
-                          <span className="font-extrabold text-xl tracking-tight">Pentric</span>
-                      </div>
-                      <h1 className="text-3xl font-extrabold text-slate-900 mb-3 tracking-tight">System Architecture</h1>
-                      <div className="space-y-4 text-sm text-slate-600 mb-4 leading-relaxed">
-                          <p>
-                              Pentric is an advanced academic timetable management system created by PBFA INNOVATIONS AND TECHNOLOGY (<a href="https://pbfa.netlify.app" target="_blank" rel="noopener noreferrer" className="underline font-bold text-blue-600 hover:text-blue-700">pbfa.netlify.app</a>) to streamline school scheduling and academic operations.
-                          </p>
-                          <ul className="space-y-2.5">
-                              <li className="flex items-center gap-3"><div className="w-2 h-2 rounded-full bg-blue-500 shrink-0"></div>Conflict-free generation algorithms</li>
-                              <li className="flex items-center gap-3"><div className="w-2 h-2 rounded-full bg-blue-500 shrink-0"></div>Role-based tiered administration</li>
-                              <li className="flex items-center gap-3"><div className="w-2 h-2 rounded-full bg-blue-500 shrink-0"></div>Real-time faculty collaboration tools</li>
-                          </ul>
-                          <div className="p-4 bg-white/80 rounded-xl border border-white ring-1 ring-slate-200/70 text-sm backdrop-blur-md shadow-xs">
-                              <div className="flex justify-between mb-2">
-                                  <span className="font-semibold text-slate-700">Version</span>
-                                  <span className="font-mono-num text-blue-600 font-semibold">2.1.0</span>
-                              </div>
-                              <div className="flex justify-between">
-                                  <span className="font-semibold text-slate-700">Build</span>
-                                  <span className="font-mono text-slate-500">Stable / Enterprise</span>
-                              </div>
-                          </div>
-                      </div>
-                  </div>
-              ) : (
-                  <div className="animate-in fade-in duration-500">
-                    <div className="mb-6">
-                        <div className="flex items-center gap-2.5 text-slate-900 mb-4">
-                            <div className="w-10 h-10 bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 rounded-xl flex items-center justify-center text-white shadow-[0_10px_24px_-6px_rgba(79,70,229,0.5),inset_0_1px_1px_rgba(255,255,255,0.4)]">
-                                <LayoutGrid size={20} />
-                            </div>
-                            <span className="font-extrabold text-xl tracking-tight text-slate-900">Pentric</span>
-                        </div>
-
-                        <h1 className="text-3xl sm:text-[2.15rem] font-extrabold text-slate-900 mb-1.5 tracking-tight leading-tight">
-                            {view === 'LOGIN' ? 'Welcome Back' : view === 'SIGNUP' ? (signupStep === 'VERIFY_CODE' ? 'Verify Email' : 'Join Faculty') : view === 'RECOVERY' ? 'Account Recovery' : 'Reset Password'}
-                        </h1>
-                        <p className="text-slate-500 text-sm sm:text-[15px] font-medium">
-                            {view === 'LOGIN' ? 'Sign in with your school credentials to continue.' : 
-                            view === 'SIGNUP' ? (signupStep === 'VERIFY_CODE' ? 'Enter the 6-digit code sent to your email to verify you are not a bot.' : 'Create an account to join the teaching faculty.') : 
-                            'Verify identity to restore access.'}
-                        </p>
-                    </div>
-
-                    {/* FROSTED WHITE GLASS ROLE SWITCHER */}
-                    {view === 'LOGIN' && (
-                        <div className="relative p-1 bg-slate-200/55 border border-white backdrop-blur-md rounded-xl mb-5 flex w-full shadow-[inset_0_1px_3px_rgba(15,23,42,0.07)]">
-                            <div 
-                                className={`absolute inset-y-1 w-[calc(50%-4px)] bg-white rounded-lg border border-white shadow-[0_6px_18px_-4px_rgba(37,99,235,0.18),0_1px_3px_rgba(15,23,42,0.06)] transition-all duration-300 ease-out ${roleMode === 'ADMIN' ? 'translate-x-[100%] left-1' : 'left-1'}`}
-                            ></div>
-                            <button 
-                                type="button"
-                                onClick={() => setRoleMode('TEACHER')}
-                                className={`relative z-10 w-1/2 py-2 text-[13px] font-bold transition-colors duration-300 rounded-lg focus-visible:outline-none ${roleMode === 'TEACHER' ? 'text-blue-700' : 'text-slate-500 hover:text-slate-800'}`}
-                            >
-                                Faculty
-                            </button>
-                            <button 
-                                type="button"
-                                onClick={() => setRoleMode('ADMIN')}
-                                className={`relative z-10 w-1/2 py-2 text-[13px] font-bold transition-colors duration-300 rounded-lg focus-visible:outline-none ${roleMode === 'ADMIN' ? 'text-blue-700' : 'text-slate-500 hover:text-slate-800'}`}
-                            >
-                                Admin Portal
-                            </button>
-                        </div>
-                    )}
-
-                    {error && (
-                        <div className="mb-5 p-3.5 bg-red-50/90 text-red-600 text-xs sm:text-sm font-semibold rounded-xl flex items-center gap-2.5 border border-red-200/80 backdrop-blur-md animate-in slide-in-from-top-2">
-                            <AlertCircle size={17} className="shrink-0" /> <span>{error}</span>
-                        </div>
-                    )}
-
-                    {/* SIGNUP STEP 2: 6-DIGIT VERIFICATION CODE */}
-                    {view === 'SIGNUP' && signupStep === 'VERIFY_CODE' ? (
-                        <form
-                            onSubmit={e => { e.preventDefault(); handleSignup(); }}
-                            className="space-y-4 animate-in fade-in duration-300"
+                      <button
+                          type="button"
+                          onClick={() => switchView('LOGIN')}
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white mb-5 py-1 px-2.5 -ml-2 rounded-xl hover:bg-slate-100/80 dark:hover:bg-slate-800/80 transition cursor-pointer"
                         >
-                            <div className="p-4 bg-white/80 rounded-xl border border-white ring-1 ring-blue-100 text-center backdrop-blur-md shadow-xs">
-                                <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center mx-auto mb-2.5 shadow-sm shadow-blue-500/25">
-                                    <Mail size={21} />
-                                </div>
-                                <h3 className="font-bold text-slate-900 text-sm sm:text-base">Check Your Inbox</h3>
-                                <p className="text-xs text-slate-600 mt-1 max-w-sm mx-auto leading-relaxed">
-                                    A unique 6-digit verification code has been dispatched to <strong className="text-blue-700 font-bold">{formData.email}</strong>{dispatchSender ? <> from <strong className="text-slate-800 font-mono">{dispatchSender}</strong></> : null}. Check your Inbox, Updates, or Spam folder and enter it below.
-                                </p>
-                                <div className="flex items-center justify-center gap-3 mt-3">
-                                    {formData.email.toLowerCase().includes('@gmail.com') && (
-                                        <a
-                                            href="https://mail.google.com"
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white/95 border border-blue-200 text-blue-700 font-bold text-xs rounded-lg shadow-2xs hover:bg-blue-50 transition"
-                                        >
-                                            <Mail size={13} /> Open Gmail
-                                        </a>
-                                    )}
-                                    <button
-                                        type="button"
-                                        onClick={() => { setSignupStep('DETAILS'); setError(''); }}
-                                        className="text-[11px] text-slate-500 hover:text-slate-800 font-semibold underline"
-                                    >
-                                        Change email address
-                                    </button>
-                                </div>
-                            </div>
+                          <ArrowLeft size={16}/>
+                          <span>Back to Sign In</span>
+                        </button>
+                        <div className="flex items-center gap-3 text-slate-900 dark:text-white mb-5">
+                           <div className="w-10 h-10 bg-gradient-to-br from-blue-600 to-indigo-600 rounded-2xl flex items-center justify-center text-white shadow-md shadow-blue-600/20">
+                               <LayoutGrid size={19} />
+                           </div>
+                           <span className="font-extrabold text-xl tracking-tight font-display">Pentric</span>
+                       </div>
+                       <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white mb-3 tracking-tight font-display">System Architecture</h1>
+                       <div className="space-y-4 text-sm text-slate-600 dark:text-slate-300 mb-4 leading-relaxed">
+                           <p>
+                               Pentric is an academic timetable workspace crafted by PBFA INNOVATIONS AND TECHNOLOGY (<a href="https://pbfa.netlify.app" target="_blank" rel="noopener noreferrer" className="underline font-bold text-blue-600 dark:text-blue-400 hover:text-blue-700">pbfa.netlify.app</a>) to streamline institutional scheduling.
+                           </p>
+                           <ul className="space-y-2.5 text-xs font-medium">
+                               <li className="flex items-center gap-3"><div className="w-1.5 h-1.5 rounded-full bg-blue-600 shrink-0"></div>Conflict-free automated &amp; manual timetable scheduling</li>
+                               <li className="flex items-center gap-3"><div className="w-1.5 h-1.5 rounded-full bg-blue-600 shrink-0"></div>Role-based school administration &amp; approvals</li>
+                               <li className="flex items-center gap-3"><div className="w-1.5 h-1.5 rounded-full bg-blue-600 shrink-0"></div>Real-time multi-device staff synchronization</li>
+                           </ul>
+                           <div className="studio-inset p-4 rounded-2xl text-xs space-y-2">
+                               <div className="flex justify-between">
+                                   <span className="font-semibold text-slate-600 dark:text-slate-400">Release</span>
+                                   <span className="font-mono-num text-blue-600 dark:text-blue-400 font-bold">2.1.0 · Stable</span>
+                               </div>
+                               <div className="flex justify-between">
+                                   <span className="font-semibold text-slate-600 dark:text-slate-400">Workspace</span>
+                                   <span className="font-semibold text-slate-800 dark:text-slate-200">{currentSchool.code || 'OTA'}</span>
+                               </div>
+                           </div>
+                       </div>
+                   </div>
+               ) : (
+                   <div>
+                     <div className="mb-6">
+                         <div className="flex items-center gap-2.5 text-slate-900 dark:text-white mb-4">
+                             <div className="w-9 h-9 bg-gradient-to-br from-blue-600 to-indigo-600 rounded-xl flex items-center justify-center text-white shadow-md shadow-blue-600/20 ring-1 ring-inset ring-white/20">
+                                 <LayoutGrid size={18} />
+                             </div>
+                             <span className="font-extrabold text-lg tracking-tight text-slate-900 dark:text-white font-display">Pentric</span>
+                         </div>
 
+                         <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mb-1.5 tracking-tight leading-tight font-display">
+                             {view === 'LOGIN'
+                               ? 'Welcome Back'
+                               : view === 'SIGNUP'
+                                 ? (signupStep === 'VERIFY_CODE' ? 'Verify Email' : 'Join Faculty')
+                                 : view === 'RECOVERY'
+                                   ? (recoveryMode === 'EMAIL_CODE'
+                                       ? (recoveryStep === 'VERIFY_CODE' ? 'Enter Reset Code' : 'Forgot Password')
+                                       : 'Admin Recovery Key')
+                                   : 'Set New Password'}
+                         </h1>
+                         <p className="text-slate-500 dark:text-slate-400 text-xs sm:text-sm font-medium">
+                             {view === 'LOGIN'
+                               ? 'Sign in with your school credentials to continue.'
+                               : view === 'SIGNUP'
+                                 ? (signupStep === 'VERIFY_CODE' ? 'Enter the 6-digit verification code sent to your inbox.' : 'Create an account to join the teaching faculty.')
+                                 : view === 'RECOVERY'
+                                   ? (recoveryMode === 'EMAIL_CODE'
+                                       ? (recoveryStep === 'VERIFY_CODE'
+                                           ? 'Enter the 6-digit password reset code sent to your email.'
+                                           : 'Enter your username or email to receive a 6-digit password reset code.')
+                                       : 'Enter your username and administrator-issued recovery key.')
+                                   : 'Choose a strong new password for your account.'}
+                         </p>
+                     </div>
 
-                            <div className="relative group">
-                                <label className="block text-xs font-bold text-slate-600 mb-2 uppercase tracking-wider text-center">
-                                    Enter 6-Digit Code
-                                </label>
-                                <input 
-                                    type="text"
-                                    name="manual_otp_code"
-                                    autoComplete="off"
-                                    inputMode="numeric"
-                                    autoFocus
-                                    maxLength={6}
-                                    placeholder="000000"
-                                    className="w-full bg-white/80 border border-white ring-1 ring-slate-200/80 rounded-xl py-3.5 text-center font-mono-num font-black text-2xl sm:text-3xl tracking-[0.4em] outline-none focus:border-blue-600 focus:bg-white focus:ring-4 focus:ring-blue-500/15 transition-all text-slate-900 placeholder:text-slate-300 backdrop-blur-md shadow-[inset_0_1px_0_rgba(255,255,255,1)]"
-                                    value={verificationCode}
-                                    onChange={e => {
-                                        const val = e.target.value.replace(/[^0-9A-Za-z]/g, '').slice(0, 6);
-                                        setVerificationCode(val);
-                                        if (error) setError('');
-                                    }}
-                                />
-                            </div>
+                     {/* ROLE SWITCHER */}
+                     {view === 'LOGIN' && (
+                         <div className="studio-segmented mb-5 flex w-full">
+                             <button 
+                                 type="button"
+                                 onClick={() => setRoleMode('TEACHER')}
+                                 className={`w-1/2 py-2 text-xs font-bold transition-all rounded-lg focus-visible:outline-none cursor-pointer ${
+                                   roleMode === 'TEACHER'
+                                     ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs ring-1 ring-slate-200/80 dark:ring-white/10'
+                                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                                 }`}
+                             >
+                                 Faculty
+                             </button>
+                             <button 
+                                 type="button"
+                                 onClick={() => setRoleMode('ADMIN')}
+                                 className={`w-1/2 py-2 text-xs font-bold transition-all rounded-lg focus-visible:outline-none cursor-pointer ${
+                                   roleMode === 'ADMIN'
+                                     ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs ring-1 ring-slate-200/80 dark:ring-white/10'
+                                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                                 }`}
+                             >
+                                 Admin Portal
+                             </button>
+                         </div>
+                     )}
 
-                            <div className="flex items-center justify-between text-xs pt-1 px-1">
-                                <span className="text-slate-500 font-medium">Didn't receive the code?</span>
-                                <button
-                                    type="button"
-                                    onClick={() => handleSendVerificationCode(true)}
-                                    disabled={resendCooldown > 0 || isSendingCode}
-                                    className="text-blue-600 font-bold hover:text-blue-800 disabled:text-slate-400 disabled:cursor-not-allowed flex items-center gap-1.5 transition"
-                                >
-                                    <RefreshCw size={13} className={isSendingCode ? 'animate-spin' : ''} />
-                                    {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend Code'}
-                                </button>
-                            </div>
+                     {successNotice && view === 'LOGIN' && (
+                         <div className="mb-5 p-3.5 bg-emerald-50/90 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-xs font-semibold rounded-2xl flex items-center gap-2.5 border border-emerald-200/80 dark:border-emerald-800/50">
+                             <CheckCircle size={16} className="shrink-0" /> <span>{successNotice}</span>
+                         </div>
+                     )}
 
-                            <button 
-                                type="submit"
-                                disabled={isLoading || verificationCode.trim().length !== 6}
-                                className="w-full mt-2 bg-gradient-to-r from-blue-600 via-indigo-600 to-violet-600 hover:from-blue-500 hover:via-indigo-500 hover:to-violet-500 text-white py-3.5 rounded-xl font-bold text-sm active:scale-[0.99] transition-all flex items-center justify-between px-5 shadow-[0_14px_30px_-8px_rgba(79,70,229,0.5),inset_0_1px_1px_rgba(255,255,255,0.4)] group disabled:opacity-50 disabled:cursor-not-allowed"
-                            >
-                                <span>{isLoading ? 'Verifying & Creating Account...' : 'Verify Code & Complete Registration'}</span>
-                                <div className="w-7 h-7 bg-white/15 rounded-full flex items-center justify-center group-hover:bg-white/25 transition-colors">
-                                    {isLoading ? <Loader2 size={16} className="animate-spin" /> : <ShieldCheck size={16} />}
-                                </div>
-                            </button>
-                        </form>
-                    ) : (
-                        /* STANDARD WHITE FROSTED INPUTS FOR LOGIN, SIGNUP DETAILS, RECOVERY & RESET */
-                        <form
-                            onSubmit={e => {
-                                e.preventDefault();
-                                if (view === 'SIGNUP') {
-                                    handleSendVerificationCode();
-                                } else if (view === 'RECOVERY') {
-                                    handleRecovery();
-                                } else if (view === 'RESET') {
-                                    handlePasswordReset();
-                                } else {
-                                    handleLogin();
-                                }
-                            }}
-                        >
-                            <div className="space-y-3.5">
-                                {view === 'SIGNUP' && (
-                                    <>
-                                        <div className="relative group">
-                                            <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 transition-colors pointer-events-none"><User size={18} /></div>
-                                            <input 
-                                                className="w-full bg-white/75 hover:bg-white/95 focus:bg-white border border-white ring-1 ring-slate-200/80 rounded-xl py-3.5 pl-11 pr-4 text-sm outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/15 transition-all font-medium text-slate-900 placeholder:text-slate-400 backdrop-blur-md shadow-[0_4px_14px_rgba(37,99,235,0.04),inset_0_1px_0_rgba(255,255,255,1)]"
-                                                placeholder="Full Name"
-                                                value={formData.name}
-                                                onChange={e => setFormData({...formData, name: e.target.value})}
-                                            />
-                                        </div>
-                                        <div className="relative group">
-                                            <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 transition-colors pointer-events-none"><Mail size={18} /></div>
-                                            <input 
-                                                type="email"
-                                                className="w-full bg-white/75 hover:bg-white/95 focus:bg-white border border-white ring-1 ring-slate-200/80 rounded-xl py-3.5 pl-11 pr-4 text-sm outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/15 transition-all font-medium text-slate-900 placeholder:text-slate-400 backdrop-blur-md shadow-[0_4px_14px_rgba(37,99,235,0.04),inset_0_1px_0_rgba(255,255,255,1)]"
-                                                placeholder="Email Address (e.g. staff@school.edu)"
-                                                value={formData.email}
-                                                onChange={e => setFormData({...formData, email: e.target.value})}
-                                            />
-                                        </div>
-                                    </>
-                                )}
+                     {error && (
+                         <div className="mb-5 p-3.5 bg-red-50/90 dark:bg-red-950/50 text-red-600 dark:text-red-300 text-xs font-semibold rounded-2xl flex items-center gap-2.5 border border-red-200/80 dark:border-red-800/50">
+                             <AlertCircle size={16} className="shrink-0" /> <span>{error}</span>
+                         </div>
+                     )}
 
-                                {view !== 'RESET' && (
-                                    <div className="relative group">
-                                        <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 transition-colors pointer-events-none"><User size={18} /></div>
-                                        <input 
-                                            autoComplete="username"
-                                            className="w-full bg-white/75 hover:bg-white/95 focus:bg-white border border-white ring-1 ring-slate-200/80 rounded-xl py-3.5 pl-11 pr-4 text-sm outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/15 transition-all font-medium text-slate-900 placeholder:text-slate-400 backdrop-blur-md shadow-[0_4px_14px_rgba(37,99,235,0.04),inset_0_1px_0_rgba(255,255,255,1)]"
-                                            placeholder={view === 'LOGIN' && roleMode === 'ADMIN' ? 'Admin Username' : 'Username'}
-                                            value={formData.username}
-                                            onChange={e => setFormData({...formData, username: e.target.value})}
-                                        />
-                                    </div>
-                                )}
-
-                                {view === 'RECOVERY' && (
-                                    <div className="relative group">
-                                        <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 transition-colors pointer-events-none"><Key size={18} /></div>
-                                        <input 
-                                            className="w-full bg-white/75 hover:bg-white/95 focus:bg-white border border-white ring-1 ring-slate-200/80 rounded-xl py-3.5 pl-11 pr-4 text-sm outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/15 transition-all font-mono uppercase tracking-wider text-slate-900 placeholder:text-slate-400 backdrop-blur-md shadow-[0_4px_14px_rgba(37,99,235,0.04),inset_0_1px_0_rgba(255,255,255,1)]"
-                                            placeholder="RECOVERY CODE"
-                                            value={formData.recoveryCode}
-                                            onChange={e => setFormData({...formData, recoveryCode: e.target.value.toUpperCase()})}
-                                        />
-                                    </div>
-                                )}
-
-                                {(view === 'LOGIN' || view === 'SIGNUP') && (
-                                    <div className="relative group">
-                                        <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 transition-colors pointer-events-none"><Lock size={18} /></div>
-                                        <input 
-                                            type={showPass ? "text" : "password"}
-                                            autoComplete={view === 'LOGIN' ? 'current-password' : 'new-password'}
-                                            className="w-full bg-white/75 hover:bg-white/95 focus:bg-white border border-white ring-1 ring-slate-200/80 rounded-xl py-3.5 pl-11 pr-11 text-sm outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/15 transition-all font-medium text-slate-900 placeholder:text-slate-400 backdrop-blur-md shadow-[0_4px_14px_rgba(37,99,235,0.04),inset_0_1px_0_rgba(255,255,255,1)]"
-                                            placeholder="Password"
-                                            value={formData.password}
-                                            onChange={e => setFormData({...formData, password: e.target.value})}
-                                        />
-                                        <button
-                                            type="button"
-                                            aria-label={showPass ? 'Hide password' : 'Show password'}
-                                            onClick={() => setShowPass(!showPass)}
-                                            className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 p-1 rounded-md transition"
-                                        >
-                                            {showPass ? <EyeOff size={18}/> : <Eye size={18}/>}
-                                        </button>
-                                    </div>
-                                )}
-
-                                {view === 'RESET' && (
-                                     <div className="relative group">
-                                        <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 transition-colors pointer-events-none"><Lock size={18} /></div>
-                                        <input 
-                                            type={showPass ? "text" : "password"}
-                                            autoComplete="new-password"
-                                            className="w-full bg-white/75 hover:bg-white/95 focus:bg-white border border-white ring-1 ring-slate-200/80 rounded-xl py-3.5 pl-11 pr-11 text-sm outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/15 transition-all font-medium text-slate-900 placeholder:text-slate-400 backdrop-blur-md shadow-[0_4px_14px_rgba(37,99,235,0.04),inset_0_1px_0_rgba(255,255,255,1)]"
-                                            placeholder="New Password"
-                                            value={formData.newPassword}
-                                            onChange={e => setFormData({...formData, newPassword: e.target.value})}
-                                        />
-                                        <button
-                                            type="button"
-                                            aria-label={showPass ? 'Hide password' : 'Show password'}
-                                            onClick={() => setShowPass(!showPass)}
-                                            className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 p-1 rounded-md transition"
-                                        >
-                                            {showPass ? <EyeOff size={18}/> : <Eye size={18}/>}
-                                        </button>
-                                    </div>
-                                )}
-
-                                {view === 'SIGNUP' && (
-                                    <div className="p-3 bg-white/80 rounded-xl border border-white ring-1 ring-blue-100 flex items-start gap-2.5 text-xs text-slate-700 backdrop-blur-md">
-                                        <ShieldCheck size={17} className="text-blue-600 shrink-0 mt-0.5" />
-                                        <div>
-                                            <span className="font-bold text-slate-900">Anti-Bot Verification:</span> A 6-digit code will be sent to your email to verify that you are genuine staff and not an automated bot.
-                                        </div>
-                                    </div>
-                                )}
-                            </div>
-
-                            <button 
-                                type="submit"
-                                disabled={isLoading || isSendingCode}
-                                className="w-full mt-5 bg-gradient-to-r from-blue-600 via-indigo-600 to-violet-600 hover:from-blue-500 hover:via-indigo-500 hover:to-violet-500 text-white py-3.5 rounded-xl font-bold text-sm active:scale-[0.99] transition-all flex items-center justify-between px-5 shadow-[0_14px_30px_-8px_rgba(79,70,229,0.5),inset_0_1px_1px_rgba(255,255,255,0.4)] group disabled:opacity-70 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
-                            >
-                                <span>
-                                    {isSendingCode
-                                      ? 'Sending 6-Digit Code...'
-                                      : isLoading
-                                        ? (view === 'LOGIN' ? 'Signing In...' : 'Processing...')
-                                        : (view === 'LOGIN' ? 'Sign In' : view === 'SIGNUP' ? 'Send 6-Digit Code' : 'Confirm')}
-                                </span>
-                                <div className="w-7 h-7 bg-white/15 rounded-full flex items-center justify-center group-hover:bg-white/25 group-hover:translate-x-0.5 transition-all">
-                                    {(isLoading || isSendingCode) ? <Loader2 size={16} className="animate-spin" /> : <ChevronRight size={17} />}
-                                </div>
-                            </button>
-                        </form>
-                    )}
-
-                    <div className="mt-5 text-center space-y-3.5">
-                        {view === 'SIGNUP' && (
-                            <div className="flex justify-center items-center text-xs sm:text-sm font-medium">
-                                <span className="text-slate-500 mr-1.5">Already have an account?</span>
-                                <button type="button" onClick={() => switchView('LOGIN')} className="text-blue-600 hover:text-blue-700 font-bold hover:underline decoration-2 underline-offset-4">Sign In</button>
-                            </div>
-                        )}
-                        {view === 'LOGIN' && (
-                            <>
-                                <div className="flex justify-between items-center text-xs sm:text-sm font-medium px-0.5">
-                                    <button type="button" onClick={() => switchView('SIGNUP')} className="text-blue-600 hover:text-blue-700 font-semibold hover:underline decoration-2 underline-offset-4 transition-colors">Create Account</button>
-                                    <button type="button" onClick={() => switchView('RECOVERY')} className="text-slate-500 hover:text-slate-800 transition-colors">Forgot Password?</button>
-                                </div>
-                                <div className="pt-3.5 border-t border-slate-200/60 flex flex-col gap-2.5">
-                                     {onSelectPublicView && (
-                                       <button 
-                                         type="button"
-                                         onClick={onSelectPublicView}
-                                         className="w-full py-2.5 px-4 bg-white/80 hover:bg-white text-blue-700 hover:text-blue-800 rounded-xl text-xs font-bold transition border border-white ring-1 ring-blue-200/75 backdrop-blur-md shadow-[0_4px_14px_rgba(37,99,235,0.08),inset_0_1px_0_rgba(255,255,255,1)] flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                                       >
-                                         <GraduationCap size={16} className="text-blue-600" /> View my class timetable (Students / Parents)
-                                       </button>
+                     {/* SIGNUP STEP 2: 6-DIGIT VERIFICATION CODE */}
+                     {view === 'SIGNUP' && signupStep === 'VERIFY_CODE' ? (
+                         <form
+                             onSubmit={e => { e.preventDefault(); handleSignup(); }}
+                             className="space-y-4"
+                         >
+                             <div className="studio-inset p-4 rounded-2xl text-center">
+                                 <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center mx-auto mb-2.5 shadow-sm shadow-blue-600/20">
+                                     <Mail size={19} />
+                                 </div>
+                                 <h3 className="font-bold text-slate-900 dark:text-white text-sm">Check Your Inbox</h3>
+                                 <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 max-w-sm mx-auto leading-relaxed">
+                                     A 6-digit verification code was sent to <strong className="text-blue-600 dark:text-blue-400 font-bold">{formData.email}</strong>{dispatchSender ? <> from <strong className="text-slate-800 dark:text-slate-200 font-mono">{dispatchSender}</strong></> : null}.
+                                 </p>
+                                 <div className="flex items-center justify-center gap-3 mt-3">
+                                     {formData.email.toLowerCase().includes('@gmail.com') && (
+                                         <a
+                                             href="https://mail.google.com"
+                                             target="_blank"
+                                             rel="noopener noreferrer"
+                                             className="studio-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 text-blue-700 dark:text-blue-300 text-xs rounded-xl"
+                                         >
+                                             <Mail size={13} /> Open Gmail
+                                         </a>
                                      )}
-                                     <button type="button" onClick={() => switchView('ABOUT')} className="text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center justify-center gap-1.5 mx-auto py-1 transition-colors">
-                                         <Info size={13}/> System Info
+                                     <button
+                                         type="button"
+                                         onClick={() => { setSignupStep('DETAILS'); setError(''); }}
+                                         className="text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-semibold underline cursor-pointer"
+                                     >
+                                         Change email address
                                      </button>
-                                </div>
-                            </>
-                        )}
-                    </div>
-                  </div>
-              )}
-          </div>
+                                 </div>
+                             </div>
 
-          {/* RIGHT: LUMINOUS WHITE GLASSMORPHIC TIMETABLE SHOWCASE PANE (Desktop) */}
-          <div className="hidden md:flex w-[54%] relative items-center justify-center overflow-hidden bg-gradient-to-br from-sky-100/55 via-white/40 to-indigo-100/65 backdrop-blur-xl p-10 lg:p-12">
-              {/* Crisp Sculpted Pastel Shapes Behind Glass Cards */}
-              <div className="pointer-events-none absolute -top-8 right-6 w-60 h-60 rounded-full bg-gradient-to-br from-sky-400/50 to-blue-500/40 blur-[48px]" />
-              <div className="pointer-events-none absolute -bottom-10 left-4 w-64 h-64 rounded-full bg-gradient-to-tr from-indigo-400/45 to-violet-400/35 blur-[56px]" />
-              <div className="pointer-events-none absolute inset-0 bg-gradient-to-tr from-white/15 via-white/30 to-white/65" />
+                             <div className="relative group">
+                                 <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-2 uppercase tracking-wider text-center">
+                                     Enter 6-Digit Code
+                                 </label>
+                                 <input 
+                                     type="text"
+                                     name="manual_otp_code"
+                                     autoComplete="off"
+                                     inputMode="numeric"
+                                     autoFocus
+                                     maxLength={6}
+                                     placeholder="000000"
+                                     className="w-full studio-input rounded-2xl py-3.5 text-center font-mono-num font-black text-2xl sm:text-3xl tracking-[0.4em]"
+                                     value={verificationCode}
+                                     onChange={e => {
+                                         const val = e.target.value.replace(/[^0-9A-Za-z]/g, '').slice(0, 6);
+                                         setVerificationCode(val);
+                                         if (error) setError('');
+                                     }}
+                                 />
+                             </div>
 
-              <div className="relative z-10 text-slate-900 max-w-md w-full">
-                  <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/80 backdrop-blur-xl border border-white shadow-[0_6px_18px_-4px_rgba(37,99,235,0.14),inset_0_1px_0_rgba(255,255,255,1)] text-xs font-bold text-blue-700 mb-5">
-                      {roleMode === 'ADMIN' ? <ShieldCheck size={14} className="text-blue-600" /> : <GraduationCap size={14} className="text-indigo-600" />}
-                      <span>{roleMode === 'ADMIN' ? 'Administration Command' : 'Faculty Workspace'}</span>
-                  </div>
+                             <div className="flex items-center justify-between text-xs pt-1 px-1">
+                                 <span className="text-slate-500 dark:text-slate-400 font-medium">Didn&apos;t receive the code?</span>
+                                 <button
+                                     type="button"
+                                     onClick={() => handleSendVerificationCode(true)}
+                                     disabled={resendCooldown > 0 || isSendingCode}
+                                     className="text-blue-600 dark:text-blue-400 font-bold hover:text-blue-800 dark:hover:text-blue-300 disabled:text-slate-400 dark:disabled:text-slate-600 disabled:cursor-not-allowed flex items-center gap-1.5 transition cursor-pointer"
+                                 >
+                                     <RefreshCw size={13} className={isSendingCode ? 'animate-spin' : ''} />
+                                     {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend Code'}
+                                 </button>
+                             </div>
 
-                  <h2 className="text-4xl lg:text-[2.55rem] font-extrabold text-slate-900 mb-3 leading-[1.12] tracking-tight">
-                      {roleMode === 'ADMIN' ? (
-                        <>System Command <span className="bg-gradient-to-r from-blue-600 to-indigo-600 bg-clip-text text-transparent">Center</span></>
-                      ) : (
-                        <>Academic <span className="bg-gradient-to-r from-blue-600 to-indigo-600 bg-clip-text text-transparent">Excellence</span></>
-                      )}
-                  </h2>
-                  <p className="text-slate-600 text-sm lg:text-[15px] leading-relaxed mb-6">
-                      {roleMode === 'ADMIN' 
-                        ? 'Orchestrate timetables, manage faculty resources, and oversee institutional parameters.' 
-                        : 'Access your teaching schedule, collaborate with peers, and manage automated requests.'}
+                             <button 
+                                 type="submit"
+                                 disabled={isLoading || verificationCode.trim().length !== 6}
+                                 className="studio-btn-primary w-full mt-2 py-3.5 rounded-xl text-sm flex items-center justify-between px-5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                             >
+                                 <span>{isLoading ? 'Verifying & Creating Account...' : 'Verify Code & Complete Registration'}</span>
+                                 <div className="w-7 h-7 bg-white/15 rounded-lg flex items-center justify-center">
+                                     {isLoading ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
+                                 </div>
+                             </button>
+                         </form>
+                     ) : view === 'RECOVERY' && recoveryMode === 'EMAIL_CODE' && recoveryStep === 'VERIFY_CODE' ? (
+                         /* FORGOT PASSWORD STEP 2: 6-DIGIT EMAIL RESET CODE VERIFICATION */
+                         <form
+                             onSubmit={e => { e.preventDefault(); handleVerifyPasswordResetCode(); }}
+                             className="space-y-4"
+                         >
+                             <div className="studio-inset p-4 rounded-2xl text-center">
+                                 <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-blue-600 text-white flex items-center justify-center mx-auto mb-2.5 shadow-sm">
+                                     <Mail size={19} />
+                                 </div>
+                                 <h3 className="font-bold text-slate-900 dark:text-white text-sm">Check Your Inbox</h3>
+                                 <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 max-w-sm mx-auto leading-relaxed">
+                                     A 6-digit password reset code was sent to <strong className="text-blue-600 dark:text-blue-400 font-bold">{resetTarget?.maskedEmail || 'your registered email'}</strong>{resetTarget?.sender ? <> from <strong className="text-slate-800 dark:text-slate-200 font-mono">{resetTarget.sender}</strong></> : null}.
+                                 </p>
+                                 <div className="flex items-center justify-center gap-3 mt-3">
+                                     {(resetTarget?.maskedEmail?.includes('@gmail.com') || formData.username.toLowerCase().includes('@gmail.com')) && (
+                                         <a
+                                             href="https://mail.google.com"
+                                             target="_blank"
+                                             rel="noopener noreferrer"
+                                             className="studio-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 text-blue-700 dark:text-blue-300 text-xs rounded-xl"
+                                         >
+                                             <Mail size={13} /> Open Gmail
+                                         </a>
+                                     )}
+                                     <button
+                                         type="button"
+                                         onClick={() => { setRecoveryStep('REQUEST'); setError(''); }}
+                                         className="text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-semibold underline cursor-pointer"
+                                     >
+                                         Try another account
+                                     </button>
+                                 </div>
+                             </div>
+
+                             <div className="relative group">
+                                 <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-2 uppercase tracking-wider text-center">
+                                     Enter 6-Digit Reset Code
+                                 </label>
+                                 <input
+                                     type="text"
+                                     name="password_reset_otp"
+                                     autoComplete="one-time-code"
+                                     inputMode="numeric"
+                                     autoFocus
+                                     maxLength={6}
+                                     placeholder="000000"
+                                     className="w-full studio-input rounded-2xl py-3.5 text-center font-mono-num font-black text-2xl sm:text-3xl tracking-[0.4em]"
+                                     value={formData.recoveryCode}
+                                     onChange={e => {
+                                         const val = e.target.value.replace(/\D/g, '').slice(0, 6);
+                                         setFormData(prev => ({ ...prev, recoveryCode: val }));
+                                         if (error) setError('');
+                                     }}
+                                 />
+                             </div>
+
+                             <div className="flex items-center justify-between text-xs pt-1 px-1">
+                                 <span className="text-slate-500 dark:text-slate-400 font-medium">Didn&apos;t receive the reset code?</span>
+                                 <button
+                                     type="button"
+                                     onClick={() => handleSendPasswordResetCode(true)}
+                                     disabled={resendCooldown > 0 || isSendingCode}
+                                     className="text-blue-600 dark:text-blue-400 font-bold hover:text-blue-800 dark:hover:text-blue-300 disabled:text-slate-400 dark:disabled:text-slate-600 disabled:cursor-not-allowed flex items-center gap-1.5 transition cursor-pointer"
+                                 >
+                                     <RefreshCw size={13} className={isSendingCode ? 'animate-spin' : ''} />
+                                     {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend Code'}
+                                 </button>
+                             </div>
+
+                             <button
+                                 type="submit"
+                                 disabled={isLoading || formData.recoveryCode.trim().length !== 6}
+                                 className="studio-btn-primary w-full mt-2 py-3.5 rounded-xl text-sm flex items-center justify-between px-5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                             >
+                                 <span>{isLoading ? 'Verifying Reset Code...' : 'Verify Reset Code'}</span>
+                                 <div className="w-7 h-7 bg-white/15 rounded-lg flex items-center justify-center">
+                                     {isLoading ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
+                                 </div>
+                             </button>
+                         </form>
+                     ) : (
+                         /* STANDARD INPUTS FOR LOGIN, SIGNUP DETAILS, RECOVERY REQUEST/ADMIN_KEY & RESET */
+                         <form
+                             onSubmit={e => {
+                                 e.preventDefault();
+                                 if (view === 'SIGNUP') {
+                                     handleSendVerificationCode();
+                                 } else if (view === 'RECOVERY') {
+                                     if (recoveryMode === 'EMAIL_CODE') {
+                                         handleSendPasswordResetCode();
+                                     } else {
+                                         handleRecovery();
+                                     }
+                                 } else if (view === 'RESET') {
+                                     handlePasswordReset();
+                                 } else {
+                                     handleLogin();
+                                 }
+                             }}
+                         >
+                             <div className="space-y-3.5">
+                                 {view === 'SIGNUP' && (
+                                     <>
+                                         <div className="relative group">
+                                             <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none"><User size={17} /></div>
+                                             <input 
+                                                 className="w-full studio-input rounded-xl py-3.5 pl-11 pr-4 text-sm font-medium"
+                                                 placeholder="Full Name"
+                                                 value={formData.name}
+                                                 onChange={e => setFormData({...formData, name: e.target.value})}
+                                             />
+                                         </div>
+                                         <div className="relative group">
+                                             <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none"><Mail size={17} /></div>
+                                             <input 
+                                                 type="email"
+                                                 className="w-full studio-input rounded-xl py-3.5 pl-11 pr-4 text-sm font-medium"
+                                                 placeholder="Email Address (e.g. staff@school.edu)"
+                                                 value={formData.email}
+                                                 onChange={e => setFormData({...formData, email: e.target.value})}
+                                             />
+                                         </div>
+                                     </>
+                                 )}
+
+                                 {view !== 'RESET' && (
+                                     <div className="relative group">
+                                         <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none"><User size={17} /></div>
+                                         <input 
+                                             autoComplete="username"
+                                             className="w-full studio-input rounded-xl py-3.5 pl-11 pr-4 text-sm font-medium"
+                                             placeholder={
+                                               view === 'RECOVERY'
+                                                 ? 'Username or Registered Email'
+                                                 : view === 'LOGIN' && roleMode === 'ADMIN'
+                                                   ? 'Admin Username or Email'
+                                                   : 'Username or Email'
+                                             }
+                                             value={formData.username}
+                                             onChange={e => setFormData({...formData, username: e.target.value})}
+                                         />
+                                     </div>
+                                 )}
+
+                                 {view === 'RECOVERY' && recoveryMode === 'ADMIN_KEY' && (
+                                     <div className="relative group">
+                                         <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none"><Key size={17} /></div>
+                                         <input 
+                                             className="w-full studio-input rounded-xl py-3.5 pl-11 pr-4 text-sm font-mono uppercase tracking-wider"
+                                             placeholder="ADMIN RECOVERY KEY (E.G. A1B2C3D4)"
+                                             value={formData.recoveryCode}
+                                             onChange={e => setFormData({...formData, recoveryCode: e.target.value.toUpperCase()})}
+                                         />
+                                     </div>
+                                 )}
+
+                                 {(view === 'LOGIN' || view === 'SIGNUP') && (
+                                     <div className="relative group">
+                                         <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none"><Lock size={17} /></div>
+                                         <input 
+                                             type={showPass ? "text" : "password"}
+                                             autoComplete={view === 'LOGIN' ? 'current-password' : 'new-password'}
+                                             className="w-full studio-input rounded-xl py-3.5 pl-11 pr-11 text-sm font-medium"
+                                             placeholder="Password"
+                                             value={formData.password}
+                                             onChange={e => setFormData({...formData, password: e.target.value})}
+                                         />
+                                         <button
+                                             type="button"
+                                             aria-label={showPass ? 'Hide password' : 'Show password'}
+                                             onClick={() => setShowPass(!showPass)}
+                                             className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-1 rounded-lg transition cursor-pointer"
+                                         >
+                                             {showPass ? <EyeOff size={17}/> : <Eye size={17}/>}
+                                         </button>
+                                     </div>
+                                 )}
+
+                                 {view === 'RESET' && (
+                                     <>
+                                         <div className="relative group">
+                                             <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none"><Lock size={17} /></div>
+                                             <input 
+                                                 type={showPass ? "text" : "password"}
+                                                 autoComplete="new-password"
+                                                 className="w-full studio-input rounded-xl py-3.5 pl-11 pr-11 text-sm font-medium"
+                                                 placeholder="New Password (min 6 characters)"
+                                                 value={formData.newPassword}
+                                                 onChange={e => setFormData({...formData, newPassword: e.target.value})}
+                                             />
+                                             <button
+                                                 type="button"
+                                                 aria-label={showPass ? 'Hide password' : 'Show password'}
+                                                 onClick={() => setShowPass(!showPass)}
+                                                 className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-1 rounded-lg transition cursor-pointer"
+                                             >
+                                                 {showPass ? <EyeOff size={17}/> : <Eye size={17}/>}
+                                             </button>
+                                         </div>
+                                         <div className="relative group">
+                                             <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none"><CheckCircle size={17} /></div>
+                                             <input 
+                                                 type={showPass ? "text" : "password"}
+                                                 autoComplete="new-password"
+                                                 className="w-full studio-input rounded-xl py-3.5 pl-11 pr-4 text-sm font-medium"
+                                                 placeholder="Confirm New Password"
+                                                 value={formData.confirmNewPassword}
+                                                 onChange={e => setFormData({...formData, confirmNewPassword: e.target.value})}
+                                             />
+                                         </div>
+                                     </>
+                                 )}
+
+                                 {view === 'SIGNUP' && (
+                                     <div className="studio-inset p-3.5 rounded-2xl flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                                         <ShieldCheck size={16} className="text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                                         <div>
+                                             <span className="font-bold text-slate-900 dark:text-white">Email Verification:</span> A 6-digit code will be sent to confirm your faculty email address.
+                                         </div>
+                                     </div>
+                                 )}
+
+                                 {view === 'RECOVERY' && recoveryMode === 'EMAIL_CODE' && (
+                                     <div className="studio-inset p-3.5 rounded-2xl flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                                         <Mail size={15} className="text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                                         <div>
+                                             <span className="font-bold text-slate-900 dark:text-white">6-Digit Reset Code:</span> We&apos;ll email a one-time verification code to your registered address.
+                                         </div>
+                                     </div>
+                                 )}
+                             </div>
+
+                             <button 
+                                 type="submit"
+                                 disabled={isLoading || isSendingCode}
+                                 className="studio-btn-primary w-full mt-5 py-3.5 rounded-xl text-sm flex items-center justify-between px-5 disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer"
+                             >
+                                 <span>
+                                     {isSendingCode
+                                       ? 'Sending 6-Digit Code...'
+                                       : isLoading
+                                         ? (view === 'LOGIN' ? 'Signing In...' : 'Processing...')
+                                         : (view === 'LOGIN'
+                                             ? 'Sign In'
+                                             : view === 'SIGNUP'
+                                               ? 'Send 6-Digit Code'
+                                               : view === 'RECOVERY'
+                                                 ? (recoveryMode === 'EMAIL_CODE' ? 'Send 6-Digit Reset Code' : 'Verify Recovery Key')
+                                                 : 'Update Password')}
+                                 </span>
+                                 <div className="w-7 h-7 bg-white/15 rounded-lg flex items-center justify-center">
+                                     {(isLoading || isSendingCode) ? <Loader2 size={15} className="animate-spin" /> : <ChevronRight size={16} />}
+                                 </div>
+                             </button>
+                         </form>
+                     )}
+
+                     <div className="mt-5 text-center space-y-3.5">
+                         {view === 'RECOVERY' && (
+                             <div className="flex justify-center items-center text-xs font-medium">
+                                 <button
+                                     type="button"
+                                     onClick={() => {
+                                         setRecoveryMode(prev => prev === 'EMAIL_CODE' ? 'ADMIN_KEY' : 'EMAIL_CODE');
+                                         setRecoveryStep('REQUEST');
+                                         setError('');
+                                         setFormData(prev => ({ ...prev, recoveryCode: '' }));
+                                     }}
+                                     className="text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 font-bold hover:underline underline-offset-4 cursor-pointer"
+                                 >
+                                     {recoveryMode === 'EMAIL_CODE'
+                                       ? 'Have an administrator recovery key instead?'
+                                       : 'Send a 6-digit reset code to email instead'}
+                                 </button>
+                             </div>
+                         )}
+                         {view === 'SIGNUP' && (
+                             <div className="flex justify-center items-center text-xs font-medium">
+                                 <span className="text-slate-500 dark:text-slate-400 mr-1.5">Already have an account?</span>
+                                 <button type="button" onClick={() => switchView('LOGIN')} className="text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 font-bold hover:underline decoration-2 underline-offset-4 cursor-pointer">Sign In</button>
+                             </div>
+                         )}
+                         {view === 'LOGIN' && (
+                             <>
+                                 <div className="flex justify-between items-center text-xs font-medium px-0.5">
+                                     <button type="button" onClick={() => switchView('SIGNUP')} className="text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 font-semibold hover:underline decoration-2 underline-offset-4 transition-colors cursor-pointer">Create Account</button>
+                                     <button type="button" onClick={() => switchView('RECOVERY', true)} className="text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer">Forgot Password?</button>
+                                 </div>
+                                 <div className="pt-3.5 border-t border-slate-200/75 dark:border-white/10 flex flex-col gap-2.5">
+                                      {onSelectPublicView && (
+                                        <button 
+                                          type="button"
+                                          onClick={onSelectPublicView}
+                                          className="studio-btn-ghost w-full py-2.5 px-4 text-blue-700 dark:text-blue-300 rounded-xl text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+                                        >
+                                          <GraduationCap size={15} className="text-blue-600 dark:text-blue-400" /> View my class timetable (Students / Parents)
+                                        </button>
+                                      )}
+                                      <button type="button" onClick={() => switchView('ABOUT')} className="text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 flex items-center justify-center gap-1.5 mx-auto py-1 transition-colors cursor-pointer">
+                                          <Info size={13}/> System Architecture
+                                      </button>
+                                 </div>
+                             </>
+                         )}
+                     </div>
+                   </div>
+               )}
+           </div>
+
+          {/* RIGHT: ARCHITECTURAL BENTO SHOWCASE (Desktop) */}
+          <div className="hidden md:flex w-[53%] bg-gradient-to-br from-[#070d1f] via-[#0e1a3a] to-[#1a1847] text-white p-10 flex-col justify-between relative overflow-hidden">
+              <div className="pointer-events-none absolute -top-28 -right-20 w-80 h-80 rounded-full bg-sky-400/15 blur-3xl" />
+              <div className="pointer-events-none absolute -bottom-24 -left-20 w-72 h-72 rounded-full bg-indigo-500/20 blur-3xl" />
+              <div
+                className="pointer-events-none absolute inset-0 opacity-20"
+                style={{
+                  backgroundImage: 'radial-gradient(rgba(148,163,184,0.35) 1px, transparent 1px)',
+                  backgroundSize: '24px 24px'
+                }}
+              />
+
+              <div className="relative z-10">
+                  <p className="inline-flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.16em] text-sky-300 mb-3">
+                      {roleMode === 'ADMIN' ? <ShieldCheck size={13} /> : <GraduationCap size={13} />}
+                      <span>{roleMode === 'ADMIN' ? 'Administration Command' : 'Faculty Workspace'} · {currentSchool.code || 'OTA'}</span>
                   </p>
 
-                  {/* Layered White Frosted Glass Timetable Preview Card */}
-                  <div className="relative mb-7">
-                      <div className="p-4 rounded-2xl bg-white/75 backdrop-blur-2xl backdrop-saturate-150 border border-white shadow-[0_20px_48px_-14px_rgba(37,99,235,0.22),inset_0_1px_1px_rgba(255,255,255,1)]">
-                          <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-200/60">
-                              <div className="flex items-center gap-2">
-                                  <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-sm">
-                                      <Calendar size={14} />
-                                  </div>
-                                  <div>
-                                      <div className="text-xs font-extrabold text-slate-900">
-                                          {roleMode === 'ADMIN' ? 'Master Schedule Matrix' : 'Weekly Class Schedule'}
-                                      </div>
-                                      <div className="text-[10px] font-medium text-slate-500">{currentSchool.name}</div>
-                                  </div>
-                              </div>
-                              <span className="px-2.5 py-1 rounded-full bg-emerald-50/90 border border-emerald-200/80 text-emerald-700 text-[10px] font-bold">
-                                  Conflict-Free
-                              </span>
-                          </div>
+                  <h2 className="text-3xl font-extrabold text-white mb-2.5 leading-tight tracking-tight text-balance font-display">
+                      {roleMode === 'ADMIN' ? 'Master Academic Scheduling' : 'Precision Daily Teaching'}
+                  </h2>
+                  <p className="text-slate-300/85 text-xs sm:text-sm leading-relaxed max-w-md">
+                      {roleMode === 'ADMIN' 
+                        ? 'Draft clash-free school timetables automatically or by hand, verify faculty accounts, and publish across every campus device.' 
+                        : 'View your personal teaching grid, inspect room allocations, and coordinate schedule swaps seamlessly.'}
+                  </p>
+              </div>
 
-                          <div className="grid grid-cols-3 gap-2">
-                              <div className="p-2.5 rounded-xl bg-blue-50/85 border border-white ring-1 ring-blue-100">
-                                  <div className="text-[10px] font-bold text-blue-600 uppercase">Period 1</div>
-                                  <div className="text-xs font-extrabold text-slate-900 mt-0.5">
-                                      {roleMode === 'ADMIN' ? 'SS3 Science' : 'Mathematics'}
-                                  </div>
-                              </div>
-                              <div className="p-2.5 rounded-xl bg-indigo-50/85 border border-white ring-1 ring-indigo-100">
-                                  <div className="text-[10px] font-bold text-indigo-600 uppercase">Period 2</div>
-                                  <div className="text-xs font-extrabold text-slate-900 mt-0.5">
-                                      {roleMode === 'ADMIN' ? 'SS2 Commercial' : 'Physics'}
-                                  </div>
-                              </div>
-                              <div className="p-2.5 rounded-xl bg-sky-50/85 border border-white ring-1 ring-sky-100">
-                                  <div className="text-[10px] font-bold text-sky-600 uppercase">Period 3</div>
-                                  <div className="text-xs font-extrabold text-slate-900 mt-0.5">
-                                      {roleMode === 'ADMIN' ? 'JSS3 Gold' : 'Chemistry'}
-                                  </div>
-                              </div>
-                          </div>
+              {/* Architectural Mini Bento Matrix Preview */}
+              <div className="relative z-10 my-6 rounded-2xl bg-white/[0.06] border border-white/12 p-4 backdrop-blur-md shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]">
+                  <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-300/80 mb-3">
+                      <span>{roleMode === 'ADMIN' ? 'Constraint Solver · 38 Teaching Slots' : 'Weekly Faculty Grid · Live Sync'}</span>
+                      <span className="font-mono-num text-emerald-300">0 Clashes</span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-2 text-[11px]">
+                      <div className="rounded-xl bg-blue-500/20 border border-blue-400/25 p-2.5">
+                          <div className="font-mono-num text-[10px] text-sky-200/80">P1 · 08:00</div>
+                          <div className="font-bold text-white truncate mt-0.5">Mathematics</div>
+                          <div className="text-[10px] text-blue-200/75 truncate">SS2 Science</div>
                       </div>
+                      <div className="rounded-xl bg-indigo-500/20 border border-indigo-400/25 p-2.5">
+                          <div className="font-mono-num text-[10px] text-indigo-200/80">P2 · 08:45</div>
+                          <div className="font-bold text-white truncate mt-0.5">Physics Lab</div>
+                          <div className="text-[10px] text-indigo-200/75 truncate">SS3 A</div>
+                      </div>
+                      <div className="rounded-xl bg-emerald-500/20 border border-emerald-400/25 p-2.5">
+                          <div className="font-mono-num text-[10px] text-emerald-200/80">P3 · 09:30</div>
+                          <div className="font-bold text-white truncate mt-0.5">Chemistry</div>
+                          <div className="text-[10px] text-emerald-200/75 truncate">SS1 B</div>
+                      </div>
+                      <div className="rounded-xl bg-white/[0.06] border border-white/10 p-2.5">
+                          <div className="font-mono-num text-[10px] text-slate-300/70">P4 · 10:30</div>
+                          <div className="font-bold text-slate-200 truncate mt-0.5">Preparation</div>
+                          <div className="text-[10px] text-slate-400 truncate">Staff Room</div>
+                      </div>
+                  </div>
+              </div>
 
-                      {/* Overlapping Secondary Frosted Glass Pill */}
-                      <div className="mt-3 flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-white/80 backdrop-blur-xl border border-white shadow-[0_12px_32px_-10px_rgba(37,99,235,0.16),inset_0_1px_0_rgba(255,255,255,1)]">
-                          <div className="flex items-center gap-2.5">
-                              <div className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-100 text-emerald-600 flex items-center justify-center shrink-0">
-                                  <Users size={15} />
-                              </div>
-                              <div>
-                                  <div className="text-xs font-bold text-slate-900">
-                                      {roleMode === 'ADMIN' ? 'Instant Faculty Onboarding' : 'Real-Time Schedule Sync'}
-                                  </div>
-                                  <div className="text-[11px] text-slate-500">
-                                      {roleMode === 'ADMIN' ? 'Approve staff & auto-bind personal classes' : 'Automatically synced with published updates'}
-                                  </div>
-                              </div>
+              <div className="space-y-2.5 relative z-10">
+                  <div className="p-3.5 rounded-2xl bg-white/[0.05] border border-white/10 flex items-center gap-3.5 backdrop-blur-xs">
+                      <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-500/80 to-sky-500/80 text-white flex items-center justify-center shrink-0">
+                          <Calendar size={15} />
+                      </div>
+                      <div className="min-w-0">
+                          <div className="text-xs font-bold text-white">
+                              {roleMode === 'ADMIN' ? 'Auto & Manual Timetable Builders' : 'Organized Weekly View'}
+                          </div>
+                          <div className="text-[11px] text-slate-300/80 truncate">
+                              {roleMode === 'ADMIN' ? 'Solver optimization paired with real-time manual clash guard.' : 'Every class, room, and period clearly structured.'}
                           </div>
                       </div>
                   </div>
-                  
-                  <div className="flex items-center gap-4 pt-4 border-t border-white/90">
-                      <div className="flex -space-x-2.5">
-                          <div className="w-9 h-9 rounded-full ring-2 ring-white bg-white/90 backdrop-blur-md border border-blue-100 flex items-center justify-center text-blue-600 shadow-sm">
-                              <Calendar size={15} />
-                          </div>
-                          <div className="w-9 h-9 rounded-full ring-2 ring-white bg-white/90 backdrop-blur-md border border-emerald-100 flex items-center justify-center text-emerald-600 shadow-sm">
-                              <Users size={15} />
-                          </div>
-                          <div className="w-9 h-9 rounded-full ring-2 ring-white bg-white/90 backdrop-blur-md border border-indigo-100 flex items-center justify-center text-indigo-600 shadow-sm">
-                              <ShieldCheck size={15} />
-                          </div>
+
+                  <div className="p-3.5 rounded-2xl bg-white/[0.05] border border-white/10 flex items-center gap-3.5 backdrop-blur-xs">
+                      <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-emerald-500/80 to-teal-500/80 text-white flex items-center justify-center shrink-0">
+                          <Users size={15} />
                       </div>
-                      <div>
-                          <div className="text-slate-900 text-sm font-bold tracking-tight">
-                              {roleMode === 'ADMIN' ? 'Administration Portal' : 'Faculty Portal'}
+                      <div className="min-w-0">
+                          <div className="text-xs font-bold text-white">
+                              {roleMode === 'ADMIN' ? 'Verified Faculty Governance' : 'Instant Multi-Device Sync'}
                           </div>
-                          <div className="text-slate-500 text-xs">Powered by Pentric</div>
+                          <div className="text-[11px] text-slate-300/80 truncate">
+                              {roleMode === 'ADMIN' ? 'Approve staff accounts and track workload coverage.' : `Dedicated isolated workspace for ${currentSchool.name}.`}
+                          </div>
                       </div>
                   </div>
               </div>
@@ -1096,30 +1349,30 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
 
       {/* Mandatory Password Change Modal */}
       {mustChangePassUser && (
-        <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xl flex items-center justify-center p-4">
-          <form onSubmit={handleMandatoryPasswordChange} className="bg-white/85 backdrop-blur-2xl backdrop-saturate-150 rounded-[2rem] p-8 max-w-md w-full shadow-[0_28px_72px_-16px_rgba(37,99,235,0.2),inset_0_1px_1px_rgba(255,255,255,1)] border border-white animate-in zoom-in-95 text-slate-900">
-            <div className="w-12 h-12 bg-amber-50 border border-amber-200/70 text-amber-600 rounded-2xl flex items-center justify-center mb-4">
-              <Key size={24} />
+        <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <form onSubmit={handleMandatoryPasswordChange} className="studio-popover rounded-3xl p-8 max-w-md w-full text-slate-900 dark:text-slate-100">
+            <div className="w-12 h-12 bg-amber-50 dark:bg-amber-500/15 border border-amber-200/80 dark:border-amber-500/30 text-amber-600 dark:text-amber-400 rounded-2xl flex items-center justify-center mb-4">
+              <Key size={22} />
             </div>
-            <h2 className="text-2xl font-extrabold text-slate-900 mb-2 tracking-tight">Password Change Required</h2>
-            <p className="text-slate-500 text-xs mb-6 leading-relaxed">
-              You are currently using default credentials documented for this system. Please set a new secure password before continuing.
+            <h2 className="text-xl font-extrabold text-slate-900 dark:text-white mb-2 tracking-tight font-display">Password Update Required</h2>
+            <p className="text-slate-500 dark:text-slate-400 text-xs mb-6 leading-relaxed">
+              You are signed in with temporary default credentials. Please choose a personal password to secure your portal.
             </p>
 
             {error && (
-              <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-600 text-xs font-bold rounded-xl flex items-center gap-2">
-                <AlertCircle size={16} /> {error}
+              <div className="mb-4 p-3 bg-red-50/90 dark:bg-red-950/50 border border-red-200/80 dark:border-red-800/50 text-red-600 dark:text-red-300 text-xs font-bold rounded-2xl flex items-center gap-2">
+                <AlertCircle size={15} /> {error}
               </div>
             )}
 
             <div className="space-y-4 mb-6">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">New Password</label>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">New Password</label>
                 <input
                   type="password"
                   value={newMandatoryPass}
                   onChange={e => setNewMandatoryPass(e.target.value)}
-                  className="w-full bg-white/80 border border-white ring-1 ring-slate-200/80 rounded-xl p-3 text-sm font-medium text-slate-900 placeholder:text-slate-400 outline-none focus:border-blue-500 focus:bg-white focus:ring-4 focus:ring-blue-500/15 backdrop-blur-md"
+                  className="w-full studio-input rounded-xl p-3 text-sm font-medium"
                   placeholder="At least 6 characters"
                   required
                 />
@@ -1129,7 +1382,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView, onSwitc
             <button
               type="submit"
               disabled={isLoading}
-              className="w-full py-3.5 bg-gradient-to-r from-blue-600 via-indigo-600 to-violet-600 hover:from-blue-500 hover:via-indigo-500 hover:to-violet-500 text-white font-bold rounded-xl transition text-sm shadow-[0_14px_30px_-8px_rgba(79,70,229,0.5),inset_0_1px_1px_rgba(255,255,255,0.4)]"
+              className="studio-btn-primary w-full py-3.5 rounded-xl text-sm cursor-pointer"
             >
               {isLoading ? 'Updating Password...' : 'Save & Continue to Dashboard'}
             </button>

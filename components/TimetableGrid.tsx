@@ -1,7 +1,8 @@
 import React from 'react';
-import { Teacher, Room, Subject, TimetableGrid as TGridType } from '../types';
+import { AppSettings, Teacher, Room, Subject, TimetableGrid as TGridType } from '../types';
 import { DAYS, ALL_SUBJECTS } from '../constants';
 import { storage } from '../services/storage';
+import { buildBellSchedule } from '../services/bellSchedule';
 import { Lock, Clock, BookOpen, Calendar } from 'lucide-react';
 
 interface Props {
@@ -13,68 +14,56 @@ interface Props {
   teachers?: Teacher[];
   rooms?: Room[];
   subjects?: Subject[];
+  settings?: AppSettings;
   themeVariant?: 'light' | 'dark_purple' | 'dark_cyan';
 }
 
-const GRID_COLUMNS = [
-  { type: 'PERIOD', index: 0, label: 'P1', time: '8:05 - 8:45' },
-  { type: 'PERIOD', index: 1, label: 'P2', time: '8:45 - 9:25' },
-  { type: 'PERIOD', index: 2, label: 'P3', time: '9:25 - 10:05' },
-  { type: 'PERIOD', index: 3, label: 'P4', time: '10:05 - 10:45' },
-  { type: 'BREAK', label: 'SHORT BREAK', sub: '15 MIN', time: '10:45 - 11:00' },
-  { type: 'PERIOD', index: 4, label: 'P5', time: '11:00 - 11:40' },
-  { type: 'PERIOD', index: 5, label: 'P6', time: '11:40 - 12:20' },
-  { type: 'PERIOD', index: 6, label: 'P7', time: '12:20 - 1:00' },
-  { type: 'BREAK', label: 'LUNCH BREAK', sub: '30 MIN', time: '1:00 - 1:30' },
-  { type: 'PERIOD', index: 7, label: 'P8', time: '1:30 - 2:10' },
-];
-
 const SUBJECT_COLOR_BY_KEY: Record<string, string> = {
-  MTH: 'bg-blue-50/90 text-blue-900 border-blue-200/80 hover:bg-blue-100/80',
-  MATH: 'bg-blue-50/90 text-blue-900 border-blue-200/80 hover:bg-blue-100/80',
-  ENG: 'bg-indigo-50/90 text-indigo-900 border-indigo-200/80 hover:bg-indigo-100/80',
-  ENGL: 'bg-indigo-50/90 text-indigo-900 border-indigo-200/80 hover:bg-indigo-100/80',
-  PHY: 'bg-emerald-50/90 text-emerald-900 border-emerald-200/80 hover:bg-emerald-100/80',
-  PHYS: 'bg-emerald-50/90 text-emerald-900 border-emerald-200/80 hover:bg-emerald-100/80',
-  CHM: 'bg-teal-50/90 text-teal-900 border-teal-200/80 hover:bg-teal-100/80',
-  CHEM: 'bg-teal-50/90 text-teal-900 border-teal-200/80 hover:bg-teal-100/80',
-  BIO: 'bg-green-50/90 text-green-900 border-green-200/80 hover:bg-green-100/80',
-  BIOL: 'bg-green-50/90 text-green-900 border-green-200/80 hover:bg-green-100/80',
-  GOV: 'bg-slate-100 text-slate-900 border-slate-300/80 hover:bg-slate-200/70',
-  GOVE: 'bg-slate-100 text-slate-900 border-slate-300/80 hover:bg-slate-200/70',
-  LIT: 'bg-sky-50/90 text-sky-900 border-sky-200/80 hover:bg-sky-100/80',
-  LITE: 'bg-sky-50/90 text-sky-900 border-sky-200/80 hover:bg-sky-100/80',
-  ACC: 'bg-amber-50/90 text-amber-900 border-amber-200/80 hover:bg-amber-100/80',
-  ACCO: 'bg-amber-50/90 text-amber-900 border-amber-200/80 hover:bg-amber-100/80',
-  ECO: 'bg-rose-50/90 text-rose-900 border-rose-200/80 hover:bg-rose-100/80',
-  ECON: 'bg-rose-50/90 text-rose-900 border-rose-200/80 hover:bg-rose-100/80',
-  DGT: 'bg-cyan-50/90 text-cyan-900 border-cyan-200/80 hover:bg-cyan-100/80',
-  CIVI: 'bg-stone-100 text-stone-900 border-stone-200 hover:bg-stone-200/70',
-  BUSI: 'bg-orange-50/90 text-orange-900 border-orange-200/80 hover:bg-orange-100/80',
+  MTH: 'bg-gradient-to-br from-blue-50 to-indigo-50/90 text-blue-950 border-blue-200/90 hover:from-blue-100/80 hover:to-indigo-100/80',
+  MATH: 'bg-gradient-to-br from-blue-50 to-indigo-50/90 text-blue-950 border-blue-200/90 hover:from-blue-100/80 hover:to-indigo-100/80',
+  ENG: 'bg-gradient-to-br from-indigo-50 to-violet-50/90 text-indigo-950 border-indigo-200/90 hover:from-indigo-100/80 hover:to-violet-100/80',
+  ENGL: 'bg-gradient-to-br from-indigo-50 to-violet-50/90 text-indigo-950 border-indigo-200/90 hover:from-indigo-100/80 hover:to-violet-100/80',
+  PHY: 'bg-gradient-to-br from-emerald-50 to-teal-50/90 text-emerald-950 border-emerald-200/90 hover:from-emerald-100/80 hover:to-teal-100/80',
+  PHYS: 'bg-gradient-to-br from-emerald-50 to-teal-50/90 text-emerald-950 border-emerald-200/90 hover:from-emerald-100/80 hover:to-teal-100/80',
+  CHM: 'bg-gradient-to-br from-teal-50 to-cyan-50/90 text-teal-950 border-teal-200/90 hover:from-teal-100/80 hover:to-cyan-100/80',
+  CHEM: 'bg-gradient-to-br from-teal-50 to-cyan-50/90 text-teal-950 border-teal-200/90 hover:from-teal-100/80 hover:to-cyan-100/80',
+  BIO: 'bg-gradient-to-br from-green-50 to-emerald-50/90 text-green-950 border-green-200/90 hover:from-green-100/80 hover:to-emerald-100/80',
+  BIOL: 'bg-gradient-to-br from-green-50 to-emerald-50/90 text-green-950 border-green-200/90 hover:from-green-100/80 hover:to-emerald-100/80',
+  GOV: 'bg-gradient-to-br from-slate-100 to-purple-50/60 text-slate-900 border-slate-300/80 hover:from-slate-200/70',
+  GOVE: 'bg-gradient-to-br from-slate-100 to-purple-50/60 text-slate-900 border-slate-300/80 hover:from-slate-200/70',
+  LIT: 'bg-gradient-to-br from-sky-50 to-cyan-50/90 text-sky-950 border-sky-200/90 hover:from-sky-100/80 hover:to-cyan-100/80',
+  LITE: 'bg-gradient-to-br from-sky-50 to-cyan-50/90 text-sky-950 border-sky-200/90 hover:from-sky-100/80 hover:to-cyan-100/80',
+  ACC: 'bg-gradient-to-br from-amber-50 to-orange-50/85 text-amber-950 border-amber-200/90 hover:from-amber-100/80 hover:to-orange-100/80',
+  ACCO: 'bg-gradient-to-br from-amber-50 to-orange-50/85 text-amber-950 border-amber-200/90 hover:from-amber-100/80 hover:to-orange-100/80',
+  ECO: 'bg-gradient-to-br from-rose-50 to-pink-50/85 text-rose-950 border-rose-200/90 hover:from-rose-100/80 hover:to-pink-100/80',
+  ECON: 'bg-gradient-to-br from-rose-50 to-pink-50/85 text-rose-950 border-rose-200/90 hover:from-rose-100/80 hover:to-pink-100/80',
+  DGT: 'bg-gradient-to-br from-cyan-50 to-sky-50/90 text-cyan-950 border-cyan-200/90 hover:from-cyan-100/80 hover:to-sky-100/80',
+  CIVI: 'bg-gradient-to-br from-stone-100 to-amber-50/50 text-stone-900 border-stone-200 hover:bg-stone-200/70',
+  BUSI: 'bg-gradient-to-br from-orange-50 to-amber-50/85 text-orange-950 border-orange-200/90 hover:from-orange-100/80',
 };
 
 const DARK_SUBJECT_COLOR_BY_KEY: Record<string, string> = {
-  MTH: 'bg-violet-500/20 text-violet-100 border-violet-400/40 hover:bg-violet-500/30',
-  MATH: 'bg-violet-500/20 text-violet-100 border-violet-400/40 hover:bg-violet-500/30',
-  ENG: 'bg-indigo-500/20 text-indigo-100 border-indigo-400/40 hover:bg-indigo-500/30',
-  ENGL: 'bg-indigo-500/20 text-indigo-100 border-indigo-400/40 hover:bg-indigo-500/30',
-  PHY: 'bg-emerald-500/20 text-emerald-100 border-emerald-400/40 hover:bg-emerald-500/30',
-  PHYS: 'bg-emerald-500/20 text-emerald-100 border-emerald-400/40 hover:bg-emerald-500/30',
-  CHM: 'bg-teal-500/20 text-teal-100 border-teal-400/40 hover:bg-teal-500/30',
-  CHEM: 'bg-teal-500/20 text-teal-100 border-teal-400/40 hover:bg-teal-500/30',
-  BIO: 'bg-green-500/20 text-green-100 border-green-400/40 hover:bg-green-500/30',
-  BIOL: 'bg-green-500/20 text-green-100 border-green-400/40 hover:bg-green-500/30',
-  GOV: 'bg-purple-500/20 text-purple-100 border-purple-400/40 hover:bg-purple-500/30',
-  GOVE: 'bg-purple-500/20 text-purple-100 border-purple-400/40 hover:bg-purple-500/30',
-  LIT: 'bg-sky-500/20 text-sky-100 border-sky-400/40 hover:bg-sky-500/30',
-  LITE: 'bg-sky-500/20 text-sky-100 border-sky-400/40 hover:bg-sky-500/30',
-  ACC: 'bg-amber-500/20 text-amber-100 border-amber-400/40 hover:bg-amber-500/30',
-  ACCO: 'bg-amber-500/20 text-amber-100 border-amber-400/40 hover:bg-amber-500/30',
-  ECO: 'bg-rose-500/20 text-rose-100 border-rose-400/40 hover:bg-rose-500/30',
-  ECON: 'bg-rose-500/20 text-rose-100 border-rose-400/40 hover:bg-rose-500/30',
-  DGT: 'bg-cyan-500/20 text-cyan-100 border-cyan-400/40 hover:bg-cyan-500/30',
-  CIVI: 'bg-fuchsia-500/20 text-fuchsia-100 border-fuchsia-400/40 hover:bg-fuchsia-500/30',
-  BUSI: 'bg-orange-500/20 text-orange-100 border-orange-400/40 hover:bg-orange-500/30',
+  MTH: 'bg-gradient-to-br from-violet-500/25 to-indigo-500/15 text-violet-100 border-violet-400/40 hover:from-violet-500/35',
+  MATH: 'bg-gradient-to-br from-violet-500/25 to-indigo-500/15 text-violet-100 border-violet-400/40 hover:from-violet-500/35',
+  ENG: 'bg-gradient-to-br from-indigo-500/25 to-blue-500/15 text-indigo-100 border-indigo-400/40 hover:from-indigo-500/35',
+  ENGL: 'bg-gradient-to-br from-indigo-500/25 to-blue-500/15 text-indigo-100 border-indigo-400/40 hover:from-indigo-500/35',
+  PHY: 'bg-gradient-to-br from-emerald-500/25 to-teal-500/15 text-emerald-100 border-emerald-400/40 hover:from-emerald-500/35',
+  PHYS: 'bg-gradient-to-br from-emerald-500/25 to-teal-500/15 text-emerald-100 border-emerald-400/40 hover:from-emerald-500/35',
+  CHM: 'bg-gradient-to-br from-teal-500/25 to-cyan-500/15 text-teal-100 border-teal-400/40 hover:from-teal-500/35',
+  CHEM: 'bg-gradient-to-br from-teal-500/25 to-cyan-500/15 text-teal-100 border-teal-400/40 hover:from-teal-500/35',
+  BIO: 'bg-gradient-to-br from-green-500/25 to-emerald-500/15 text-green-100 border-green-400/40 hover:from-green-500/35',
+  BIOL: 'bg-gradient-to-br from-green-500/25 to-emerald-500/15 text-green-100 border-green-400/40 hover:from-green-500/35',
+  GOV: 'bg-gradient-to-br from-purple-500/25 to-fuchsia-500/15 text-purple-100 border-purple-400/40 hover:from-purple-500/35',
+  GOVE: 'bg-gradient-to-br from-purple-500/25 to-fuchsia-500/15 text-purple-100 border-purple-400/40 hover:from-purple-500/35',
+  LIT: 'bg-gradient-to-br from-sky-500/25 to-cyan-500/15 text-sky-100 border-sky-400/40 hover:from-sky-500/35',
+  LITE: 'bg-gradient-to-br from-sky-500/25 to-cyan-500/15 text-sky-100 border-sky-400/40 hover:from-sky-500/35',
+  ACC: 'bg-gradient-to-br from-amber-500/25 to-orange-500/15 text-amber-100 border-amber-400/40 hover:from-amber-500/35',
+  ACCO: 'bg-gradient-to-br from-amber-500/25 to-orange-500/15 text-amber-100 border-amber-400/40 hover:from-amber-500/35',
+  ECO: 'bg-gradient-to-br from-rose-500/25 to-pink-500/15 text-rose-100 border-rose-400/40 hover:from-rose-500/35',
+  ECON: 'bg-gradient-to-br from-rose-500/25 to-pink-500/15 text-rose-100 border-rose-400/40 hover:from-rose-500/35',
+  DGT: 'bg-gradient-to-br from-cyan-500/25 to-sky-500/15 text-cyan-100 border-cyan-400/40 hover:from-cyan-500/35',
+  CIVI: 'bg-gradient-to-br from-fuchsia-500/25 to-purple-500/15 text-fuchsia-100 border-fuchsia-400/40 hover:from-fuchsia-500/35',
+  BUSI: 'bg-gradient-to-br from-orange-500/25 to-amber-500/15 text-orange-100 border-orange-400/40 hover:from-orange-500/35',
 };
 
 function getSubjectStyle(subjectId: string, subjectCode?: string, isDark?: boolean): string {
@@ -97,11 +86,22 @@ export const TimetableGrid: React.FC<Props> = ({
   teachers: propsTeachers,
   rooms: propsRooms,
   subjects: propsSubjects,
+  settings: propsSettings,
   themeVariant = 'light',
 }) => {
   const teachers = propsTeachers || storage.getTeachers();
   const rooms = propsRooms || storage.getRooms();
   const configuredSubjects = propsSubjects || storage.getSubjects();
+  const effectiveSettings = propsSettings || storage.getSettings();
+  const bellSchedule = buildBellSchedule(effectiveSettings);
+  const gridColumns = bellSchedule.columns.map(col => ({
+    ...col,
+    sub: col.label.includes('SHORT')
+      ? `${bellSchedule.shortBreak.duration} MIN`
+      : col.label.includes('LUNCH')
+        ? `${bellSchedule.lunchBreak.duration} MIN`
+        : '',
+  }));
   const classData = timetable ? timetable[classId] : null;
 
   const isDark = themeVariant !== 'light';
@@ -199,7 +199,7 @@ export const TimetableGrid: React.FC<Props> = ({
           <thead>
             <tr className={`border-b text-[11px] font-semibold uppercase tracking-wider ${isDark ? darkHeaderRow : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
               <th className={`p-2.5 sticky left-0 z-20 border-r w-16 text-center ${isDark ? darkStickyCol : 'bg-slate-100 border-slate-200'}`}>Day</th>
-              {GRID_COLUMNS.map((col, i) => (
+              {gridColumns.map((col, i) => (
                 <th
                   key={i}
                   className={`p-2 border-r ${col.type === 'BREAK' ? 'min-w-[66px] w-16' : 'min-w-[88px] xl:min-w-[96px]'} text-center last:border-r-0 ${isDark ? darkCellBorder : 'border-slate-200'}`}
@@ -227,7 +227,7 @@ export const TimetableGrid: React.FC<Props> = ({
                 <td className={`sticky left-0 z-10 p-2.5 font-bold border-r text-center uppercase tracking-wide ${isDark ? darkStickyCol : 'text-slate-800 bg-slate-50 border-slate-200'}`}>
                   {day.substring(0, 3)}
                 </td>
-                {GRID_COLUMNS.map((col, i) => {
+                {gridColumns.map((col, i) => {
                   if (col.type === 'BREAK') {
                     return (
                       <td key={i} className={`border-r text-center p-2 ${isDark ? `bg-amber-500/5 ${darkCellBorder}` : 'bg-amber-50/30 border-slate-200/70'}`}>

@@ -3,6 +3,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import fs from 'fs';
 import firebaseConfigJson from '../firebase-applet-config.json' with { type: 'json' };
+import { enforceListRetentionAndBudget, FIRESTORE_SAFE_DOC_BYTES, getUtf8ByteLength } from './retention';
 
 const projectId = process.env.VITE_FIREBASE_PROJECT_ID || firebaseConfigJson.projectId || 'ota-smart-timetable';
 const firestoreDatabaseId = firebaseConfigJson.firestoreDatabaseId;
@@ -111,6 +112,38 @@ try {
 export const clientDb = clientDbInstance;
 export const hasAdminCredentials = !!credential;
 
+const keyWriteQueues = new Map<string, Promise<any>>();
+const keyLastWriteTimestamp = new Map<string, number>();
+
+function nextMonotonicWriteTimestamp(key: string): number {
+  const now = Date.now();
+  const prev = keyLastWriteTimestamp.get(key) || 0;
+  const next = now > prev ? now : prev + 1;
+  keyLastWriteTimestamp.set(key, next);
+  return next;
+}
+
+export function getLastFirestoreWriteAt(key: string): number {
+  return keyLastWriteTimestamp.get(key) || 0;
+}
+
+function enqueueFirestoreKeyWrite<R>(key: string, fn: () => Promise<R>): Promise<R> {
+  const prev = keyWriteQueues.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.then(() => undefined, () => undefined);
+  keyWriteQueues.set(key, cleanup);
+  cleanup.then(() => {
+    if (keyWriteQueues.get(key) === cleanup) {
+      keyWriteQueues.delete(key);
+    }
+  });
+  return next;
+}
+
+export function isFirestoreKeyWriteActive(key: string): boolean {
+  return keyWriteQueues.has(key);
+}
+
 export async function getOtaStoreDocFromFirestore(key: string): Promise<any | undefined> {
   try {
     if (credential && adminDb) {
@@ -128,95 +161,121 @@ export async function getOtaStoreDocFromFirestore(key: string): Promise<any | un
   }
 }
 
-export async function syncOtaStoreDocToFirestore(key: string, payload: any): Promise<boolean> {
-  try {
-    let cleanPayload = JSON.parse(JSON.stringify(payload ?? null));
-    if (key === 'app_state' && cleanPayload && typeof cleanPayload === 'object' && cleanPayload.keys) {
-      // Prevent 1MB limit exceed: individual documents store timetables & history authoritatively
-      const shallowKeys = { ...cleanPayload.keys };
-      delete shallowKeys.ota_timetable_v2;
-      delete shallowKeys.ota_timetable_published_v2;
-      delete shallowKeys.ota_history_v2;
-      cleanPayload = { ...cleanPayload, keys: shallowKeys };
+export function syncOtaStoreDocToFirestore(key: string, payload: any): Promise<boolean> {
+  return enqueueFirestoreKeyWrite(key, async () => {
+    try {
+      let cleanPayload = JSON.parse(JSON.stringify(payload ?? null));
+      if (key === 'app_state' && cleanPayload && typeof cleanPayload === 'object' && cleanPayload.keys) {
+        // Prevent 1MB limit exceed: individual documents store timetables & history authoritatively
+        const shallowKeys = { ...cleanPayload.keys };
+        delete shallowKeys.ota_timetable_v2;
+        delete shallowKeys.ota_timetable_published_v2;
+        delete shallowKeys.ota_history_v2;
+        cleanPayload = { ...cleanPayload, keys: shallowKeys };
+      }
+      if (Array.isArray(cleanPayload)) {
+        cleanPayload = enforceListRetentionAndBudget(key, cleanPayload);
+      }
+      const docBytes = getUtf8ByteLength({ payload: cleanPayload, updatedAt: Date.now() });
+      if (docBytes > 980_000) {
+        console.warn(`[Firestore Cloud Sync] Document ${key} size (${docBytes} bytes) approaches Firestore 1 MiB limit; skipping unsafe oversized write.`);
+        return false;
+      } else if (docBytes > FIRESTORE_SAFE_DOC_BYTES) {
+        console.warn(`[Firestore Cloud Sync] Document ${key} payload size (${docBytes} bytes) exceeds 720 KB safe target.`);
+      }
+      const now = nextMonotonicWriteTimestamp(key);
+      if (credential && adminDb) {
+        await adminDb.collection('ota_app_store').doc(key).set({
+          payload: cleanPayload,
+          updatedAt: now
+        });
+        return true;
+      }
+      if (clientDb) {
+        await clientSetDoc(clientDoc(clientDb, 'ota_app_store', key), {
+          payload: cleanPayload,
+          updatedAt: now
+        });
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.warn(`[Firestore Cloud Sync] syncOtaStoreDocToFirestore(${key}) notice:`, err);
+      return false;
     }
-    const now = Date.now();
-    if (credential && adminDb) {
-      await adminDb.collection('ota_app_store').doc(key).set({
-        payload: cleanPayload,
-        updatedAt: now
-      });
-      return true;
-    }
-    if (clientDb) {
-      await clientSetDoc(clientDoc(clientDb, 'ota_app_store', key), {
-        payload: cleanPayload,
-        updatedAt: now
-      });
-      return true;
-    }
-    return false;
-  } catch (err) {
-    console.warn(`[Firestore Cloud Sync] syncOtaStoreDocToFirestore(${key}) notice:`, err);
-    return false;
-  }
+  });
 }
 
-export async function updateOtaStoreListInFirestore<T = any>(
+export function updateOtaStoreListInFirestore<T = any>(
   key: string,
   mutator: (currentList: T[]) => T[]
 ): Promise<T[] | null> {
-  const now = Date.now();
-  const normalizeList = (raw: any): T[] => {
-    if (Array.isArray(raw)) return raw.filter((i: any) => i !== null && i !== undefined);
-    if (raw && typeof raw === 'object') return Object.values(raw).filter((i: any) => i !== null && i !== undefined) as T[];
-    return [];
-  };
+  return enqueueFirestoreKeyWrite(key, async () => {
+    const normalizeList = (raw: any): T[] => {
+      if (Array.isArray(raw)) return raw.filter((i: any) => i !== null && i !== undefined);
+      if (raw && typeof raw === 'object') return Object.values(raw).filter((i: any) => i !== null && i !== undefined) as T[];
+      return [];
+    };
 
-  try {
-    if (credential && adminDb) {
-      const docRef = adminDb.collection('ota_app_store').doc(key);
-      const updated = await adminDb.runTransaction(async (tx) => {
-        const snap = await tx.get(docRef);
-        const current = snap.exists ? normalizeList(snap.data()?.payload) : [];
-        const next = JSON.parse(JSON.stringify(mutator([...current])));
-        tx.set(docRef, { payload: next, updatedAt: now });
-        return next;
-      });
-      return updated;
-    }
-    if (clientDb) {
-      const docRef = clientDoc(clientDb, 'ota_app_store', key);
-      const updated = await clientRunTransaction(clientDb, async (tx) => {
-        const snap = await tx.get(docRef);
-        const current = snap.exists() ? normalizeList(snap.data()?.payload) : [];
-        const next = JSON.parse(JSON.stringify(mutator([...current])));
-        tx.set(docRef, { payload: next, updatedAt: now });
-        return next;
-      });
-      return updated;
+    const runOnce = async (): Promise<T[] | null> => {
+      const now = nextMonotonicWriteTimestamp(key);
+      if (credential && adminDb) {
+        const docRef = adminDb.collection('ota_app_store').doc(key);
+        return await adminDb.runTransaction(async (tx) => {
+          const snap = await tx.get(docRef);
+          const current = snap.exists ? normalizeList(snap.data()?.payload) : [];
+          const mutated = JSON.parse(JSON.stringify(mutator([...current])));
+          const next = enforceListRetentionAndBudget(key, Array.isArray(mutated) ? mutated : []);
+          tx.set(docRef, { payload: next, updatedAt: now });
+          return next;
+        });
+      }
+      if (clientDb) {
+        const docRef = clientDoc(clientDb, 'ota_app_store', key);
+        return await clientRunTransaction(clientDb, async (tx) => {
+          const snap = await tx.get(docRef);
+          const current = snap.exists() ? normalizeList(snap.data()?.payload) : [];
+          const mutated = JSON.parse(JSON.stringify(mutator([...current])));
+          const next = enforceListRetentionAndBudget(key, Array.isArray(mutated) ? mutated : []);
+          tx.set(docRef, { payload: next, updatedAt: now });
+          return next;
+        });
+      }
+      return null;
+    };
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await runOnce();
+      } catch (err) {
+        if (attempt === 2) {
+          console.warn(`[Firestore Cloud Sync] updateOtaStoreListInFirestore(${key}) notice:`, err);
+          return null;
+        }
+        await new Promise(r => setTimeout(r, 100 * (attempt + 1)));
+      }
     }
     return null;
-  } catch (err) {
-    console.warn(`[Firestore Cloud Sync] updateOtaStoreListInFirestore(${key}) notice:`, err);
-    return null;
-  }
+  });
 }
 
-export async function deleteOtaStoreDocFromFirestore(key: string): Promise<boolean> {
-  try {
-    if (credential && adminDb) {
-      await adminDb.collection('ota_app_store').doc(key).delete();
-      return true;
+export function deleteOtaStoreDocFromFirestore(key: string): Promise<boolean> {
+  return enqueueFirestoreKeyWrite(key, async () => {
+    try {
+      if (credential && adminDb) {
+        await adminDb.collection('ota_app_store').doc(key).delete();
+        return true;
+      }
+      if (clientDb) {
+        await clientDeleteDoc(clientDoc(clientDb, 'ota_app_store', key));
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.warn(`[Firestore Cloud Sync] deleteOtaStoreDocFromFirestore(${key}) notice:`, err);
+      return false;
     }
-    if (clientDb) {
-      await clientDeleteDoc(clientDoc(clientDb, 'ota_app_store', key));
-      return true;
-    }
-    return false;
-  } catch (err) {
-    console.warn(`[Firestore Cloud Sync] deleteOtaStoreDocFromFirestore(${key}) notice:`, err);
-    return false;
-  }
+  });
 }
 
 export async function syncSchoolDocToFirestore(school: any): Promise<boolean> {

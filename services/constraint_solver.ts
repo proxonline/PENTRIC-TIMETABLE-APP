@@ -12,6 +12,7 @@ import {
 } from '../types';
 import { PARALLEL_SUBJECTS, DAYS, TIMETABLE_CONFIG } from '../constants';
 import { getEligibleSubjectsForClass, resolveMaxPerDay, isTeacherQualifiedForSubject } from './curriculum_eligibility';
+import { extractUniqueCellTeacherIds } from './clashDetection';
 
 const MAX_PERIODS = TIMETABLE_CONFIG.PERIODS_PER_DAY;
 const DAYS_COUNT = TIMETABLE_CONFIG.DAYS_COUNT;
@@ -153,8 +154,11 @@ export class ConstraintSolver {
     }
 
     private getTeacherMaxWeeklyCap(teacher?: Teacher): number {
-        const raw = (teacher as any)?.maxPeriodsPerWeek;
-        return typeof raw === 'number' && raw > 0 ? Math.min(raw, 38) : 38;
+        const raw = teacher?.maxPeriodsPerWeek;
+        if (typeof raw === 'number' && raw > 0) return Math.min(raw, 38);
+        const globalCap = this.config.maxWeeklyPeriodsPerTeacher;
+        if (typeof globalCap === 'number' && globalCap > 0) return Math.min(globalCap, 38);
+        return 38;
     }
 
     private checkTeacherOverbooking() {
@@ -176,8 +180,9 @@ export class ConstraintSolver {
         for (const tid in teacherTotalLoad) {
             const load = teacherTotalLoad[tid];
             const teacher = this.teacherMap.get(tid);
-            if (load > 38) {
-                const msg = `Teacher ${teacher?.name || tid} is assigned ${load} periods/week (max physical capacity is 38).`;
+            const cap = this.getTeacherMaxWeeklyCap(teacher);
+            if (load > cap) {
+                const msg = `Teacher ${teacher?.name || tid} is assigned ${load} periods/week (exceeds cap of ${cap} periods).`;
                 this.bottlenecks.add(msg);
                 if (this.onProgress) {
                     this.onProgress(0, `Warning: ${msg}`);
@@ -208,14 +213,7 @@ export class ConstraintSolver {
     }
 
     private extractCellTeacherIds(cell?: TimetableCell | null): string[] {
-        if (!cell) return [];
-        if (cell.teacherIds && cell.teacherIds.length > 0) {
-            return cell.teacherIds.filter(t => t && t !== 'SYSTEM');
-        }
-        if (cell.teacherId && cell.teacherId !== 'SYSTEM') {
-            return [cell.teacherId];
-        }
-        return [];
+        return extractUniqueCellTeacherIds(cell);
     }
 
     private countTeacherAvailableSlots(teacher: Teacher, morningOnly: boolean): number {
@@ -304,10 +302,6 @@ export class ConstraintSolver {
                     return t && isTeacherQualifiedForSubject(t, sub);
                 });
                 if (validTids.length > 0) {
-                    if (isParallel) {
-                        validTids.forEach(tid => projectedTeacherCounts.set(tid, (projectedTeacherCounts.get(tid) || 0) + countNeeded));
-                        return { primary: validTids, candidates: [validTids], isParallel };
-                    }
                     const sortedAssigned = [...validTids].sort(
                         (a, b) => (projectedTeacherCounts.get(a) || 0) - (projectedTeacherCounts.get(b) || 0)
                     );
@@ -330,23 +324,31 @@ export class ConstraintSolver {
             }
 
             if (isParallel) {
-                const assignedTeachers = classAssigned.length > 0 ? classAssigned : allQualified;
-                const sortedPool = [...assignedTeachers].sort(
-                    (a, b) => (projectedTeacherCounts.get(a.id) || 0) - (projectedTeacherCounts.get(b.id) || 0)
-                );
+                // Strictly assign AT MOST ONE qualified teacher per class slot (zero Extraclash),
+                // ranking the qualified pool as single-teacher backups so the solver switches dynamically on clashes.
+                const pool = classAssigned.length > 0 ? classAssigned : allQualified;
+                const poolIds = new Set(pool.map(t => t.id));
+                const combinedPool = [
+                    ...pool,
+                    ...allQualified.filter(t => !poolIds.has(t.id))
+                ];
+                const sortedPool = combinedPool.sort((a, b) => {
+                    const inPoolA = poolIds.has(a.id) ? 0 : 1;
+                    const inPoolB = poolIds.has(b.id) ? 0 : 1;
+                    if (inPoolA !== inPoolB) return inPoolA - inPoolB;
+                    return (projectedTeacherCounts.get(a.id) || 0) - (projectedTeacherCounts.get(b.id) || 0);
+                });
                 const underloaded = sortedPool.filter(t => ((projectedTeacherCounts.get(t.id) || 0) + countNeeded) <= this.getTeacherMaxWeeklyCap(t));
                 const fallbackCap = sortedPool.filter(t => ((projectedTeacherCounts.get(t.id) || 0) + countNeeded) <= 38);
-                const selected = (underloaded.length > 0 ? underloaded : fallbackCap).slice(0, 2);
-                const primary = selected.map(t => t.id);
-                const candidates: string[][] = [];
+                const ordered = underloaded.length > 0
+                    ? [...underloaded, ...sortedPool.filter(t => !underloaded.includes(t))]
+                    : [...fallbackCap, ...sortedPool.filter(t => !fallbackCap.includes(t))];
+                const candidates = ordered.map(t => [t.id]);
+                const primary = candidates[0] || [];
                 if (primary.length > 0) {
-                    candidates.push(primary);
-                    primary.forEach(tid => projectedTeacherCounts.set(tid, (projectedTeacherCounts.get(tid) || 0) + countNeeded));
+                    projectedTeacherCounts.set(primary[0], (projectedTeacherCounts.get(primary[0]) || 0) + countNeeded);
                 }
-                for (const t of sortedPool) {
-                    candidates.push([t.id]);
-                }
-                return { primary: primary.length > 0 ? primary : (candidates[0] || []), candidates, isParallel };
+                return { primary, candidates, isParallel };
             }
 
             // Rank candidates: class-assigned underloaded -> school-wide underloaded -> remaining within cap
@@ -486,24 +488,59 @@ export class ConstraintSolver {
     }
 
     private applyManualLock(classId: string, d: number, p: number, cell: TimetableCell) {
+        if (this.isMandatedFreeSlot('', d, p)) return;
         const cIdx = this.classToIndex.get(classId);
         if (cIdx === undefined) return;
 
-        this.state.grid[classId][d][p] = cell;
+        const rawTids = this.extractCellTeacherIds(cell);
+        if (rawTids.length > 1) {
+            this.bottlenecks.add(`Manual Lock Extraclash Sanitized: Reduced ${rawTids.length} co-teachers to 1 in ${classId} on ${DAYS[d]} P${p + 1}.`);
+        }
 
-        const tids = this.extractCellTeacherIds(cell);
-        tids.forEach(tid => {
+        // Only keep at most 1 non-clashing, available teacher on manual lock to preserve zero-interclash, zero-extraclash & availability invariants
+        let chosenTid = '';
+        for (const tid of rawTids) {
             const tIdx = this.teacherToIndex.get(tid);
+            if (tIdx === undefined) {
+                chosenTid = tid;
+                break;
+            }
+            const tObj = this.teacherMap.get(tid);
+            const tName = tObj?.name || tid;
+            if (tObj?.availability?.[d]?.[p] === Availability.UNAVAILABLE) {
+                this.bottlenecks.add(`Manual Lock Availability Conflict Prevented: Teacher ${tName} is UNAVAILABLE in ${classId} on ${DAYS[d]} P${p + 1}; cleared unavailable assignment.`);
+                continue;
+            }
+            const existingClassId = this.state.teacherSchedule[tIdx][d][p];
+            if (!existingClassId || existingClassId === classId) {
+                chosenTid = tid;
+                break;
+            } else {
+                this.bottlenecks.add(`Manual Lock Interclash Prevented: Teacher ${tName} is already locked in ${existingClassId} on ${DAYS[d]} P${p + 1}; cleared duplicate assignment from ${classId}.`);
+            }
+        }
+
+        const sanitizedCell: TimetableCell = {
+            ...cell,
+            teacherId: chosenTid,
+            teacherIds: chosenTid ? [chosenTid] : [],
+            classId
+        };
+
+        this.state.grid[classId][d][p] = sanitizedCell;
+
+        if (chosenTid) {
+            const tIdx = this.teacherToIndex.get(chosenTid);
             if (tIdx !== undefined) {
                 this.state.teacherSchedule[tIdx][d][p] = classId;
                 this.state.teacherDailyLoad[tIdx][d]++;
                 this.state.teacherWeeklyLoad[tIdx]++;
             }
-        });
+        }
 
-        this.state.classDailySubjects[cIdx][d].add(cell.subjectId);
+        this.state.classDailySubjects[cIdx][d].add(sanitizedCell.subjectId);
         this.state.classDailyLoad[cIdx][d]++;
-        const sub = this.subjectMap.get(cell.subjectId);
+        const sub = this.subjectMap.get(sanitizedCell.subjectId);
         if (sub?.isCore) {
             this.state.classDailyCoreCount[cIdx][d]++;
         }
@@ -607,7 +644,7 @@ export class ConstraintSolver {
         if (teacher.availability?.[d]?.[p] === Availability.UNAVAILABLE) return false;
         if (duration === 2 && teacher.availability?.[d]?.[p + 1] === Availability.UNAVAILABLE) return false;
 
-        if (checkWeeklyCap && this.state.teacherWeeklyLoad[tIdx] + duration > 38) return false;
+        if (checkWeeklyCap && this.state.teacherWeeklyLoad[tIdx] + duration > this.getTeacherMaxWeeklyCap(teacher)) return false;
 
         const maxConsecutive = this.config.maxConsecutiveTeacherPeriods || 4;
         let consecutive = duration;
@@ -683,9 +720,11 @@ export class ConstraintSolver {
                     const gapAfter = this.computeTeacherIdleGapsOnDay(tIdx, d, p);
                     score -= gapAfter * (goal === 'TEACHER_FRIENDLY' ? 16 : 8);
 
-                    const avail = tObj.availability?.[d]?.[p];
-                    if (avail === Availability.PREFER) score += (goal === 'TEACHER_FRIENDLY' ? 40 : 20);
-                    if (avail === Availability.AVOID) score -= (goal === 'TEACHER_FRIENDLY' ? 40 : 20);
+                    if (this.config.respectTeacherPreferences !== false) {
+                        const avail = tObj.availability?.[d]?.[p];
+                        if (avail === Availability.PREFER) score += (goal === 'TEACHER_FRIENDLY' ? 40 : 20);
+                        if (avail === Availability.AVOID) score -= (goal === 'TEACHER_FRIENDLY' ? 40 : 20);
+                    }
                 }
             }
 
@@ -829,11 +868,13 @@ export class ConstraintSolver {
                     }
                     penalty += this.computeTeacherIdleGapsOnDay(tIdx, d) * 20 * teacherWeightMult;
 
-                    for (let p = 0; p < MAX_PERIODS; p++) {
-                        if (this.state.teacherSchedule[tIdx][d][p]) {
-                            const avail = tObj.availability?.[d]?.[p];
-                            if (avail === Availability.AVOID) penalty += 35 * teacherWeightMult;
-                            if (avail === Availability.PREFER) penalty -= 15 * teacherWeightMult;
+                    if (this.config.respectTeacherPreferences !== false) {
+                        for (let p = 0; p < MAX_PERIODS; p++) {
+                            if (this.state.teacherSchedule[tIdx][d][p]) {
+                                const avail = tObj.availability?.[d]?.[p];
+                                if (avail === Availability.AVOID) penalty += 35 * teacherWeightMult;
+                                if (avail === Availability.PREFER) penalty -= 15 * teacherWeightMult;
+                            }
                         }
                     }
                 }
@@ -1837,7 +1878,7 @@ export class ConstraintSolver {
             for (const tid of pickedTeachers) {
                 const teacher = this.teacherMap.get(tid);
                 const tIdx = this.teacherToIndex.get(tid);
-                if (teacher?.availability?.[d]) {
+                if (this.config.respectTeacherPreferences !== false && teacher?.availability?.[d]) {
                     const avail = teacher.availability[d][p];
                     if (avail === Availability.PREFER) score += (goal === 'TEACHER_FRIENDLY' ? 55 : 25);
                     if (avail === Availability.AVOID) score -= (goal === 'TEACHER_FRIENDLY' ? 50 : 22);
@@ -2086,7 +2127,7 @@ export class ConstraintSolver {
         let teacherBalanceScore = 100;
 
         if (!isClassLayoutOnly) {
-            const teacherUsage: Record<string, string[]> = {};
+            const teacherUsage = new Map<string, { tid: string; d: number; p: number; classes: Set<string> }>();
             for (const classObj of this.classes) {
                 for (let d = 0; d < DAYS_COUNT; d++) {
                     for (let p = 0; p < MAX_PERIODS; p++) {
@@ -2094,19 +2135,22 @@ export class ConstraintSolver {
                         if (!cell || cell.subjectId === 'FREE' || cell.subjectId === 'WORSHIP') continue;
                         const tids = this.extractCellTeacherIds(cell);
                         tids.forEach(tid => {
-                            const key = `${tid}-${d}-${p}`;
-                            if (!teacherUsage[key]) teacherUsage[key] = [];
-                            teacherUsage[key].push(classObj.name);
+                            const key = `${tid}\0${d}\0${p}`;
+                            let entry = teacherUsage.get(key);
+                            if (!entry) {
+                                entry = { tid, d, p, classes: new Set<string>() };
+                                teacherUsage.set(key, entry);
+                            }
+                            entry.classes.add(classObj.name);
                         });
                     }
                 }
             }
-            for (const [key, classesUsing] of Object.entries(teacherUsage)) {
-                if (classesUsing.length > 1) {
+            for (const entry of teacherUsage.values()) {
+                if (entry.classes.size > 1) {
                     teacherClashes++;
-                    const [tid, d, p] = key.split('-');
-                    const tObj = this.teacherMap.get(tid);
-                    this.bottlenecks.add(`Teacher Clash: ${tObj?.name || tid} scheduled simultaneously with classes (${classesUsing.join(', ')}) on ${DAYS[parseInt(d)]} P${parseInt(p) + 1}.`);
+                    const tObj = this.teacherMap.get(entry.tid);
+                    this.bottlenecks.add(`Teacher Clash: ${tObj?.name || entry.tid} scheduled simultaneously with classes (${Array.from(entry.classes).join(', ')}) on ${DAYS[entry.d]} P${entry.p + 1}.`);
                 }
             }
 

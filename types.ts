@@ -24,16 +24,20 @@ export interface StyleConfig {
 
 export type SolverStrategy = 'CONSTRAINED_FIRST' | 'BALANCED_INTERLEAVE' | 'TEACHER_SPREAD';
 
+export type DistributionMode = 'CORE_MORNING' | 'EVEN_RANDOM';
+
 export interface GeneratorConfig {
   goal: OptimizationGoal;
   forceSinglePeriods: boolean;
   style?: StyleConfig;
   preserveManualEdits?: boolean;
   maxConsecutiveTeacherPeriods?: number;
+  maxWeeklyPeriodsPerTeacher?: number;
   respectTeacherPreferences?: boolean;
   prioritizeCoreMorning?: boolean;
   classLayoutOnly?: boolean;
   solverStrategy?: SolverStrategy;
+  distributionMode?: DistributionMode;
 }
 
 export interface ClassAllocationSummary {
@@ -47,6 +51,8 @@ export interface ClassAllocationSummary {
 export interface ReasoningReport {
   score: number; // 0 - 100 overall timetable efficiency
   goal?: OptimizationGoal;
+  distributionMode?: DistributionMode;
+  evennessScore?: number; // 0 - 100 time-band & day distribution balance
   iterations?: number;
   executionTimeMs?: number;
   hardConstraintsSatisfied: boolean;
@@ -165,18 +171,20 @@ export interface AppSettings {
   currentSession: string;
   currentTerm: '1st Term' | '2nd Term' | '3rd Term';
   term?: string;
-  
-  // Constraints
-  maxSubjectsPerTeacher: number;
-  minClassesPerTeacher: number;
-  maxClassesPerTeacher: number;
 
-  // Time Config
-  enableSaturday: boolean;
-  periodsPerDay: number;
-  periodDuration: number; // minutes
-  breakDurationShort: number; // minutes
-  breakDurationLong: number; // minutes
+  // Bell Schedule / Time Config (computed dynamically across grids, exports & iCal)
+  schoolStartTime: string;     // HH:mm e.g. '08:05'
+  periodDuration: number;      // minutes e.g. 40
+  breakDurationShort: number;  // minutes after P4 e.g. 15
+  breakDurationLong: number;   // minutes after P7 e.g. 30
+
+  // Real Solver & Faculty Constraints
+  maxConsecutiveTeacherPeriods: number;   // 2..6
+  maxWeeklyPeriodsPerTeacher: number;     // 10..38
+  defaultDistributionMode: DistributionMode; // 'CORE_MORNING' | 'EVEN_RANDOM'
+  defaultOptimizationGoal: OptimizationGoal; // 'BALANCED' | 'TEACHER_FRIENDLY' | 'STUDENT_FRIENDLY'
+  respectTeacherPreferences: boolean;
+  fridayRelaxation: boolean;
 }
 
 export interface HistoryEntry {
@@ -305,6 +313,7 @@ export interface Teacher {
   assignedClasses: string[];
   classSubjects?: Record<string, string[]>;
   availability: Record<number, Record<number, Availability>>;
+  maxPeriodsPerWeek?: number;
   isCompleted: boolean;
   preferences?: NotificationPreferences;
   // Profile Fields

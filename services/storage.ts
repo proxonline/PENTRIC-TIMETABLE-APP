@@ -1,8 +1,10 @@
 import { Teacher, TimetableGrid, Subject, HistoryEntry, SwapRequest, AppNotification, AppSettings, ChatMessage, AdminUser, Class, Room, ExamSession, TeacherAbsence, AuditLogEntry, School, AcademicLevel, SlotBudgetInfo, TimetableMetadata } from '../types';
 import { ALL_SUBJECTS, ALL_CLASSES } from '../constants';
 import { getSubjectStream, getClassStream } from './curriculum_eligibility';
+import { validateAutomatedSwap } from './clashDetection';
 import bcrypt from 'bcryptjs';
 import { db, doc, setDoc, deleteDoc, getDocs, onSnapshot, collection, runTransaction, auth, signInWithCustomToken } from './firebase';
+import { enforceListRetentionAndBudget, MAX_PROFILE_PICTURE_CHARS } from './retention';
 
 const KEYS = {
   TEACHERS: 'ota_teachers_v3',
@@ -56,6 +58,7 @@ const SYNC_KEYS = [
 const INTERNAL_FIRESTORE_KEYS = new Set([
   'ota_server_vault_v1',
   'ota_pending_verifications_v1',
+  'ota_pending_password_resets_v1',
   'app_state'
 ]);
 
@@ -84,7 +87,7 @@ function purgeLegacyLocalStorage() {
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i++) {
       const k = window.localStorage.key(i);
-      if (k && k.startsWith('ota_')) {
+      if (k && (k.startsWith('ota_') || k.startsWith('pentric_'))) {
         keysToRemove.push(k);
       }
     }
@@ -96,7 +99,7 @@ function purgeLegacyLocalStorage() {
     const sKeysToRemove: string[] = [];
     for (let i = 0; i < window.sessionStorage.length; i++) {
       const k = window.sessionStorage.key(i);
-      if (k && k.startsWith('ota_')) {
+      if (k && (k.startsWith('ota_') || k.startsWith('pentric_'))) {
         sKeysToRemove.push(k);
       }
     }
@@ -108,21 +111,36 @@ function purgeLegacyLocalStorage() {
 
 purgeLegacyLocalStorage();
 
+const keyVersions = new Map<string, number>();
+let globalStoreVersion = 0;
+
+function bumpKeyVersion(key: string): void {
+  globalStoreVersion += 1;
+  keyVersions.set(key, (keyVersions.get(key) || 0) + 1);
+}
+
 function memGet(key: string): string | null {
   return memStore.has(key) ? memStore.get(key)! : null;
 }
 
 function memSet(key: string, value: string): void {
+  if (memStore.get(key) === value) return;
   memStore.set(key, value);
+  bumpKeyVersion(key);
 }
 
 function memRemove(key: string): void {
+  if (!memStore.has(key)) return;
   memStore.delete(key);
+  bumpKeyVersion(key);
 }
 
 function sanitizeTeacherForFirestore(teacher: any): any {
   if (!teacher || typeof teacher !== 'object') return teacher;
   const { password, recoveryCode, calendarToken, ...safe } = teacher;
+  if (typeof safe.profilePicture === 'string' && safe.profilePicture.length > MAX_PROFILE_PICTURE_CHARS) {
+    delete safe.profilePicture;
+  }
   return safe;
 }
 
@@ -157,7 +175,12 @@ class CloudSync {
   private recentErrors: Array<{ timestamp: number; operation: string; error: string; code?: string }> = [];
   public serverSyncVersion = 0;
   private sseSource: EventSource | null = null;
+  private isSseOpen = false;
+  private lastSseActivity = 0;
   private syncInterval: any = null;
+  private notifyTimer: any = null;
+  private pendingNotifyIndicator = false;
+  private visibilityListenerBound = false;
   public lastFirestoreTimestamps: Record<string, number> = {};
   public lastLocalTimetableMutation = 0;
 
@@ -186,8 +209,8 @@ class CloudSync {
       this.hydrateFromFirestore().catch(() => {});
       this.fetchLatestFromApi(true).catch(() => {});
       this.initFirebaseSync();
-      this.startFallbackSyncLoop();
       this.initSSESync();
+      this.startFallbackSyncLoop();
     }
   }
 
@@ -456,11 +479,21 @@ class CloudSync {
       this.sseSource = evtSource;
 
       evtSource.onopen = () => {
+        this.isSseOpen = true;
+        this.lastSseActivity = Date.now();
         this.updateConnectionStatus(true, undefined);
       };
 
+      evtSource.addEventListener('ping', () => {
+        this.isSseOpen = true;
+        this.lastSseActivity = Date.now();
+        this.updateConnectionStatus(true, undefined);
+      });
+
       evtSource.addEventListener('init', (e: MessageEvent) => {
         try {
+          this.isSseOpen = true;
+          this.lastSseActivity = Date.now();
           this.updateConnectionStatus(true, undefined);
           const data = JSON.parse(e.data);
           if (data && data.version && data.keys) {
@@ -474,6 +507,8 @@ class CloudSync {
 
       evtSource.addEventListener('update', (e: MessageEvent) => {
         try {
+          this.isSseOpen = true;
+          this.lastSseActivity = Date.now();
           this.updateConnectionStatus(true, undefined);
           const data = JSON.parse(e.data);
           if (data && data.version) {
@@ -493,6 +528,8 @@ class CloudSync {
 
       evtSource.addEventListener('reset', (e: MessageEvent) => {
         try {
+          this.isSseOpen = true;
+          this.lastSseActivity = Date.now();
           SYNC_KEYS.forEach(k => memRemove(k));
           const data = e.data ? JSON.parse(e.data) : null;
           if (data && data.keys) {
@@ -503,6 +540,9 @@ class CloudSync {
       });
 
       evtSource.onerror = () => {
+        if (evtSource.readyState === EventSource.CLOSED) {
+          this.isSseOpen = false;
+        }
         // Native EventSource handles auto-reconnect
       };
     } catch {}
@@ -515,7 +555,12 @@ class CloudSync {
   private startFallbackSyncLoop() {
     if (this.syncInterval) clearInterval(this.syncInterval);
 
-    const pollFn = async () => {
+    const pollFn = async (forceWhenVisible = false) => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      // Skip redundant HTTP polling while SSE push stream is active & healthy
+      if (!forceWhenVisible && this.isSseOpen && Date.now() - this.lastSseActivity < 35000) {
+        return;
+      }
       try {
         const headers: Record<string, string> = {};
         const token = memGet(KEYS.AUTH_TOKEN);
@@ -540,8 +585,23 @@ class CloudSync {
       } catch {}
     };
 
-    pollFn();
-    this.syncInterval = setInterval(pollFn, 3000);
+    pollFn(true);
+    // Lightweight fallback reconciliation check every 12s (auto-skipped when SSE is active or tab is hidden)
+    this.syncInterval = setInterval(() => {
+      pollFn(false);
+    }, 12000);
+
+    if (typeof document !== 'undefined' && !this.visibilityListenerBound) {
+      this.visibilityListenerBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+          if (!this.sseSource || this.sseSource.readyState === EventSource.CLOSED) {
+            this.reconnectSSE();
+          }
+          pollFn(true);
+        }
+      });
+    }
   }
 
   private async pushToServerApi(payloadObj: { key?: string; item_id?: string; data?: any; isDelete?: boolean; updates?: Record<string, any> }) {
@@ -668,9 +728,14 @@ class CloudSync {
   }
 
   notify(showIndicator: boolean = true) {
-    setTimeout(() => {
-      this.listeners.forEach(l => l(showIndicator));
-    }, 0);
+    if (showIndicator) this.pendingNotifyIndicator = true;
+    if (this.notifyTimer !== null) return;
+    this.notifyTimer = setTimeout(() => {
+      this.notifyTimer = null;
+      const indicator = this.pendingNotifyIndicator;
+      this.pendingNotifyIndicator = false;
+      this.listeners.forEach(l => l(indicator));
+    }, 40);
   }
 
   public async fetchLatestFromApi(forceFull: boolean = false): Promise<boolean> {
@@ -715,7 +780,8 @@ class CloudSync {
       const idx = arr.findIndex((i: any) => i && i.id === id);
       if (idx >= 0) arr[idx] = item;
       else arr.push(item);
-      memSet(key, JSON.stringify(arr));
+      const boundedLocalArr = enforceListRetentionAndBudget(key, arr);
+      memSet(key, JSON.stringify(boundedLocalArr));
 
       const cleanCloudItem = JSON.parse(JSON.stringify(safeItemForCloud));
       const now = Date.now();
@@ -732,6 +798,7 @@ class CloudSync {
         const cIdx = currentArr.findIndex((i: any) => i && i.id === id);
         if (cIdx >= 0) currentArr[cIdx] = cleanCloudItem;
         else currentArr.push(cleanCloudItem);
+        currentArr = enforceListRetentionAndBudget(key, currentArr);
         tx.set(docRef, { payload: currentArr, updatedAt: now });
       });
     } catch (e) {
@@ -836,6 +903,9 @@ class CloudSync {
           if (key === KEYS.TEACHERS && Array.isArray(payload)) {
             payload = payload.map(sanitizeTeacherForFirestore);
           }
+          if (Array.isArray(payload)) {
+            payload = enforceListRetentionAndBudget(key, payload);
+          }
           const cleanPayload = JSON.parse(JSON.stringify(payload));
           const now = Date.now();
           this.lastFirestoreTimestamps[key] = now;
@@ -866,7 +936,10 @@ export function generateFullFaculty(subjectsList: Subject[] = ALL_SUBJECTS, clas
 }
 
 export const storage = {
-  // --- SUBSCRIPTION ---
+  // --- SUBSCRIPTION & VERSIONING ---
+  KEYS,
+  getStoreVersion: (): number => globalStoreVersion,
+  getKeyVersion: (key: string): number => keyVersions.get(key) || 0,
   subscribe: (listener: (showIndicator?: boolean) => void) => cloud.subscribe(listener),
   subscribeConnectionStatus: (listener: (connected: boolean) => void) => cloud.subscribeConnectionStatus(listener),
   isReady: () => cloud.ready,
@@ -881,10 +954,10 @@ export const storage = {
     }
   },
 
-  // --- TUTORIALS ---
+  // --- TUTORIALS (Strictly In-Memory Session Flags) ---
   hasSeenTutorial: (): boolean => {
     const data = memGet(KEYS.TUTORIAL_SEEN);
-    try { return data ? JSON.parse(data) === 'true' : false; } catch { return data === 'true'; }
+    try { return data ? (JSON.parse(data) === 'true' || data === 'true') : false; } catch { return data === 'true'; }
   },
 
   setTutorialSeen: () => {
@@ -894,7 +967,7 @@ export const storage = {
 
   hasSeenAppWalkthrough: (): boolean => {
     const data = memGet(KEYS.APP_WALKTHROUGH);
-    try { return data ? JSON.parse(data) === 'true' : false; } catch { return data === 'true'; }
+    try { return data ? (JSON.parse(data) === 'true' || data === 'true') : false; } catch { return data === 'true'; }
   },
 
   setAppWalkthroughSeen: () => {
@@ -1050,10 +1123,7 @@ export const storage = {
 
   // --- TIMETABLE SLOT BUDGET CALCULATOR ---
   calculateSlotBudget: (level: AcademicLevel, customTotalSlots?: number): SlotBudgetInfo => {
-    const settings = storage.getSettings();
-    const daysCount = settings.enableSaturday ? 6 : 5;
-    const periodsPerDay = settings.periodsPerDay || 8;
-    const totalSlots = customTotalSlots || (daysCount * periodsPerDay);
+    const totalSlots = customTotalSlots || 38; // Standard OTA Mon-Fri 38 instructional slots (8 periods/day minus 2 Friday worship slots)
 
     const subjects = storage.getSubjects().filter(s => s.level === level);
     const assignedSlots = subjects.reduce((sum, s) => sum + (s.defaultPeriodCount || s.periodsPerWeek || 0), 0);
@@ -1712,13 +1782,8 @@ export const storage = {
     return safeParseArray<HistoryEntry>(data, []);
   },
   addHistory: (entry: HistoryEntry) => {
-    const history = storage.getHistory();
-    if (history.length > 50) {
-      const oldest = history.shift();
-      if (oldest) cloud.deleteItem(KEYS.HISTORY, oldest.id);
-    }
-    history.push(entry);
-    memSet(KEYS.HISTORY, JSON.stringify(history));
+    const combined = enforceListRetentionAndBudget(KEYS.HISTORY, [...storage.getHistory(), entry]);
+    memSet(KEYS.HISTORY, JSON.stringify(combined));
     cloud.pushItem(KEYS.HISTORY, entry.id, entry);
   },
   restoreTimetable: (snapshot: TimetableGrid) => {
@@ -1751,8 +1816,7 @@ export const storage = {
     return safeParseArray<SwapRequest>(data, []);
   },
   addRequest: (req: SwapRequest) => {
-    const reqs = storage.getRequests();
-    reqs.push(req);
+    const reqs = enforceListRetentionAndBudget(KEYS.REQUESTS, [...storage.getRequests(), req]);
     memSet(KEYS.REQUESTS, JSON.stringify(reqs));
     cloud.pushItem(KEYS.REQUESTS, req.id, req);
 
@@ -1765,10 +1829,24 @@ export const storage = {
       category: 'REQUEST'
     });
   },
-  updateRequest: (req: SwapRequest) => {
+  updateRequest: (req: SwapRequest): { applied: boolean; error?: string } => {
     const reqs = storage.getRequests();
     const idx = reqs.findIndex(r => r.id === req.id);
     if (idx !== -1) {
+      if (req.status === 'APPROVED' && req.type === 'AUTOMATED_SWAP' && req.requestData) {
+        const grid = storage.getTimetable();
+        const swapValidation = validateAutomatedSwap(
+          grid,
+          req.requestData,
+          storage.getClasses(),
+          storage.getTeachers(),
+          storage.getSubjects()
+        );
+        if (!swapValidation.valid) {
+          return { applied: false, error: swapValidation.error || 'Swap blocked due to timetable clash.' };
+        }
+      }
+
       reqs[idx] = req;
       memSet(KEYS.REQUESTS, JSON.stringify(reqs));
       cloud.pushItem(KEYS.REQUESTS, req.id, req);
@@ -1783,10 +1861,12 @@ export const storage = {
           if (targetCell && offerCell) {
             grid[data.targetClassId][data.targetDay][data.targetPeriod] = {
               ...offerCell,
+              classId: data.targetClassId,
               isManual: false
             };
             grid[data.offerClassId][data.offerDay][data.offerPeriod] = {
               ...targetCell,
+              classId: data.offerClassId,
               isManual: false
             };
 
@@ -1812,7 +1892,9 @@ export const storage = {
         type: req.status === 'APPROVED' ? 'SUCCESS' : 'ALERT',
         category: 'REQUEST'
       });
+      return { applied: true };
     }
+    return { applied: false, error: 'Request not found.' };
   },
 
   // --- ROOMS ---
@@ -1857,7 +1939,8 @@ export const storage = {
     const idx = exams.findIndex(e => e.id === exam.id);
     if (idx >= 0) exams[idx] = exam;
     else exams.push(exam);
-    memSet(KEYS.EXAMS, JSON.stringify(exams));
+    const bounded = enforceListRetentionAndBudget(KEYS.EXAMS, exams);
+    memSet(KEYS.EXAMS, JSON.stringify(bounded));
     cloud.pushItem(KEYS.EXAMS, exam.id, exam);
   },
   deleteExamSession: (id: string) => {
@@ -1870,9 +1953,13 @@ export const storage = {
   // --- EMAIL DISPATCH ---
   sendEmailNotification: async (recipientEmail: string, title: string, message: string) => {
     try {
+      const token = memGet(KEYS.AUTH_TOKEN);
       await fetch('/api/notifications/send-email', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+        },
         body: JSON.stringify({ recipientEmail, title, message })
       });
     } catch (e) {
@@ -1897,12 +1984,8 @@ export const storage = {
       ...note
     };
 
-    all.push(newNote);
-    if (all.length > 300) {
-      const oldest = all.shift();
-      if (oldest) cloud.deleteItem(KEYS.NOTIFICATIONS, oldest.id);
-    }
-    memSet(KEYS.NOTIFICATIONS, JSON.stringify(all));
+    const bounded = enforceListRetentionAndBudget(KEYS.NOTIFICATIONS, [newNote, ...all]);
+    memSet(KEYS.NOTIFICATIONS, JSON.stringify(bounded));
     cloud.pushItem(KEYS.NOTIFICATIONS, newNote.id, newNote);
 
     if (note.category === 'REQUEST' || note.category === 'TIMETABLE') {
@@ -1961,12 +2044,7 @@ export const storage = {
     return safeParseArray<ChatMessage>(data, []);
   },
   addChatMessage: (msg: ChatMessage) => {
-    const msgs = storage.getChatMessages();
-    msgs.push(msg);
-    if (msgs.length > 500) {
-      const oldest = msgs.shift();
-      if (oldest) cloud.deleteItem(KEYS.CHAT, oldest.id);
-    }
+    const msgs = enforceListRetentionAndBudget(KEYS.CHAT, [...storage.getChatMessages(), msg]);
     memSet(KEYS.CHAT, JSON.stringify(msgs));
     cloud.pushItem(KEYS.CHAT, msg.id, msg);
 
@@ -2022,21 +2100,56 @@ export const storage = {
   getSettings: (): AppSettings => {
     const data = memGet(KEYS.SETTINGS);
     const defaults: AppSettings = {
-      schoolName: 'OTA Academy',
+      schoolName: 'OTA Total Academy',
       currentSession: '2024/2025',
       currentTerm: '1st Term',
-      maxSubjectsPerTeacher: 12,
-      minClassesPerTeacher: 1,
-      maxClassesPerTeacher: 5,
-      enableSaturday: false,
-      periodsPerDay: 8,
+      schoolStartTime: '08:05',
       periodDuration: 40,
       breakDurationShort: 15,
-      breakDurationLong: 30
+      breakDurationLong: 30,
+      maxConsecutiveTeacherPeriods: 4,
+      maxWeeklyPeriodsPerTeacher: 30,
+      defaultDistributionMode: 'CORE_MORNING',
+      defaultOptimizationGoal: 'BALANCED',
+      respectTeacherPreferences: true,
+      fridayRelaxation: true,
     };
     if (!data) return defaults;
     try {
-      return { ...defaults, ...JSON.parse(data) };
+      const parsed = JSON.parse(data);
+      const safeNum = (val: any, fallback: number, min: number, max: number) => {
+        const n = Number(val);
+        return Number.isFinite(n) && n >= min && n <= max ? Math.round(n) : fallback;
+      };
+      const validTime = typeof parsed.schoolStartTime === 'string' && /^([01]?\d|2[0-3]):[0-5]\d$/.test(parsed.schoolStartTime)
+        ? parsed.schoolStartTime
+        : defaults.schoolStartTime;
+      const validTerm = parsed.currentTerm === '1st Term' || parsed.currentTerm === '2nd Term' || parsed.currentTerm === '3rd Term'
+        ? parsed.currentTerm
+        : defaults.currentTerm;
+      const validDist = parsed.defaultDistributionMode === 'EVEN_RANDOM' || parsed.defaultDistributionMode === 'CORE_MORNING'
+        ? parsed.defaultDistributionMode
+        : defaults.defaultDistributionMode;
+      const validGoal = parsed.defaultOptimizationGoal === 'BALANCED' || parsed.defaultOptimizationGoal === 'TEACHER_FRIENDLY' || parsed.defaultOptimizationGoal === 'STUDENT_FRIENDLY'
+        ? parsed.defaultOptimizationGoal
+        : defaults.defaultOptimizationGoal;
+
+      return {
+        schoolName: typeof parsed.schoolName === 'string' && parsed.schoolName.trim() ? parsed.schoolName : defaults.schoolName,
+        currentSession: typeof parsed.currentSession === 'string' && parsed.currentSession.trim() ? parsed.currentSession : defaults.currentSession,
+        currentTerm: validTerm,
+        term: parsed.term,
+        schoolStartTime: validTime,
+        periodDuration: safeNum(parsed.periodDuration, defaults.periodDuration, 20, 90),
+        breakDurationShort: safeNum(parsed.breakDurationShort, defaults.breakDurationShort, 5, 45),
+        breakDurationLong: safeNum(parsed.breakDurationLong, defaults.breakDurationLong, 10, 90),
+        maxConsecutiveTeacherPeriods: safeNum(parsed.maxConsecutiveTeacherPeriods, defaults.maxConsecutiveTeacherPeriods, 2, 6),
+        maxWeeklyPeriodsPerTeacher: safeNum(parsed.maxWeeklyPeriodsPerTeacher, defaults.maxWeeklyPeriodsPerTeacher, 10, 38),
+        defaultDistributionMode: validDist,
+        defaultOptimizationGoal: validGoal,
+        respectTeacherPreferences: typeof parsed.respectTeacherPreferences === 'boolean' ? parsed.respectTeacherPreferences : defaults.respectTeacherPreferences,
+        fridayRelaxation: typeof parsed.fridayRelaxation === 'boolean' ? parsed.fridayRelaxation : defaults.fridayRelaxation,
+      };
     } catch {
       return defaults;
     }
@@ -2056,7 +2169,8 @@ export const storage = {
     const idx = list.findIndex(a => a.id === absence.id);
     if (idx >= 0) list[idx] = absence;
     else list.unshift(absence);
-    memSet(KEYS.ABSENCES, JSON.stringify(list));
+    const bounded = enforceListRetentionAndBudget(KEYS.ABSENCES, list);
+    memSet(KEYS.ABSENCES, JSON.stringify(bounded));
     cloud.pushItem(KEYS.ABSENCES, absence.id, absence);
   },
   deleteAbsence: (id: string) => {
@@ -2078,9 +2192,8 @@ export const storage = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + Date.now().toString(36),
       timestamp: Date.now()
     };
-    logs.unshift(newLog);
-    if (logs.length > 500) logs.pop();
-    memSet(KEYS.AUDIT_LOGS, JSON.stringify(logs));
+    const bounded = enforceListRetentionAndBudget(KEYS.AUDIT_LOGS, [newLog, ...logs]);
+    memSet(KEYS.AUDIT_LOGS, JSON.stringify(bounded));
     cloud.pushItem(KEYS.AUDIT_LOGS, newLog.id, newLog);
   },
 
@@ -2292,7 +2405,7 @@ export const storage = {
     cloud.notify();
   },
 
-  resetSystem: async () => {
+  resetSystem: async (devPasscode?: string) => {
     const keepKeys = new Set([KEYS.AUTH_TOKEN, KEYS.ADMIN_SESSION, KEYS.TEACHER_SESSION]);
     for (const k of Object.values(KEYS)) {
       if (!keepKeys.has(k)) {
@@ -2306,10 +2419,10 @@ export const storage = {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-developer-password': 'proxonline26',
+          ...(devPasscode ? { 'x-developer-password': devPasscode } : {}),
           ...(token ? { 'Authorization': `Bearer ${token}` } : {})
         },
-        body: JSON.stringify({ password: 'proxonline26' })
+        body: JSON.stringify(devPasscode ? { password: devPasscode } : {})
       });
     } catch {}
 

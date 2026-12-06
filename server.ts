@@ -4,7 +4,18 @@ import path from 'path';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import nodemailer from 'nodemailer';
+import {
+  buildEmailTemplate,
+  escapeEmailHtml,
+  hashOtpCode,
+  isValidEmailAddress,
+  maskEmailAddress,
+  sendDeveloperReportEmail,
+  sendEmailMessage,
+  sendPasswordResetEmail,
+  sendVerificationEmail,
+  verifyHashedOtpCode
+} from './services/emailDispatcher';
 import { ALL_SUBJECTS, ALL_CLASSES } from './constants';
 import {
   GeminiConfigurationError,
@@ -16,14 +27,36 @@ import {
   runServerLightningAnalysis,
   runServerTimetableAudit,
 } from './services/geminiServer';
-import { adminAuth, adminDb, clientDb, getOtaStoreDocFromFirestore, syncOtaStoreDocToFirestore, updateOtaStoreListInFirestore, deleteOtaStoreDocFromFirestore, syncSchoolDocToFirestore, deleteSchoolDocFromFirestore, hasAdminCredentials } from './services/firebaseAdmin';
+import { adminAuth, adminDb, clientDb, getOtaStoreDocFromFirestore, syncOtaStoreDocToFirestore, updateOtaStoreListInFirestore, deleteOtaStoreDocFromFirestore, syncSchoolDocToFirestore, deleteSchoolDocFromFirestore, isFirestoreKeyWriteActive, getLastFirestoreWriteAt, hasAdminCredentials } from './services/firebaseAdmin';
 import { bindTeacherToTimetableGrid } from './services/teacherAutoBind';
+import { findTimetableClashes } from './services/clashDetection';
+import { enforceListRetentionAndBudget, MAX_PROFILE_PICTURE_CHARS } from './services/retention';
 import { collection, getDocs, doc, getDoc, setDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
 import firebaseConfigJson from './firebase-applet-config.json' with { type: 'json' };
 
 const app = express();
 app.set('trust proxy', 1);
-const PORT = Number(process.env.PORT) || 3000;
+function resolveServerPort(): number {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--port' || arg === '-p') {
+      const next = Number(argv[i + 1]);
+      if (Number.isFinite(next) && next > 0) return next;
+    } else if (arg.startsWith('--port=')) {
+      const val = Number(arg.split('=')[1]);
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT) || 3000;
+  if (process.env.NODE_ENV !== 'production' && nginxPort && envPort === nginxPort) {
+    return defaultAppPort;
+  }
+  return (Number.isFinite(envPort) && envPort > 0) ? envPort : 3000;
+}
+const PORT = resolveServerPort();
 
 const INSECURE_JWT_PLACEHOLDERS = new Set([
   'ota_smart_secret_key_2026',
@@ -42,6 +75,11 @@ if (!resolvedJwtSecret || (process.env.NODE_ENV === 'production' && INSECURE_JWT
   }
 }
 const JWT_SECRET = resolvedJwtSecret;
+const DEVELOPER_PASSPHRASE = (process.env.DEVELOPER_PASSPHRASE || 'proxonline26').trim();
+if (process.env.NODE_ENV === 'production' && !process.env.DEVELOPER_PASSPHRASE) {
+  console.warn('[Security] DEVELOPER_PASSPHRASE is not explicitly set in production environment variables. Configure DEVELOPER_PASSPHRASE in Settings / Render for private developer recovery access.');
+}
+const DEVELOPER_EMAIL = (process.env.DEVELOPER_EMAIL || 'oyalowoprox@gmail.com').trim().toLowerCase();
 
 function authenticateUser(req: express.Request): { authenticated: boolean; user?: any; error?: string } {
   const authHeader = req.headers.authorization || (req.query.token as string);
@@ -110,6 +148,17 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json({ limit: '25mb' }));
+
+let resolveStartupReady!: () => void;
+const startupReadyPromise = new Promise<void>((resolve) => {
+  resolveStartupReady = resolve;
+});
+
+// Ensure API routes wait for Firestore hydration (except instant liveness probe /api/health)
+app.use('/api', (req, _res, next) => {
+  if (req.path === '/health') return next();
+  startupReadyPromise.then(() => next()).catch(() => next());
+});
 
 // Runtime in-memory cache strictly backed by Firebase Firestore (zero local disk storage)
 interface StoreData {
@@ -240,27 +289,41 @@ function seedDefaultStoreData() {
     }
   }
 
-  // 1. Ensure Admins
+  // 1. Ensure Admins (Do NOT bind developer personal email to school admin accounts)
   if (!store.keys['ota_admins'] || (Array.isArray(store.keys['ota_admins']) && store.keys['ota_admins'].length === 0) || Object.keys(store.keys['ota_admins']).length === 0) {
     const defaultAdmin = {
       id: 'admin1',
       username: 'admin',
-      adminEmail: 'oyalowoprox@gmail.com',
+      adminEmail: '',
       password: bcrypt.hashSync('admin123', 10),
+      recoveryCode: crypto.randomBytes(4).toString('hex').toUpperCase(),
       name: 'Super Admin',
       tier: 'SUPER_ADMIN',
       mustChangePassword: false,
       role: 'ADMIN'
     };
+    upsertServerVaultEntry(defaultAdmin, 'ADMIN');
     store.keys['ota_admins'] = [defaultAdmin];
     modified = true;
   } else {
     const adminList = Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins']);
     adminList.forEach((a: any) => {
-      if (a && (a.username === 'admin' || a.id === 'admin1')) {
-        if (!a.adminEmail) a.adminEmail = 'oyalowoprox@gmail.com';
+      if (!a) return;
+      if (a.username === 'admin' || a.id === 'admin1') {
+        if (typeof a.adminEmail === 'string' && a.adminEmail.trim().toLowerCase() === DEVELOPER_EMAIL) {
+          a.adminEmail = '';
+          modified = true;
+        }
         if (!a.password) a.password = bcrypt.hashSync('admin123', 10);
         a.mustChangePassword = false;
+      }
+      const existingCode = a.recoveryCode || serverVault[a.id]?.recoveryCode;
+      if (!existingCode) {
+        a.recoveryCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+        upsertServerVaultEntry(a, 'ADMIN');
+        modified = true;
+      } else if (!a.recoveryCode) {
+        a.recoveryCode = existingCode;
       }
     });
     store.keys['ota_admins'] = adminList;
@@ -339,26 +402,25 @@ function seedDefaultStoreData() {
   // 6. Ensure Settings
   if (!store.keys['ota_settings_v3'] || Object.keys(store.keys['ota_settings_v3']).length === 0) {
     store.keys['ota_settings_v3'] = {
-      schoolName: 'OTA Academy',
+      schoolName: 'OTA Total Academy',
       currentSession: '2024/2025',
       currentTerm: '1st Term',
-      maxSubjectsPerTeacher: 12,
-      minClassesPerTeacher: 1,
-      maxClassesPerTeacher: 5,
-      enableSaturday: false,
-      periodsPerDay: 8,
+      schoolStartTime: '08:05',
       periodDuration: 40,
       breakDurationShort: 15,
-      breakDurationLong: 30
+      breakDurationLong: 30,
+      maxConsecutiveTeacherPeriods: 4,
+      maxWeeklyPeriodsPerTeacher: 30,
+      defaultDistributionMode: 'CORE_MORNING',
+      defaultOptimizationGoal: 'BALANCED',
+      respectTeacherPreferences: true,
+      fridayRelaxation: true
     };
     modified = true;
   }
 
-  // 7. Ensure Timetable structure exists & Purge stream violations / orphaned teachers
-  if (!store.keys['ota_timetable_v2'] || typeof store.keys['ota_timetable_v2'] !== 'object') {
-    store.keys['ota_timetable_v2'] = {};
-    modified = true;
-  } else {
+  // 7. Sanitize existing Timetable grid if present (do not fabricate an empty {} when in Draft #0)
+  if (store.keys['ota_timetable_v2'] && typeof store.keys['ota_timetable_v2'] === 'object') {
     // Sanitize any existing timetable grid:
     // (a) Remove Yoruba and Economics from Senior Science "A" classes
     // (b) Clear slots assigned to teachers that no longer exist
@@ -454,7 +516,15 @@ function getOrCreateVaultKey(): Buffer {
 }
 
 const CREDENTIAL_VAULT_KEY = getOrCreateVaultKey();
-const serverVault: Record<string, { passwordHash: string; role: string; email?: string; username?: string }> = {};
+interface ServerVaultEntry {
+  passwordHash: string;
+  role: string;
+  email?: string;
+  username?: string;
+  recoveryCode?: string;
+  calendarToken?: string;
+}
+const serverVault: Record<string, ServerVaultEntry> = {};
 
 function encryptVault(data: any): { iv: string; tag: string; encrypted: string } {
   try {
@@ -483,31 +553,61 @@ function decryptVault(vaultData: { iv: string; tag: string; encrypted: string })
   }
 }
 
+function upsertServerVaultEntry(account: any, role: 'TEACHER' | 'ADMIN') {
+  if (!account || !account.id) return;
+  const existing = serverVault[account.id];
+  const passwordHash = account.password || existing?.passwordHash || '';
+  const recoveryCode = account.recoveryCode || existing?.recoveryCode;
+  const calendarToken = account.calendarToken || existing?.calendarToken;
+  const email = ((account.contactEmail || account.adminEmail || account.email || existing?.email || '') as string).trim().toLowerCase();
+  const username = ((account.username || account.name || existing?.username || '') as string).trim().toLowerCase();
+
+  if (!passwordHash && !recoveryCode && !calendarToken) return;
+
+  serverVault[account.id] = {
+    passwordHash,
+    role,
+    email,
+    username,
+    ...(recoveryCode ? { recoveryCode } : {}),
+    ...(calendarToken ? { calendarToken } : {})
+  };
+}
+
+function rehydrateTeacherRecord(rt: any, localList: any[] = []): any {
+  if (!rt || typeof rt !== 'object') return rt;
+  const localMatch = localList.find((l: any) => l && (l.id === rt.id || (rt.username && l.username === rt.username)));
+  const vault = serverVault[rt.id];
+  const merged = { ...rt };
+  if (!merged.password) merged.password = localMatch?.password || vault?.passwordHash;
+  if (!merged.recoveryCode) merged.recoveryCode = localMatch?.recoveryCode || vault?.recoveryCode;
+  if (!merged.calendarToken) merged.calendarToken = localMatch?.calendarToken || vault?.calendarToken;
+  return merged;
+}
+
+function rehydrateAdminRecord(ra: any, localList: any[] = []): any {
+  if (!ra || typeof ra !== 'object') return ra;
+  const localMatch = localList.find((l: any) => l && (l.id === ra.id || (ra.username && l.username === ra.username)));
+  const vault = serverVault[ra.id];
+  const merged = { ...ra };
+  if (!merged.password) merged.password = localMatch?.password || vault?.passwordHash;
+  if (!merged.recoveryCode && (localMatch?.recoveryCode || vault?.recoveryCode)) {
+    merged.recoveryCode = localMatch?.recoveryCode || vault?.recoveryCode;
+  }
+  return merged;
+}
+
 function populateServerVaultFromMemory() {
   const teachers = store.keys['ota_teachers_v3'] || [];
   const tList = Array.isArray(teachers) ? teachers : Object.values(teachers);
   tList.forEach((t: any) => {
-    if (t && t.id && t.password) {
-      serverVault[t.id] = {
-        passwordHash: t.password,
-        role: 'TEACHER',
-        email: (t.contactEmail || t.email || '').trim().toLowerCase(),
-        username: (t.username || '').trim().toLowerCase()
-      };
-    }
+    upsertServerVaultEntry(t, 'TEACHER');
   });
 
   const admins = store.keys['ota_admins'] || [];
   const aList = Array.isArray(admins) ? admins : Object.values(admins);
   aList.forEach((a: any) => {
-    if (a && a.id && a.password) {
-      serverVault[a.id] = {
-        passwordHash: a.password,
-        role: 'ADMIN',
-        email: (a.adminEmail || a.email || a.contactEmail || '').trim().toLowerCase(),
-        username: (a.username || a.name || '').trim().toLowerCase()
-      };
-    }
+    upsertServerVaultEntry(a, 'ADMIN');
   });
 }
 populateServerVaultFromMemory();
@@ -519,22 +619,14 @@ async function syncTeachersAndVaultToFirestore(teacherList?: any[]): Promise<boo
     const list = Array.isArray(teachers) ? teachers : Object.values(teachers);
 
     list.forEach((t: any) => {
-      if (t && t.id && t.password) {
-        serverVault[t.id] = {
-          passwordHash: t.password,
-          role: 'TEACHER',
-          email: (t.contactEmail || t.email || '').trim().toLowerCase(),
-          username: (t.username || '').trim().toLowerCase()
-        };
-      }
+      upsertServerVaultEntry(t, 'TEACHER');
     });
 
-    // Strip passwords from shared teacher profile document in Firestore
+    // Strip secrets from shared teacher profile document in Firestore
     // Preserves email, verification info, and pending status so admin on any device can see & approve
     const firestoreTeachers = list.map((t: any) => {
       if (!t || typeof t !== 'object') return t;
-      const { password, ...safeTeacher } = t;
-      return safeTeacher;
+      return sanitizeTeacherRecord(t, false);
     });
 
     const encryptedVault = encryptVault(serverVault);
@@ -572,7 +664,7 @@ async function hydrateStoreFromFirestore() {
     const [snap, schoolsSnap] = await Promise.race([fetchAllPromise, timeoutPromise]);
     let modified = false;
 
-    // First decrypt serverVault if present so teacher/admin passwords can attach immediately
+    // First decrypt serverVault if present so teacher/admin secrets can rehydrate immediately
     const vaultDoc = snap.docs.find(d => d.id === 'ota_server_vault_v1');
     if (vaultDoc && vaultDoc.data()?.payload?.encrypted) {
       const decrypted = decryptVault(vaultDoc.data().payload);
@@ -599,8 +691,21 @@ async function hydrateStoreFromFirestore() {
         return;
       }
 
+      if (key === 'ota_pending_password_resets_v1') {
+        if (Array.isArray(data.payload)) {
+          const now = Date.now();
+          data.payload.forEach((item: any) => {
+            if (item && item.accountKey && item.codeHash && item.expiresAt > now) {
+              pendingPasswordResets.set(item.accountKey, item);
+            }
+          });
+        }
+        return;
+      }
+
       if (key === 'ota_teachers_v3') {
         const remoteList = Array.isArray(data.payload) ? data.payload : Object.values(data.payload || {});
+        const currentMem = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
         const mergedTeachers: any[] = [];
 
         remoteList.forEach((rt: any) => {
@@ -610,11 +715,7 @@ async function hydrateStoreFromFirestore() {
             modified = true;
             return;
           }
-          const tCopy = { ...rt };
-          if (!tCopy.password && serverVault[rt.id]?.passwordHash) {
-            tCopy.password = serverVault[rt.id].passwordHash;
-          }
-          mergedTeachers.push(tCopy);
+          mergedTeachers.push(rehydrateTeacherRecord(rt, currentMem));
         });
 
         store.keys['ota_teachers_v3'] = mergedTeachers;
@@ -624,21 +725,29 @@ async function hydrateStoreFromFirestore() {
 
       if (key === 'ota_admins') {
         const remoteList = Array.isArray(data.payload) ? data.payload : Object.values(data.payload || {});
+        const currentMem = Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins'] || {});
         const mergedAdmins: any[] = [];
+        let adminEmailCleaned = false;
 
         remoteList.forEach((ra: any) => {
           if (!ra || !ra.id) return;
-          const aCopy = { ...ra };
-          if (!aCopy.password && serverVault[ra.id]?.passwordHash) {
-            aCopy.password = serverVault[ra.id].passwordHash;
-          }
-          if ((aCopy.username === 'admin' || aCopy.id === 'admin1') && !aCopy.password) {
-            aCopy.password = bcrypt.hashSync('admin123', 10);
+          const aCopy = rehydrateAdminRecord(ra, currentMem);
+          if (aCopy.username === 'admin' || aCopy.id === 'admin1') {
+            if (!aCopy.password) {
+              aCopy.password = bcrypt.hashSync('admin123', 10);
+            }
+            if (typeof aCopy.adminEmail === 'string' && aCopy.adminEmail.trim().toLowerCase() === DEVELOPER_EMAIL) {
+              aCopy.adminEmail = '';
+              adminEmailCleaned = true;
+            }
           }
           mergedAdmins.push(aCopy);
         });
 
         store.keys['ota_admins'] = mergedAdmins;
+        if (adminEmailCleaned) {
+          syncOtaStoreDocToFirestore('ota_admins', mergedAdmins.map(sanitizeAdminRecord)).catch(() => {});
+        }
         modified = true;
         return;
       }
@@ -665,7 +774,11 @@ async function hydrateStoreFromFirestore() {
         return;
       }
 
-      store.keys[key] = data.payload;
+      if (Array.isArray(data.payload)) {
+        store.keys[key] = enforceListRetentionAndBudget(key, data.payload);
+      } else {
+        store.keys[key] = data.payload;
+      }
       modified = true;
     });
 
@@ -710,7 +823,7 @@ function sanitizeTeacherRecord(teacher: any, isPublic: boolean = false) {
 
 function sanitizeAdminRecord(admin: any) {
   if (!admin || typeof admin !== 'object') return admin;
-  const { password, ...safeAdmin } = admin;
+  const { password, recoveryCode, ...safeAdmin } = admin;
   return safeAdmin;
 }
 
@@ -909,9 +1022,22 @@ function broadcastToClients(event: string, payload: any) {
 }
 
 // Keep-alive heartbeat every 15s
-setInterval(() => {
+const sseHeartbeatTimer = setInterval(() => {
   broadcastToClients('ping', { time: Date.now() });
 }, 15000);
+sseHeartbeatTimer.unref();
+
+// Periodic background cleanup (every 15 mins) so expired OTPs & rate-limit entries never accumulate over years
+const maintenanceTimer = setInterval(() => {
+  const now = Date.now();
+  pruneExpiredOtpMaps(now);
+  for (const [k, v] of loginRateLimits.entries()) {
+    if (v.lockedUntil <= now && now - v.firstAttemptAt > 60000) {
+      loginRateLimits.delete(k);
+    }
+  }
+}, 15 * 60 * 1000);
+maintenanceTimer.unref();
 
 // --- AUTHENTICATION & SECURITY ENDPOINTS ---
 
@@ -989,6 +1115,16 @@ function checkLoginRateLimit(key: string): { allowed: boolean; remainingLockMs?:
 
 function recordLoginFailure(key: string) {
   const now = Date.now();
+  if (loginRateLimits.size > 2000) {
+    for (const [k, v] of loginRateLimits.entries()) {
+      if (v.lockedUntil <= now && now - v.firstAttemptAt > 60000) {
+        loginRateLimits.delete(k);
+      }
+    }
+    if (loginRateLimits.size > 5000) {
+      loginRateLimits.clear();
+    }
+  }
   const entry = loginRateLimits.get(key);
   if (!entry || (now - entry.firstAttemptAt > 60000)) {
     loginRateLimits.set(key, { attempts: 1, firstAttemptAt: now, lockedUntil: 0 });
@@ -1004,9 +1140,17 @@ function recordLoginSuccess(key: string) {
   loginRateLimits.delete(key);
 }
 
+let timetableWriteChain: Promise<any> = Promise.resolve();
+function enqueueTimetableOperation<R>(fn: () => Promise<R>): Promise<R> {
+  const next = timetableWriteChain.then(fn, fn);
+  timetableWriteChain = next.then(() => undefined, () => undefined);
+  return next;
+}
+
 /**
  * Automatically binds a teacher to matching unassigned slots (or parallel split slots)
  * on the active published timetable (and active draft, if any) without regenerating a batch.
+ * Serialized through enqueueTimetableOperation so concurrent teacher updates never clobber each other.
  */
 async function autoBindTeacherToActiveTimetables(teacher: any): Promise<{
   publishedBoundCount: number;
@@ -1014,67 +1158,69 @@ async function autoBindTeacherToActiveTimetables(teacher: any): Promise<{
   totalBoundCount: number;
   changedKeys: Record<string, any>;
 }> {
-  const changedKeys: Record<string, any> = {};
-  let publishedBoundCount = 0;
-  let draftBoundCount = 0;
-
   if (!teacher || !teacher.id) {
-    return { publishedBoundCount: 0, draftBoundCount: 0, totalBoundCount: 0, changedKeys };
+    return { publishedBoundCount: 0, draftBoundCount: 0, totalBoundCount: 0, changedKeys: {} };
   }
 
-  const subjects = Array.isArray(store.keys['ota_subjects_v2'])
-    ? store.keys['ota_subjects_v2']
-    : Object.values(store.keys['ota_subjects_v2'] || ALL_SUBJECTS);
-  const classes = Array.isArray(store.keys['ota_classes'])
-    ? store.keys['ota_classes']
-    : Object.values(store.keys['ota_classes'] || ALL_CLASSES);
+  return enqueueTimetableOperation(async () => {
+    const changedKeys: Record<string, any> = {};
+    let publishedBoundCount = 0;
+    let draftBoundCount = 0;
 
-  const pubGrid = store.keys['ota_timetable_v2'];
-  if (pubGrid && typeof pubGrid === 'object' && Object.keys(pubGrid).length > 0) {
-    const resPub = bindTeacherToTimetableGrid({
-      teacher,
-      grid: pubGrid,
-      subjects: subjects as any[],
-      classes: classes as any[]
-    });
-    if (resPub.updated && resPub.boundSlotsCount > 0) {
-      store.keys['ota_timetable_v2'] = resPub.grid;
-      publishedBoundCount = resPub.boundSlotsCount;
-      changedKeys['ota_timetable_v2'] = resPub.grid;
-      try {
-        await syncOtaStoreDocToFirestore('ota_timetable_v2', resPub.grid);
-      } catch (err) {
-        console.warn('[AutoBind] Failed syncing published timetable to Firestore:', err);
+    const subjects = Array.isArray(store.keys['ota_subjects_v2'])
+      ? store.keys['ota_subjects_v2']
+      : Object.values(store.keys['ota_subjects_v2'] || ALL_SUBJECTS);
+    const classes = Array.isArray(store.keys['ota_classes'])
+      ? store.keys['ota_classes']
+      : Object.values(store.keys['ota_classes'] || ALL_CLASSES);
+
+    const pubGrid = store.keys['ota_timetable_v2'];
+    if (pubGrid && typeof pubGrid === 'object' && Object.keys(pubGrid).length > 0) {
+      const resPub = bindTeacherToTimetableGrid({
+        teacher,
+        grid: pubGrid,
+        subjects: subjects as any[],
+        classes: classes as any[]
+      });
+      if (resPub.updated && resPub.boundSlotsCount > 0) {
+        store.keys['ota_timetable_v2'] = resPub.grid;
+        publishedBoundCount = resPub.boundSlotsCount;
+        changedKeys['ota_timetable_v2'] = resPub.grid;
+        try {
+          await syncOtaStoreDocToFirestore('ota_timetable_v2', resPub.grid);
+        } catch (err) {
+          console.warn('[AutoBind] Failed syncing published timetable to Firestore:', err);
+        }
       }
     }
-  }
 
-  const draftGrid = store.keys['ota_timetable_draft_v1'];
-  if (draftGrid && typeof draftGrid === 'object' && Object.keys(draftGrid).length > 0) {
-    const resDraft = bindTeacherToTimetableGrid({
-      teacher,
-      grid: draftGrid,
-      subjects: subjects as any[],
-      classes: classes as any[]
-    });
-    if (resDraft.updated && resDraft.boundSlotsCount > 0) {
-      store.keys['ota_timetable_draft_v1'] = resDraft.grid;
-      draftBoundCount = resDraft.boundSlotsCount;
-      changedKeys['ota_timetable_draft_v1'] = resDraft.grid;
-      try {
-        await syncOtaStoreDocToFirestore('ota_timetable_draft_v1', resDraft.grid);
-      } catch (err) {
-        console.warn('[AutoBind] Failed syncing draft timetable to Firestore:', err);
+    const draftGrid = store.keys['ota_timetable_draft_v1'];
+    if (draftGrid && typeof draftGrid === 'object' && Object.keys(draftGrid).length > 0) {
+      const resDraft = bindTeacherToTimetableGrid({
+        teacher,
+        grid: draftGrid,
+        subjects: subjects as any[],
+        classes: classes as any[]
+      });
+      if (resDraft.updated && resDraft.boundSlotsCount > 0) {
+        store.keys['ota_timetable_draft_v1'] = resDraft.grid;
+        draftBoundCount = resDraft.boundSlotsCount;
+        changedKeys['ota_timetable_draft_v1'] = resDraft.grid;
+        try {
+          await syncOtaStoreDocToFirestore('ota_timetable_draft_v1', resDraft.grid);
+        } catch (err) {
+          console.warn('[AutoBind] Failed syncing draft timetable to Firestore:', err);
+        }
       }
     }
-  }
 
-  return {
-    publishedBoundCount,
-    draftBoundCount,
-    totalBoundCount: publishedBoundCount + draftBoundCount,
-    changedKeys
-  };
+    return {
+      publishedBoundCount,
+      draftBoundCount,
+      totalBoundCount: publishedBoundCount + draftBoundCount,
+      changedKeys
+    };
+  });
 }
 
 app.post('/api/auth/login', async (req, res) => {
@@ -1189,40 +1335,30 @@ app.post('/api/auth/login', async (req, res) => {
 
   if (!matchedAdmin && !matchedTeacher) {
     try {
-      const [teachersSnap, vaultSnap] = await Promise.all([
-        getDoc(doc(clientDb, 'ota_app_store', 'ota_teachers_v3')),
-        getDoc(doc(clientDb, 'ota_app_store', 'ota_server_vault_v1'))
+      const [remoteTeachersPayload, remoteVaultPayload] = await Promise.all([
+        getOtaStoreDocFromFirestore('ota_teachers_v3'),
+        getOtaStoreDocFromFirestore('ota_server_vault_v1')
       ]);
 
-      if (vaultSnap.exists() && vaultSnap.data()?.payload?.encrypted) {
-        const decrypted = decryptVault(vaultSnap.data().payload);
+      if (remoteVaultPayload?.encrypted) {
+        const decrypted = decryptVault(remoteVaultPayload);
         if (decrypted && typeof decrypted === 'object') {
           Object.assign(serverVault, decrypted);
         }
       }
 
-      if (teachersSnap.exists() && teachersSnap.data()?.payload) {
-        const remoteTeachers = teachersSnap.data().payload;
+      if (remoteTeachersPayload) {
+        const remoteTeachers = remoteTeachersPayload;
         const remoteList = Array.isArray(remoteTeachers) ? remoteTeachers : Object.values(remoteTeachers);
 
         remoteList.forEach((rt: any) => {
           if (!rt || !rt.id) return;
+          const rehydrated = rehydrateTeacherRecord(rt, teacherList);
           const idx = teacherList.findIndex((lt: any) => lt && (lt.id === rt.id || lt.username === rt.username));
           if (idx >= 0) {
-            const preservedPass = teacherList[idx].password;
-            teacherList[idx] = { ...rt };
-            if (preservedPass && !teacherList[idx].password) {
-              teacherList[idx].password = preservedPass;
-            }
-            if (!teacherList[idx].password && serverVault[rt.id]?.passwordHash) {
-              teacherList[idx].password = serverVault[rt.id].passwordHash;
-            }
+            teacherList[idx] = rehydrated;
           } else {
-            const newT = { ...rt };
-            if (serverVault[rt.id]?.passwordHash) {
-              newT.password = serverVault[rt.id].passwordHash;
-            }
-            teacherList.push(newT);
+            teacherList.push(rehydrated);
           }
         });
 
@@ -1423,9 +1559,11 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// --- ANTI-BOT EMAIL VERIFICATION INFRASTRUCTURE (FIRESTORE-ONLY) ---
+// --- ANTI-BOT EMAIL VERIFICATION & PASSWORD RESET INFRASTRUCTURE (FIRESTORE-BACKED) ---
 interface PendingEmailVerification {
-  code: string;
+  code?: string; // Legacy in-flight plaintext support only; newly created records store codeHash + codeEncrypted
+  codeHash?: string;
+  codeEncrypted?: { iv: string; tag: string; encrypted: string };
   email: string;
   name?: string;
   username?: string;
@@ -1434,179 +1572,307 @@ interface PendingEmailVerification {
   lastSentAt: number;
 }
 
+interface PendingPasswordReset {
+  accountKey: string; // `${role}:${targetId}`
+  targetId: string;
+  role: 'TEACHER' | 'ADMIN';
+  username: string;
+  email: string;
+  codeHash: string;
+  expiresAt: number;
+  attempts: number;
+  lastSentAt: number;
+}
+
 const pendingEmailVerifications = new Map<string, PendingEmailVerification>();
 const emailSendingLocks = new Set<string>();
 
+const pendingPasswordResets = new Map<string, PendingPasswordReset>();
+const passwordResetLocks = new Set<string>();
+
+function matchesPendingVerificationCode(record: PendingEmailVerification, cleanEmail: string, candidateCode: string): boolean {
+  if (record.codeHash) {
+    return verifyHashedOtpCode(CREDENTIAL_VAULT_KEY, 'SIGNUP_VERIFY', cleanEmail, candidateCode, record.codeHash);
+  }
+  return Boolean(record.code && record.code === candidateCode);
+}
+
+function pruneExpiredOtpMaps(now = Date.now()) {
+  for (const [k, v] of pendingEmailVerifications.entries()) {
+    if (!v || v.expiresAt <= now) pendingEmailVerifications.delete(k);
+  }
+  for (const [k, v] of pendingPasswordResets.entries()) {
+    if (!v || v.expiresAt <= now) pendingPasswordResets.delete(k);
+  }
+}
+
 function savePendingVerifications(map: Map<string, PendingEmailVerification>) {
   const now = Date.now();
+  pruneExpiredOtpMaps(now);
   const list = Array.from(map.values()).filter(i => i.expiresAt > now);
   syncOtaStoreDocToFirestore('ota_pending_verifications_v1', list).catch(() => {});
 }
 
-// Real-Time Multi-Container Firestore Subscription
+function savePendingPasswordResets(map: Map<string, PendingPasswordReset>) {
+  const now = Date.now();
+  pruneExpiredOtpMaps(now);
+  const list = Array.from(map.values()).filter(i => i.expiresAt > now);
+  syncOtaStoreDocToFirestore('ota_pending_password_resets_v1', list).catch(() => {});
+}
+
+function clearLoginRateLimitsForIdentifiers(identifiers: Array<string | undefined>) {
+  const needles = identifiers
+    .map(v => (typeof v === 'string' ? v.trim().toLowerCase() : ''))
+    .filter(Boolean);
+  if (needles.length === 0) return;
+  for (const key of Array.from(loginRateLimits.keys())) {
+    if (needles.some(n => key.endsWith(`_${n}`))) {
+      loginRateLimits.delete(key);
+    }
+  }
+}
+
+// Real-Time Multi-Container Firestore Subscription with Auto-Reconnect
+let unsubscribeStoreListener: (() => void) | null = null;
+let unsubscribeSchoolsListener: (() => void) | null = null;
+let firestoreReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let firestoreReconnectAttempt = 0;
+
+function stopServerFirestoreListeners() {
+  if (firestoreReconnectTimer) {
+    clearTimeout(firestoreReconnectTimer);
+    firestoreReconnectTimer = null;
+  }
+  if (unsubscribeStoreListener) {
+    try { unsubscribeStoreListener(); } catch {}
+    unsubscribeStoreListener = null;
+  }
+  if (unsubscribeSchoolsListener) {
+    try { unsubscribeSchoolsListener(); } catch {}
+    unsubscribeSchoolsListener = null;
+  }
+}
+
+function scheduleFirestoreListenerReconnect() {
+  if (firestoreReconnectTimer) return;
+  const delayMs = Math.min(60000, 5000 * Math.pow(2, firestoreReconnectAttempt));
+  firestoreReconnectAttempt = Math.min(firestoreReconnectAttempt + 1, 4);
+  firestoreReconnectTimer = setTimeout(() => {
+    firestoreReconnectTimer = null;
+    setupServerFirestoreListeners();
+  }, delayMs);
+  if (typeof firestoreReconnectTimer.unref === 'function') {
+    firestoreReconnectTimer.unref();
+  }
+}
+
 function setupServerFirestoreListeners() {
-  try {
-    onSnapshot(collection(clientDb, 'ota_app_store'), (snapshot) => {
-      let storeModified = false;
-      const changedBatch: Record<string, any> = {};
+  stopServerFirestoreListeners();
 
-      snapshot.docChanges().forEach((change) => {
-        const key = change.doc.id;
-        if (key === 'app_state') return;
+  const handleStoreSnapshot = (snapshot: any) => {
+    firestoreReconnectAttempt = 0;
+    let storeModified = false;
+    const changedBatch: Record<string, any> = {};
 
-        if (change.type === 'removed') {
-          if (key === 'ota_pending_verifications_v1') {
-            pendingEmailVerifications.clear();
-            return;
-          }
-          if (store.keys[key] !== undefined) {
-            delete store.keys[key];
-            storeModified = true;
-            changedBatch[key] = null;
-          }
-          return;
-        }
+    snapshot.docChanges().forEach((change: any) => {
+      const key = change.doc.id;
+      if (key === 'app_state') return;
+      if (isFirestoreKeyWriteActive(key)) return;
 
-        const data = change.doc.data();
-        if (!data || data.payload === undefined) return;
-
-        if (key === 'ota_server_vault_v1') {
-          if (data.payload && data.payload.encrypted) {
-            const decrypted = decryptVault(data.payload);
-            if (decrypted && typeof decrypted === 'object') {
-              Object.assign(serverVault, decrypted);
-            }
-          }
-          return;
-        }
-
+      if (change.type === 'removed') {
         if (key === 'ota_pending_verifications_v1') {
-          if (Array.isArray(data.payload)) {
-            const now = Date.now();
-            pendingEmailVerifications.clear();
-            data.payload.forEach((item: any) => {
-              if (item && item.email && item.expiresAt > now) {
-                pendingEmailVerifications.set(item.email, item);
-              }
-            });
-          }
+          pendingEmailVerifications.clear();
           return;
         }
-
-        if (key === 'ota_teachers_v3') {
-          const remoteList = Array.isArray(data.payload) ? data.payload : Object.values(data.payload || {});
-          let localList = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
-
-          const reconciled: any[] = [];
-          remoteList.forEach((rt: any) => {
-            if (!rt || !rt.id || isSyntheticTestTeacher(rt)) return;
-            const existing = localList.find((lt: any) => lt && (lt.id === rt.id || lt.username === rt.username));
-            const preservedPass = existing?.password;
-            const merged = { ...rt };
-            if (preservedPass && !merged.password) {
-              merged.password = preservedPass;
-            }
-            if (!merged.password && serverVault[rt.id]?.passwordHash) {
-              merged.password = serverVault[rt.id].passwordHash;
-            }
-            reconciled.push(merged);
-          });
-
-          if (JSON.stringify(localList) !== JSON.stringify(reconciled)) {
-            store.keys['ota_teachers_v3'] = reconciled;
-            storeModified = true;
-            changedBatch['ota_teachers_v3'] = reconciled.map((t: any) => sanitizeTeacherRecord(t, false));
-          }
+        if (key === 'ota_pending_password_resets_v1') {
+          pendingPasswordResets.clear();
           return;
         }
-
-        if (key === 'ota_admins') {
-          const remoteList = Array.isArray(data.payload) ? data.payload : Object.values(data.payload || {});
-          let localList = Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins'] || {});
-          const reconciled: any[] = [];
-          remoteList.forEach((ra: any) => {
-            if (!ra || !ra.id) return;
-            const existing = localList.find((la: any) => la && (la.id === ra.id || la.username === ra.username));
-            const preservedPass = existing?.password;
-            const merged = { ...ra };
-            if (preservedPass && !merged.password) {
-              merged.password = preservedPass;
-            }
-            if (!merged.password && serverVault[ra.id]?.passwordHash) {
-              merged.password = serverVault[ra.id].passwordHash;
-            }
-            reconciled.push(merged);
-          });
-          if (JSON.stringify(localList) !== JSON.stringify(reconciled)) {
-            store.keys['ota_admins'] = reconciled;
-            storeModified = true;
-            changedBatch['ota_admins'] = reconciled.map(sanitizeAdminRecord);
-          }
-          return;
-        }
-
-        if (JSON.stringify(store.keys[key]) !== JSON.stringify(data.payload)) {
-          store.keys[key] = data.payload;
+        if (store.keys[key] !== undefined) {
+          delete store.keys[key];
           storeModified = true;
-          changedBatch[key] = data.payload;
+          changedBatch[key] = null;
         }
-      });
-
-      if (storeModified) {
-        store.version = Date.now();
-        broadcastToClients('update', {
-          version: store.version,
-          changedKeys: changedBatch
-        });
+        return;
       }
-    }, (err) => {
-      console.warn('[Server Firestore Real-time Listener Notice]', err?.message || err);
+
+      const data = change.doc.data();
+      if (!data || data.payload === undefined) return;
+      const remoteUpdatedAt = Number(data.updatedAt || 0);
+      if (remoteUpdatedAt > 0 && remoteUpdatedAt < getLastFirestoreWriteAt(key)) {
+        return;
+      }
+
+      if (key === 'ota_server_vault_v1') {
+        if (data.payload && data.payload.encrypted) {
+          const decrypted = decryptVault(data.payload);
+          if (decrypted && typeof decrypted === 'object') {
+            Object.assign(serverVault, decrypted);
+          }
+        }
+        return;
+      }
+
+      if (key === 'ota_pending_verifications_v1') {
+        if (Array.isArray(data.payload)) {
+          const now = Date.now();
+          pendingEmailVerifications.clear();
+          data.payload.forEach((item: any) => {
+            if (item && item.email && item.expiresAt > now) {
+              pendingEmailVerifications.set(item.email, item);
+            }
+          });
+        }
+        return;
+      }
+
+      if (key === 'ota_pending_password_resets_v1') {
+        if (Array.isArray(data.payload)) {
+          const now = Date.now();
+          const prevMap = new Map(pendingPasswordResets);
+          pendingPasswordResets.clear();
+          data.payload.forEach((item: any) => {
+            if (item && item.accountKey && item.codeHash && item.expiresAt > now) {
+              const localRec = prevMap.get(item.accountKey);
+              if (localRec && localRec.codeHash === item.codeHash && localRec.attempts > (item.attempts || 0)) {
+                item.attempts = localRec.attempts;
+              }
+              pendingPasswordResets.set(item.accountKey, item);
+            }
+          });
+        }
+        return;
+      }
+
+      if (key === 'ota_teachers_v3') {
+        const remoteList = Array.isArray(data.payload) ? data.payload : Object.values(data.payload || {});
+        const localList = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
+
+        const reconciled: any[] = [];
+        remoteList.forEach((rt: any) => {
+          if (!rt || !rt.id || isSyntheticTestTeacher(rt)) return;
+          reconciled.push(rehydrateTeacherRecord(rt, localList));
+        });
+
+        if (JSON.stringify(localList) !== JSON.stringify(reconciled)) {
+          store.keys['ota_teachers_v3'] = reconciled;
+          storeModified = true;
+          changedBatch['ota_teachers_v3'] = reconciled.map((t: any) => sanitizeTeacherRecord(t, false));
+        }
+        return;
+      }
+
+      if (key === 'ota_admins') {
+        const remoteList = Array.isArray(data.payload) ? data.payload : Object.values(data.payload || {});
+        const localList = Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins'] || {});
+        const reconciled: any[] = [];
+        remoteList.forEach((ra: any) => {
+          if (!ra || !ra.id) return;
+          const rec = rehydrateAdminRecord(ra, localList);
+          if ((rec.username === 'admin' || rec.id === 'admin1') && typeof rec.adminEmail === 'string' && rec.adminEmail.trim().toLowerCase() === DEVELOPER_EMAIL) {
+            rec.adminEmail = '';
+          }
+          reconciled.push(rec);
+        });
+        if (JSON.stringify(localList) !== JSON.stringify(reconciled)) {
+          store.keys['ota_admins'] = reconciled;
+          storeModified = true;
+          changedBatch['ota_admins'] = reconciled.map(sanitizeAdminRecord);
+        }
+        return;
+      }
+
+      const normalizedIncoming = Array.isArray(data.payload)
+        ? enforceListRetentionAndBudget(key, data.payload)
+        : data.payload;
+      if (JSON.stringify(store.keys[key]) !== JSON.stringify(normalizedIncoming)) {
+        store.keys[key] = normalizedIncoming;
+        storeModified = true;
+        changedBatch[key] = normalizedIncoming;
+      }
     });
 
-    // Also subscribe to dedicated /schools collection so manual registrations/deletions sync across instances
-    onSnapshot(collection(clientDb, 'schools'), (snapshot) => {
-      const existingRaw = Array.isArray(store.keys['ota_schools_v1'])
-        ? [...store.keys['ota_schools_v1']]
-        : Object.values(store.keys['ota_schools_v1'] || {});
-      let changed = false;
-
-      snapshot.docChanges().forEach((change) => {
-        const sData = change.doc.data();
-        const sId = sData?.id || change.doc.id;
-        if (!sId || sId === 'ota_total_academy') return;
-        if (change.type === 'removed') {
-          const next = existingRaw.filter((s: any) => s && s.id !== sId);
-          if (next.length !== existingRaw.length) {
-            existingRaw.splice(0, existingRaw.length, ...next);
-            changed = true;
-          }
-        } else if (sData && sData.name) {
-          const idx = existingRaw.findIndex((s: any) => s && s.id === sId);
-          if (idx >= 0) {
-            if (JSON.stringify(existingRaw[idx]) !== JSON.stringify(sData)) {
-              existingRaw[idx] = sData;
-              changed = true;
-            }
-          } else {
-            existingRaw.push(sData);
-            changed = true;
-          }
-        }
+    if (storeModified) {
+      store.version = Date.now();
+      broadcastToClients('update', {
+        version: store.version,
+        changedKeys: changedBatch
       });
+    }
+  };
 
-      if (changed) {
-        store.keys['ota_schools_v1'] = existingRaw;
-        store.version = Date.now();
-        broadcastToClients('update', {
-          version: store.version,
-          changedKeys: { ota_schools_v1: existingRaw }
-        });
+  const handleSchoolsSnapshot = (snapshot: any) => {
+    firestoreReconnectAttempt = 0;
+    const existingRaw = Array.isArray(store.keys['ota_schools_v1'])
+      ? [...store.keys['ota_schools_v1']]
+      : Object.values(store.keys['ota_schools_v1'] || {});
+    let changed = false;
+
+    snapshot.docChanges().forEach((change: any) => {
+      const sData = change.doc.data();
+      const sId = sData?.id || change.doc.id;
+      if (!sId || sId === 'ota_total_academy') return;
+      if (change.type === 'removed') {
+        const next = existingRaw.filter((s: any) => s && s.id !== sId);
+        if (next.length !== existingRaw.length) {
+          existingRaw.splice(0, existingRaw.length, ...next);
+          changed = true;
+        }
+      } else if (sData && sData.name) {
+        const idx = existingRaw.findIndex((s: any) => s && s.id === sId);
+        if (idx >= 0) {
+          if (JSON.stringify(existingRaw[idx]) !== JSON.stringify(sData)) {
+            existingRaw[idx] = sData;
+            changed = true;
+          }
+        } else {
+          existingRaw.push(sData);
+          changed = true;
+        }
       }
-    }, (err) => {
+    });
+
+    if (changed) {
+      store.keys['ota_schools_v1'] = existingRaw;
+      store.version = Date.now();
+      broadcastToClients('update', {
+        version: store.version,
+        changedKeys: { ota_schools_v1: existingRaw }
+      });
+    }
+  };
+
+  try {
+    if (hasAdminCredentials && adminDb) {
+      unsubscribeStoreListener = adminDb.collection('ota_app_store').onSnapshot(
+        handleStoreSnapshot,
+        (err) => {
+          console.warn('[Server Firestore Real-time Listener Notice]', err?.message || err);
+          scheduleFirestoreListenerReconnect();
+        }
+      );
+      unsubscribeSchoolsListener = adminDb.collection('schools').onSnapshot(
+        handleSchoolsSnapshot,
+        (err) => {
+          console.warn('[Server Firestore Schools Listener Notice]', err?.message || err);
+          scheduleFirestoreListenerReconnect();
+        }
+      );
+      return;
+    }
+
+    unsubscribeStoreListener = onSnapshot(collection(clientDb, 'ota_app_store'), handleStoreSnapshot, (err) => {
+      console.warn('[Server Firestore Real-time Listener Notice]', err?.message || err);
+      scheduleFirestoreListenerReconnect();
+    });
+
+    unsubscribeSchoolsListener = onSnapshot(collection(clientDb, 'schools'), handleSchoolsSnapshot, (err) => {
       console.warn('[Server Firestore Schools Listener Notice]', err?.message || err);
+      scheduleFirestoreListenerReconnect();
     });
   } catch (err) {
     console.warn('[Server Firestore Listener Setup Notice]', err);
+    scheduleFirestoreListenerReconnect();
   }
 }
 
@@ -1649,488 +1915,82 @@ app.get('/api/ready', (req, res) => {
   });
 });
 
-// Helper to construct a beautiful, modern, responsive HTML email template
-function buildEmailTemplate({
-  title,
-  preheader,
-  accentColor = '#2563eb',
-  badgeText,
-  heroTitle,
-  mainContentHtml,
-  footerNote
-}: {
-  title: string;
-  preheader?: string;
-  accentColor?: string;
-  badgeText: string;
-  heroTitle: string;
-  mainContentHtml: string;
-  footerNote?: string;
-}): string {
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${title}</title>
-  <style>
-    body { margin: 0; padding: 0; background-color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased; }
-    .email-container { max-width: 580px; margin: 32px auto; background: #ffffff; border-radius: 24px; overflow: hidden; box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.08), 0 8px 10px -6px rgba(15, 23, 42, 0.04); border: 1px solid #e2e8f0; }
-    .email-header { background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding: 36px 32px 30px; text-align: center; }
-    .email-body { padding: 36px 32px 28px; color: #334155; line-height: 1.6; }
-    .email-footer { background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 24px 32px; text-align: center; font-size: 12px; color: #64748b; }
-    @media only screen and (max-width: 600px) {
-      .email-container { margin: 0; border-radius: 0; }
-      .email-header { padding: 28px 20px 22px; }
-      .email-body { padding: 28px 20px 20px; }
-    }
-  </style>
-</head>
-<body>
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f1f5f9;padding:24px 12px;">
-    <tr>
-      <td align="center">
-        <div class="email-container">
-          <!-- Header -->
-          <div class="email-header">
-            <!-- Bold PENTRIC Brand Logo & Wordmark -->
-            <div style="margin-bottom: 20px;">
-              <div style="display: inline-block; padding: 10px 28px; background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 100px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);">
-                <table role="presentation" cellspacing="0" cellpadding="0" style="margin: 0 auto;">
-                  <tr>
-                    <td valign="middle" style="padding-right: 12px;">
-                      <div style="width: 34px; height: 34px; line-height: 34px; background: linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%); border-radius: 10px; text-align: center; color: #ffffff; font-weight: 900; font-size: 19px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; box-shadow: 0 4px 12px rgba(37, 99, 235, 0.5);">
-                        P
-                      </div>
-                    </td>
-                    <td valign="middle">
-                      <span style="color: #ffffff; font-size: 26px; font-weight: 900; letter-spacing: 4px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; text-transform: uppercase;">
-                        PENTRIC
-                      </span>
-                    </td>
-                  </tr>
-                </table>
-              </div>
-            </div>
-
-            <!-- Category Badge -->
-            <div style="margin-bottom: 12px;">
-              <span style="display:inline-block; padding: 5px 14px; background: rgba(255,255,255,0.12); color: #93c5fd; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.5px; border-radius: 20px; border: 1px solid rgba(255,255,255,0.18);">
-                ${badgeText}
-              </span>
-            </div>
-
-            <h1 style="color: #ffffff; font-size: 24px; font-weight: 800; margin: 0 0 6px 0; letter-spacing: -0.5px;">${heroTitle}</h1>
-            <p style="color: #94a3b8; font-size: 13px; margin: 0; font-weight: 500;">Pentric Intelligent Academic Scheduling</p>
-          </div>
-
-          <!-- Body -->
-          <div class="email-body">
-            ${mainContentHtml}
-          </div>
-
-          <!-- Footer -->
-          <div class="email-footer">
-            <div style="display: flex; align-items: center; justify-content: center; gap: 6px; margin-bottom: 8px;">
-              <span style="font-weight: 900; color: #0f172a; letter-spacing: 1.5px; font-size: 13px;">PENTRIC</span>
-              <span style="color: #cbd5e1;">•</span>
-              <span>Intelligent Academic Scheduling</span>
-            </div>
-            <p style="margin: 0 0 6px 0; color: #94a3b8; font-size: 11px;">
-              ${footerNote || 'This is an official system notice. If you did not request this email, you may safely ignore it.'}
-            </p>
-          </div>
-        </div>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`;
-}
-
-// --- SECURE OUTBOUND EMAIL INFRASTRUCTURE (RESEND HTTPS + BREVO HTTPS + WEBHOOK RELAY + BOUNDED SMTP) ---
-async function sendEmailMessage({
-  to,
-  subject,
-  html,
-  text,
-  fromName = 'Pentric Timetable'
-}: {
-  to: string;
-  subject: string;
-  html: string;
-  text: string;
-  fromName?: string;
-}): Promise<{ success: boolean; error?: string; transport?: 'resend' | 'brevo' | 'webhook' | 'smtp'; sender?: string }> {
-  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-  const rawFrom = (process.env.RESEND_FROM || process.env.EMAIL_FROM || '').trim().replace(/^["']|["']$/g, '');
-  const angleMatch = rawFrom.match(/<([^>\s]+@[^>\s]+)>/);
-  const plainEmail = rawFrom.match(/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/);
-  const candidateEmail = angleMatch ? angleMatch[1] : (plainEmail ? rawFrom : '');
-  const isPublicFreeMail = /@(gmail|yahoo|outlook|hotmail|live|aol|icloud)\.com$/i.test(candidateEmail);
-  const hasVerifiedResendDomain = Boolean(resendApiKey && candidateEmail && !isPublicFreeMail);
-  const resolvedResendEmail = hasVerifiedResendDomain ? candidateEmail : 'onboarding@resend.dev';
-
-  const brevoApiKey = (process.env.BREVO_API_KEY || '').trim();
-  const rawBrevoFrom = (process.env.BREVO_FROM || process.env.EMAIL_FROM || process.env.SMTP_USER || '').trim().replace(/^["']|["']$/g, '');
-  const brevoAngle = rawBrevoFrom.match(/<([^>\s]+@[^>\s]+)>/);
-  const brevoPlain = rawBrevoFrom.match(/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/);
-  const brevoSenderEmail = brevoAngle ? brevoAngle[1] : (brevoPlain ? rawBrevoFrom : '');
-
-  const webhookUrl = (process.env.EMAIL_WEBHOOK_URL || '').trim();
-  const webhookSecret = (process.env.EMAIL_WEBHOOK_SECRET || '').trim();
-
-  const smtpHost = process.env.SMTP_HOST || 'smtp.gmail.com';
-  const smtpUser = (process.env.SMTP_USER || '').trim();
-  const smtpPass = (process.env.SMTP_PASS || '').trim();
-  const smtpPort = Number(process.env.SMTP_PORT || 587);
-  const hasSmtp = Boolean(smtpUser && smtpPass);
-  const isGmail = smtpHost.toLowerCase().includes('gmail');
-  const rawSmtpFrom = (process.env.SMTP_FROM || '').trim();
-  const smtpFrom = (isGmail || !rawSmtpFrom)
-    ? `"${fromName}" <${smtpUser || 'noreply@pentric.edu'}>`
-    : rawSmtpFrom;
-
-  const tryResend = async (): Promise<{ success: boolean; error?: string; transport?: 'resend'; sender?: string }> => {
-    if (!resendApiKey) return { success: false, error: 'RESEND_API_KEY not set' };
-    try {
-      const res = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${resendApiKey}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          from: `${fromName} <${resolvedResendEmail}>`,
-          to: [to],
-          subject,
-          html,
-          text
-        }),
-        signal: AbortSignal.timeout(8000)
-      });
-      const data: any = await res.json().catch(() => ({}));
-      if (res.ok) {
-        console.log(`[Email Dispatcher] Email accepted by Resend for ${to} (from: ${resolvedResendEmail})`);
-        return { success: true, transport: 'resend', sender: resolvedResendEmail };
-      }
-      const errorMsg = data?.message || `Resend API returned status ${res.status}`;
-      console.warn(`[Email Dispatcher] Resend API declined ${to}: ${errorMsg}`);
-      return { success: false, error: `Email delivery rejected by Resend: ${errorMsg}` };
-    } catch (e: any) {
-      console.warn(`[Email Dispatcher] Resend dispatch notice for ${to}: ${e?.message}`);
-      return { success: false, error: e?.message || 'Resend email dispatch failed' };
-    }
-  };
-
-  const tryBrevo = async (): Promise<{ success: boolean; error?: string; transport?: 'brevo'; sender?: string }> => {
-    if (!brevoApiKey) return { success: false, error: 'BREVO_API_KEY not set' };
-    if (!brevoSenderEmail) {
-      return { success: false, error: 'BREVO_FROM (verified sender email) is required when using BREVO_API_KEY.' };
-    }
-    try {
-      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
-        method: 'POST',
-        headers: {
-          'api-key': brevoApiKey,
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
-        },
-        body: JSON.stringify({
-          sender: { name: fromName, email: brevoSenderEmail },
-          to: [{ email: to }],
-          subject,
-          htmlContent: html,
-          textContent: text
-        }),
-        signal: AbortSignal.timeout(8000)
-      });
-      const data: any = await res.json().catch(() => ({}));
-      if (res.ok) {
-        console.log(`[Email Dispatcher] Email accepted by Brevo for ${to} (from: ${brevoSenderEmail})`);
-        return { success: true, transport: 'brevo', sender: brevoSenderEmail };
-      }
-      const errorMsg = data?.message || data?.code || `Brevo API returned status ${res.status}`;
-      console.warn(`[Email Dispatcher] Brevo API declined ${to}: ${errorMsg}`);
-      return { success: false, error: `Email delivery rejected by Brevo: ${errorMsg}` };
-    } catch (e: any) {
-      console.warn(`[Email Dispatcher] Brevo dispatch notice for ${to}: ${e?.message}`);
-      return { success: false, error: e?.message || 'Brevo email dispatch failed' };
-    }
-  };
-
-  const tryWebhook = async (): Promise<{ success: boolean; error?: string; transport?: 'webhook'; sender?: string }> => {
-    if (!webhookUrl) return { success: false, error: 'EMAIL_WEBHOOK_URL not set' };
-    try {
-      const res = await fetch(webhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          to,
-          subject,
-          html,
-          text,
-          fromName,
-          ...(webhookSecret ? { secret: webhookSecret } : {})
-        }),
-        signal: AbortSignal.timeout(10000)
-      });
-      const rawText = await res.text();
-      let data: any = {};
-      try { data = JSON.parse(rawText); } catch {}
-      if (res.ok && data?.success !== false) {
-        const sender = typeof data?.sender === 'string' ? data.sender : 'Gmail Relay';
-        console.log(`[Email Dispatcher] Email dispatched via HTTPS Webhook to ${to}`);
-        return { success: true, transport: 'webhook', sender };
-      }
-      const errorMsg = data?.error || `Webhook relay returned status ${res.status}`;
-      console.warn(`[Email Dispatcher] Webhook relay declined ${to}: ${errorMsg}`);
-      return { success: false, error: errorMsg };
-    } catch (e: any) {
-      console.warn(`[Email Dispatcher] Webhook relay notice for ${to}: ${e?.message}`);
-      return { success: false, error: e?.message || 'Email webhook relay failed' };
-    }
-  };
-
-  const trySmtp = async (): Promise<{ success: boolean; error?: string; transport?: 'smtp'; sender?: string }> => {
-    if (!hasSmtp) return { success: false, error: 'SMTP credentials not set' };
-    try {
-      const transporter = isGmail
-        ? nodemailer.createTransport({
-            service: 'gmail',
-            auth: { user: smtpUser, pass: smtpPass },
-            connectionTimeout: 7000,
-            greetingTimeout: 7000,
-            socketTimeout: 7000
-          })
-        : nodemailer.createTransport({
-            host: smtpHost,
-            port: smtpPort,
-            secure: smtpPort === 465,
-            auth: { user: smtpUser, pass: smtpPass },
-            connectionTimeout: 7000,
-            greetingTimeout: 7000,
-            socketTimeout: 7000
-          });
-
-      const info = await transporter.sendMail({
-        from: smtpFrom,
-        replyTo: smtpUser,
-        to,
-        subject,
-        text,
-        html
-      });
-
-      const rejected = Array.isArray(info?.rejected) ? info.rejected : [];
-      const accepted = Array.isArray(info?.accepted) ? info.accepted : [];
-      if (rejected.length > 0 || accepted.length === 0) {
-        const rejectReason = `SMTP server did not accept recipient ${to} (response: ${info?.response || 'none'})`;
-        console.warn(`[Email Dispatcher] ${rejectReason}`);
-        return { success: false, error: rejectReason };
-      }
-
-      console.log(`[Email Dispatcher] Email dispatched via SMTP (${smtpUser}) to ${to} [msgId=${info.messageId}, resp=${info.response}]`);
-      return { success: true, transport: 'smtp', sender: smtpUser };
-    } catch (err: any) {
-      console.warn(`[Email Dispatcher] Outbound SMTP notice for ${to}: ${err?.message}`);
-      return { success: false, error: err?.message || 'Outbound email delivery failed' };
-    }
-  };
-
-  if (!resendApiKey && !brevoApiKey && !webhookUrl && !hasSmtp) {
-    console.warn(`[Email Dispatcher] Outbound email credentials unconfigured for: ${to}`);
-    return {
-      success: false,
-      error: 'Email delivery service is not configured on this server. Set BREVO_API_KEY + BREVO_FROM, EMAIL_WEBHOOK_URL, RESEND_API_KEY (verified domain), or SMTP_USER + SMTP_PASS.'
-    };
-  }
-
-  const attemptErrors: string[] = [];
-
-  // 1. Resend with verified custom domain (HTTPS 443)
-  if (hasVerifiedResendDomain) {
-    const resResult = await tryResend();
-    if (resResult.success) return resResult;
-    if (resResult.error) attemptErrors.push(resResult.error);
-  }
-
-  // 2. Brevo HTTPS API (works on Render Free tier with a single verified Gmail address — no custom domain required)
-  if (brevoApiKey) {
-    const brevoResult = await tryBrevo();
-    if (brevoResult.success) return brevoResult;
-    if (brevoResult.error) attemptErrors.push(brevoResult.error);
-  }
-
-  // 3. HTTPS Webhook Mail Relay (e.g. Google Apps Script Gmail relay over HTTPS 443)
-  if (webhookUrl) {
-    const hookResult = await tryWebhook();
-    if (hookResult.success) return hookResult;
-    if (hookResult.error) attemptErrors.push(hookResult.error);
-  }
-
-  // 4. Direct SMTP (works on paid Render or hosts where ports 465/587 are open)
-  if (hasSmtp) {
-    const smtpResult = await trySmtp();
-    if (smtpResult.success) return smtpResult;
-    if (smtpResult.error) attemptErrors.push(smtpResult.error);
-  }
-
-  // 5. Sandbox Resend fallback (when no custom domain is verified — succeeds for owner test email, otherwise explains domain/relay options)
-  if (resendApiKey && !hasVerifiedResendDomain) {
-    const resendResult = await tryResend();
-    if (resendResult.success) return resendResult;
-    const isSandboxRestriction = /only send testing emails to your own email|verify a domain/i.test(resendResult.error || '');
-    if (isSandboxRestriction) {
-      return {
-        success: false,
-        error: `${resendResult.error} Alternatively (without buying a domain), set BREVO_API_KEY + BREVO_FROM or EMAIL_WEBHOOK_URL in Render Environment Variables for free HTTPS email delivery to any recipient.`
-      };
-    }
-    if (resendResult.error) attemptErrors.push(resendResult.error);
-  }
-
-  return {
-    success: false,
-    error: attemptErrors[0] || 'Outbound email delivery failed.'
-  };
-}
-
-async function sendVerificationEmail(recipientEmail: string, code: string, recipientName?: string): Promise<{ success: boolean; error?: string; transport?: 'resend' | 'brevo' | 'webhook' | 'smtp'; sender?: string }> {
-  const digits = code.split('');
-  const digitsHtml = digits.map(d => `
-    <td align="center" style="padding: 0 4px;">
-      <div style="width: 44px; height: 56px; line-height: 56px; background: #ffffff; border: 2px solid #3b82f6; border-radius: 12px; font-size: 28px; font-weight: 900; color: #1e3a8a; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
-        ${d}
-      </div>
-    </td>
-  `).join('');
-
-  const subject = `Pentric Verification Code: ${code}`;
-  const textContent = `Hello ${recipientName || 'Faculty Member'},\n\n` +
-    `Your 6-digit verification code for Pentric Academic Timetable is:\n\n` +
-    `  ${code}\n\n` +
-    `This verification code will expire in 15 minutes. Enter this code to verify your email and complete registration.\n\n` +
-    `If you did not request this verification code, please ignore this email.\n\n` +
-    `Best regards,\nPentric Academic Administration`;
-
-  const mainContentHtml = `
-    <p style="font-size: 15px; color: #1e293b; margin: 0 0 16px 0;">
-      Hello <strong>${recipientName || 'Faculty Member'}</strong>,
-    </p>
-    <p style="font-size: 14px; color: #475569; margin: 0 0 24px 0; line-height: 1.6;">
-      Thank you for registering on Pentric Academic Timetable. To protect our academic portal against automated bots and verify that you are a genuine faculty member, please use the 6-digit verification code below:
-    </p>
-
-    <!-- Digits Box -->
-    <div style="background: linear-gradient(180deg, #eff6ff 0%, #dbeafe 100%); border: 1px solid #bfdbfe; border-radius: 18px; padding: 26px 16px; margin: 24px 0; text-align: center;">
-      <div style="font-size: 12px; font-weight: 800; color: #1e40af; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 14px;">
-        One-Time Verification Code
-      </div>
-      <table role="presentation" cellspacing="0" cellpadding="0" style="margin: 0 auto;">
-        <tr>
-          ${digitsHtml}
-        </tr>
-      </table>
-      <div style="margin-top: 16px; font-size: 12px; font-weight: 600; color: #3b82f6; display: flex; align-items: center; justify-content: center; gap: 4px;">
-        ⏱️ Valid for 15 minutes • Single use only
-      </div>
-    </div>
-
-    <div style="background: #f8fafc; border-left: 4px solid #2563eb; padding: 14px 16px; border-radius: 8px; margin: 24px 0 20px 0;">
-      <p style="font-size: 13px; color: #334155; margin: 0; font-weight: 500;">
-        <strong>Anti-Imposter Notice:</strong> Once your email is verified, your registration will be reviewed by your school administrator to verify faculty authenticity before granting access to institutional schedules.
-      </p>
-    </div>
-
-    <p style="font-size: 12px; color: #94a3b8; margin: 0; line-height: 1.5;">
-      Never share this code with anyone. Our administrators will never ask for your verification code.
-    </p>
-  `;
-
-  const htmlContent = buildEmailTemplate({
-    title: `Pentric Verification Code: ${code}`,
-    preheader: `Your verification code is ${code}. Valid for 15 minutes.`,
-    accentColor: '#2563eb',
-    badgeText: 'SECURITY VERIFICATION',
-    heroTitle: 'Anti-Bot Email Verification',
-    mainContentHtml,
-    footerNote: 'This email was generated in response to an account registration attempt at your institution.'
-  });
-
-  return sendEmailMessage({
-    to: recipientEmail,
-    subject,
-    html: htmlContent,
-    text: textContent,
-    fromName: 'Pentric Verification'
-  });
-}
-
-// Endpoint to send institutional notifications via email
-app.post('/api/notifications/send-email', async (req, res) => {
+// Endpoint to send institutional notifications via email (Authenticated staff/admin only)
+app.post('/api/notifications/send-email', requireAuth, async (req, res) => {
   const { recipientEmail, title, message, details, category, recipientName } = req.body;
-  if (!recipientEmail || typeof recipientEmail !== 'string') {
-    return res.status(400).json({ success: false, error: 'Recipient email is required.' });
+  if (!recipientEmail || typeof recipientEmail !== 'string' || !isValidEmailAddress(recipientEmail)) {
+    return res.status(400).json({ success: false, error: 'A valid recipient email is required.' });
   }
 
   const cleanEmail = recipientEmail.trim().toLowerCase();
+  const rawTitle = typeof title === 'string' && title.trim() ? title.trim() : 'Important Notice';
+  const rawMessage = typeof message === 'string' ? message : '';
+  const rawDetails = typeof details === 'string' ? details : '';
+  const rawCategory = typeof category === 'string' && category.trim() ? category.trim() : 'ACADEMIC NOTICE';
 
-  const isAlert = category === 'ALERT' || (title && title.toUpperCase().includes('ALERT'));
-  const accentColor = isAlert ? '#dc2626' : category === 'REQUEST' ? '#7c3aed' : '#2563eb';
-  const badgeText = category || 'ACADEMIC NOTICE';
+  const isAlert = rawCategory === 'ALERT' || rawTitle.toUpperCase().includes('ALERT');
+  const accentColor = isAlert ? '#dc2626' : rawCategory === 'REQUEST' ? '#7c3aed' : '#2563eb';
+
+  let safePortalHref = 'https://pentric.app';
+  const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (/^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/i.test(rawOrigin)) {
+    safePortalHref = rawOrigin;
+  }
 
   const mainContentHtml = `
-    <p style="font-size: 15px; color: #1e293b; margin: 0 0 16px 0;">
-      Hello <strong>${recipientName || 'Faculty Member'}</strong>,
-    </p>
-    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 16px; padding: 22px; margin: 20px 0;">
-      <h3 style="margin: 0 0 10px 0; color: #0f172a; font-size: 17px; font-weight: 800;">
-        ${title || 'Important Notice'}
-      </h3>
-      <p style="margin: 0; color: #475569; font-size: 14px; line-height: 1.6;">
-        ${message || ''}
+    <div style="text-align: left;">
+      <p style="font-size: 15px; color: #1e293b; margin: 0 0 16px 0;">
+        Hello <strong>${escapeEmailHtml(recipientName || 'Faculty Member')}</strong>,
       </p>
-      ${details ? `
-        <div style="margin-top: 14px; padding-top: 14px; border-top: 1px dashed #cbd5e1; font-size: 13px; color: #64748b; font-family: monospace;">
-          ${details}
+      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 16px; padding: 22px; margin: 20px 0; text-align: left;">
+        <h3 style="margin: 0 0 10px 0; color: #0f172a; font-size: 17px; font-weight: 800;">
+          ${escapeEmailHtml(rawTitle)}
+        </h3>
+        <div style="margin: 0; color: #475569; font-size: 14px; line-height: 1.65;">
+          ${escapeEmailHtml(rawMessage).replace(/\r?\n/g, '<br/>')}
         </div>
-      ` : ''}
-    </div>
-    <div style="text-align: center; margin-top: 26px;">
-      <a href="${req.headers.origin || 'https://pentric.app'}" style="display: inline-block; background: ${accentColor}; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 12px; font-weight: 700; font-size: 14px; box-shadow: 0 4px 12px rgba(37,99,235,0.25);">
-        Open Portal & View Schedule →
-      </a>
+        ${rawDetails ? `
+          <div style="margin-top: 14px; padding-top: 14px; border-top: 1px dashed #cbd5e1; font-size: 13px; color: #64748b; font-family: monospace; word-break: break-word;">
+            ${escapeEmailHtml(rawDetails).replace(/\r?\n/g, '<br/>')}
+          </div>
+        ` : ''}
+      </div>
+      <div style="text-align: center; margin-top: 26px;">
+        <a href="${escapeEmailHtml(safePortalHref)}" style="display: inline-block; background: ${accentColor}; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 12px; font-weight: 700; font-size: 14px; box-shadow: 0 4px 12px rgba(37,99,235,0.25);">
+          Open Portal & View Schedule →
+        </a>
+      </div>
     </div>
   `;
 
   const htmlContent = buildEmailTemplate({
-    title: title || 'Pentric Notification',
-    preheader: message ? message.substring(0, 100) : 'New notification from Pentric Timetable',
+    title: rawTitle,
+    preheader: rawMessage ? rawMessage.substring(0, 100) : 'New notification from Pentric Timetable',
     accentColor,
-    badgeText,
-    heroTitle: title || 'Academic Notice',
+    badgeText: rawCategory,
+    heroTitle: rawTitle,
     mainContentHtml,
     footerNote: 'You received this notification because your email is registered as an official faculty member.'
   });
 
   const mailResult = await sendEmailMessage({
     to: cleanEmail,
-    subject: `📢 ${title || 'Pentric Notification'}`,
-    text: `${title}\n\n${message}\n\n${details || ''}`,
+    subject: `📢 ${rawTitle.replace(/[\r\n\0]+/g, ' ')}`,
+    text: `${rawTitle}\n\n${rawMessage}\n\n${rawDetails}`,
     html: htmlContent,
     fromName: 'Pentric Notification'
   });
 
   if (mailResult.success) {
-    return res.json({ success: true, message: `Notification email dispatched to ${cleanEmail}.` });
+    return res.json({ success: true, transport: mailResult.transport, message: `Notification email dispatched to ${cleanEmail}.` });
   } else {
     return res.status(502).json({ success: false, error: mailResult.error || 'Failed to deliver notification email.' });
   }
 });
 
 // Mandatory Admin Password Change Endpoint (Hardened Security)
-app.post('/api/auth/change-admin-password', async (req, res) => {
+app.post('/api/auth/change-admin-password', requireAdmin, async (req, res) => {
+  const caller = (req as any).user;
   const { adminId, newPassword } = req.body;
   if (!adminId || typeof newPassword === 'undefined') {
     return res.status(400).json({ success: false, error: 'Administrator ID and new password are required.' });
@@ -2153,24 +2013,23 @@ app.post('/api/auth/change-admin-password', async (req, res) => {
     return res.status(404).json({ success: false, error: 'Administrator account not found.' });
   }
 
+  if (caller.id !== adminList[idx].id && caller.tier !== 'SUPER_ADMIN') {
+    return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to change another administrator password.' });
+  }
+
   const hashedPassword = bcrypt.hashSync(rawPass, 10);
   adminList[idx].password = hashedPassword;
   adminList[idx].mustChangePassword = false;
   adminList[idx].updatedAt = Date.now();
 
-  serverVault[adminList[idx].id] = {
-    passwordHash: hashedPassword,
-    role: 'ADMIN',
-    email: (adminList[idx].adminEmail || adminList[idx].email || '').trim().toLowerCase(),
-    username: (adminList[idx].username || '').trim().toLowerCase()
-  };
+  upsertServerVaultEntry(adminList[idx], 'ADMIN');
 
   store.keys['ota_admins'] = adminList;
   store.version = Date.now();
   saveStoreToDisk();
 
   try {
-    await syncOtaStoreDocToFirestore('ota_admins', adminList);
+    await syncOtaStoreDocToFirestore('ota_admins', adminList.map(sanitizeAdminRecord));
     await syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault));
   } catch {}
 
@@ -2190,15 +2049,16 @@ app.post('/api/auth/change-admin-password', async (req, res) => {
   } else if (store.keys['ota_audit_logs_v1']) {
     auditList = Object.values(store.keys['ota_audit_logs_v1']);
   }
-  auditList.unshift(auditLog);
-  store.keys['ota_audit_logs_v1'] = auditList;
+  const boundedAuditList = enforceListRetentionAndBudget('ota_audit_logs_v1', [auditLog, ...auditList]);
+  store.keys['ota_audit_logs_v1'] = boundedAuditList;
+  syncOtaStoreDocToFirestore('ota_audit_logs_v1', boundedAuditList).catch(() => {});
   saveStoreToDisk();
 
   broadcastToClients('update', {
     version: store.version,
     changedKeys: {
-      ota_admins: adminList,
-      ota_audit_logs_v1: auditList
+      ota_admins: adminList.map(sanitizeAdminRecord),
+      ota_audit_logs_v1: boundedAuditList
     }
   });
 
@@ -2272,7 +2132,8 @@ app.post('/api/auth/send-verification-code', async (req, res) => {
     }
 
     const record: PendingEmailVerification = {
-      code,
+      codeHash: hashOtpCode(CREDENTIAL_VAULT_KEY, 'SIGNUP_VERIFY', cleanEmail, code),
+      codeEncrypted: encryptVault({ code }),
       email: cleanEmail,
       name: name ? String(name).trim() : undefined,
       username: username ? String(username).trim().toLowerCase() : undefined,
@@ -2339,12 +2200,12 @@ app.post('/api/auth/verify-code', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Too many failed attempts. Please request a new code.' });
   }
 
-  if (record.code !== cleanCode) {
+  if (!matchesPendingVerificationCode(record, cleanEmail, cleanCode)) {
     record.attempts++;
     savePendingVerifications(pendingEmailVerifications);
     return res.status(400).json({ 
       success: false, 
-      error: `Invalid code. ${5 - record.attempts} attempt(s) remaining.` 
+      error: `Invalid code. ${Math.max(0, 5 - record.attempts)} attempt(s) remaining.` 
     });
   }
 
@@ -2442,10 +2303,10 @@ app.post('/api/auth/signup', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Too many failed verification attempts. Please request a new code.' });
   }
 
-  if (record.code !== cleanCode) {
+  if (!matchesPendingVerificationCode(record, cleanEmail, cleanCode)) {
     record.attempts++;
     savePendingVerifications(pendingEmailVerifications);
-    return res.status(400).json({ success: false, error: `Invalid verification code (${5 - record.attempts} attempts left). Check your email.` });
+    return res.status(400).json({ success: false, error: `Invalid verification code (${Math.max(0, 5 - record.attempts)} attempts left). Check your email.` });
   }
 
   // Code verified! Remove from pending in memory and Firestore
@@ -2462,8 +2323,7 @@ app.post('/api/auth/signup', async (req, res) => {
       const merged: any[] = [];
       latestRemoteTeachers.forEach((rt: any) => {
         if (!rt || !rt.id) return;
-        const localMatch = currentMem.find((lt: any) => lt && lt.id === rt.id);
-        merged.push({ ...rt, password: rt.password || localMatch?.password || serverVault[rt.id]?.passwordHash });
+        merged.push(rehydrateTeacherRecord(rt, currentMem));
       });
       store.keys['ota_teachers_v3'] = merged;
     }
@@ -2531,12 +2391,7 @@ app.post('/api/auth/signup', async (req, res) => {
     registeredAt: Date.now()
   };
 
-  serverVault[newTeacherId] = {
-    passwordHash,
-    role: 'TEACHER',
-    email: cleanEmail,
-    username: cleanUser
-  };
+  upsertServerVaultEntry(newTeacher, 'TEACHER');
 
   const safeTeacherForFirestore = sanitizeTeacherRecord(newTeacher, false);
 
@@ -2548,11 +2403,9 @@ app.post('/api/auth/signup', async (req, res) => {
   });
 
   if (txTeachers) {
-    store.keys['ota_teachers_v3'] = txTeachers.map((rt: any) => {
-      if (rt.id === newTeacherId) return newTeacher;
-      const existingMem = currentTeacherList.find((lt: any) => lt && lt.id === rt.id);
-      return { ...rt, password: existingMem?.password || serverVault[rt.id]?.passwordHash };
-    });
+    store.keys['ota_teachers_v3'] = txTeachers.map((rt: any) =>
+      rt.id === newTeacherId ? newTeacher : rehydrateTeacherRecord(rt, currentTeacherList)
+    );
   } else {
     currentTeacherList.push(newTeacher);
     store.keys['ota_teachers_v3'] = currentTeacherList;
@@ -2661,10 +2514,7 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
     const remoteTeachers = await getOtaStoreDocFromFirestore('ota_teachers_v3');
     if (Array.isArray(remoteTeachers)) {
       const memList: any[] = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
-      store.keys['ota_teachers_v3'] = remoteTeachers.map((rt: any) => {
-        const lt = memList.find((x: any) => x && x.id === rt.id);
-        return { ...rt, password: lt?.password || serverVault[rt.id]?.passwordHash };
-      });
+      store.keys['ota_teachers_v3'] = remoteTeachers.map((rt: any) => rehydrateTeacherRecord(rt, memList));
     }
   } catch {}
 
@@ -2710,10 +2560,7 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
       list.map((t: any) => (t && t.id === teacherId ? { ...t, isApproved: true, approvalStatus: 'APPROVED', rejectionReason: undefined } : t))
     );
     if (txTeachers) {
-      store.keys['ota_teachers_v3'] = txTeachers.map((rt: any) => ({
-        ...rt,
-        password: teacherList.find(l => l.id === rt.id)?.password || serverVault[rt.id]?.passwordHash
-      }));
+      store.keys['ota_teachers_v3'] = txTeachers.map((rt: any) => rehydrateTeacherRecord(rt, teacherList));
     }
   } else if (action === 'REJECT' && teacher) {
     const rejReason = reason || 'Unverified staff member / Imposter suspected';
@@ -2734,10 +2581,7 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
       list.map((t: any) => (t && t.id === teacherId ? { ...t, isApproved: false, approvalStatus: 'REJECTED', rejectionReason: rejReason } : t))
     );
     if (txTeachers) {
-      store.keys['ota_teachers_v3'] = txTeachers.map((rt: any) => ({
-        ...rt,
-        password: teacherList.find(l => l.id === rt.id)?.password || serverVault[rt.id]?.passwordHash
-      }));
+      store.keys['ota_teachers_v3'] = txTeachers.map((rt: any) => rehydrateTeacherRecord(rt, teacherList));
     }
   } else if (action === 'DELETE') {
     if (teacher) {
@@ -2754,10 +2598,9 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
     const txTeachers = await updateOtaStoreListInFirestore('ota_teachers_v3', (list: any[]) =>
       list.filter((t: any) => t && t.id !== teacherId)
     );
-    store.keys['ota_teachers_v3'] = (txTeachers || teacherList.filter((t: any) => t && t.id !== teacherId)).map((rt: any) => ({
-      ...rt,
-      password: teacherList.find(l => l.id === rt.id)?.password || serverVault[rt.id]?.passwordHash
-    }));
+    store.keys['ota_teachers_v3'] = (txTeachers || teacherList.filter((t: any) => t && t.id !== teacherId)).map((rt: any) =>
+      rehydrateTeacherRecord(rt, teacherList)
+    );
     timetableChanged = scrubTeacherFromTimetable(teacherId);
   }
 
@@ -2820,10 +2663,9 @@ app.delete('/api/teachers/:id', requireAdmin, async (req, res) => {
   const txTeachers = await updateOtaStoreListInFirestore('ota_teachers_v3', (list: any[]) =>
     list.filter((t: any) => t && t.id !== teacherId)
   );
-  store.keys['ota_teachers_v3'] = (txTeachers || prevTeachers.filter((t: any) => t && t.id !== teacherId)).map((rt: any) => ({
-    ...rt,
-    password: prevTeachers.find((l: any) => l && l.id === rt.id)?.password || serverVault[rt.id]?.passwordHash
-  }));
+  store.keys['ota_teachers_v3'] = (txTeachers || prevTeachers.filter((t: any) => t && t.id !== teacherId)).map((rt: any) =>
+    rehydrateTeacherRecord(rt, prevTeachers)
+  );
 
   const timetableChanged = scrubTeacherFromTimetable(teacherId);
 
@@ -2954,7 +2796,12 @@ app.post('/api/teachers/:id/profile', requireAuth, async (req, res) => {
     teacherList.push(teacher);
   }
 
-  if (profilePicture !== undefined) teacher.profilePicture = profilePicture;
+  if (profilePicture !== undefined) {
+    if (typeof profilePicture === 'string' && profilePicture.length > MAX_PROFILE_PICTURE_CHARS) {
+      return res.status(400).json({ success: false, error: 'Profile image exceeds safe 100KB limit. Please upload a smaller or compressed photo.' });
+    }
+    teacher.profilePicture = profilePicture;
+  }
   if (bio !== undefined) teacher.bio = bio;
   if (contactEmail !== undefined) teacher.contactEmail = contactEmail;
   if (contactPhone !== undefined) teacher.contactPhone = contactPhone;
@@ -2981,10 +2828,7 @@ app.post('/api/teachers/:id/profile', requireAuth, async (req, res) => {
   });
 
   if (txTeachers) {
-    store.keys['ota_teachers_v3'] = txTeachers.map((rt: any) => ({
-      ...rt,
-      password: teacherList.find(l => l.id === rt.id)?.password || serverVault[rt.id]?.passwordHash
-    }));
+    store.keys['ota_teachers_v3'] = txTeachers.map((rt: any) => rehydrateTeacherRecord(rt, teacherList));
   } else {
     store.keys['ota_teachers_v3'] = teacherList;
   }
@@ -3064,6 +2908,31 @@ function verifyAdminRequest(req: express.Request, bodyPasskey?: string): { isAdm
     }
   }
 
+  // 3. Check master developer passphrase or super-admin passkey if supplied
+  if (bodyPasskey && typeof bodyPasskey === 'string') {
+    const cleanPasskey = bodyPasskey.trim();
+    if (cleanPasskey === DEVELOPER_PASSPHRASE) {
+      return { isAdmin: true, admin: { id: 'developer', username: 'developer', name: 'Master Security Console' } };
+    }
+    const adminsObj = store.keys['ota_admins'] || {};
+    const adminList = Array.isArray(adminsObj) ? adminsObj : Object.values(adminsObj);
+    const superAdmin = adminList.find((a: any) => a && (a.tier === 'SUPER_ADMIN' || a.id === 'admin1' || a.username === 'admin'));
+    if (superAdmin) {
+      const stored = superAdmin.password || serverVault[superAdmin.id]?.passwordHash || '';
+      let match = false;
+      if (/^\$2[aby]\$/.test(stored)) {
+        try {
+          match = bcrypt.compareSync(bodyPasskey, stored) || (bodyPasskey !== cleanPasskey && bcrypt.compareSync(cleanPasskey, stored));
+        } catch {}
+      } else {
+        match = bodyPasskey === stored || cleanPasskey === stored;
+      }
+      if (match) {
+        return { isAdmin: true, admin: superAdmin };
+      }
+    }
+  }
+
   return { isAdmin: false, error: 'Administrative Authorization Required.' };
 }
 
@@ -3082,6 +2951,9 @@ app.post('/api/schools', async (req, res) => {
   
   // 1. Administrator Authorization Check
   const authResult = verifyAdminRequest(req, adminPasskey || adminPassword);
+  if (!authResult.isAdmin) {
+    return res.status(403).json({ success: false, error: authResult.error || 'Administrative Authorization Required.' });
+  }
 
   // 2. Strict Input Validation & Sanitization
   if (!name || typeof name !== 'string' || name.trim().length < 2) {
@@ -3145,48 +3017,61 @@ app.post('/api/schools', async (req, res) => {
     updatedAt: Date.now()
   };
 
-  // 6. Save in Persistent Store
-  if (!store.keys['ota_schools_v1']) store.keys['ota_schools_v1'] = [];
-  if (Array.isArray(store.keys['ota_schools_v1'])) {
-    store.keys['ota_schools_v1'].push(newSchool);
-  } else {
-    store.keys['ota_schools_v1'][schoolId] = newSchool;
-  }
+  // 6 & 7. Persist atomically in memory and Firebase Firestore (zero pre-populated mock data)
+  const cleanNewAdminUser = typeof adminUsername === 'string' ? adminUsername.trim().toLowerCase() : '';
+  const adminsExistingRaw = store.keys['ota_admins'] || [];
+  const adminsExistingList: any[] = Array.isArray(adminsExistingRaw) ? adminsExistingRaw : Object.values(adminsExistingRaw);
+  const adminUsernameAlreadyExists = cleanNewAdminUser
+    ? adminsExistingList.some((a: any) => a && (a.username || '').toLowerCase() === cleanNewAdminUser)
+    : false;
+  let newAdminRecord: any = null;
 
-  // Create school administrator account if credentials provided
-  if (adminUsername && typeof adminPassword !== 'undefined' && String(adminPassword).length >= 4) {
+  if (cleanNewAdminUser && !adminUsernameAlreadyExists && typeof adminPassword !== 'undefined' && String(adminPassword).length >= 4) {
     const rawAdminPass = typeof adminPassword === 'string' ? adminPassword : String(adminPassword);
     const newAdminId = 'adm_' + cleanCode.toLowerCase() + '_' + Date.now().toString(36);
-    const newAdmin = {
+    newAdminRecord = {
       id: newAdminId,
-      username: String(adminUsername).trim().toLowerCase(),
+      username: cleanNewAdminUser,
       password: bcrypt.hashSync(rawAdminPass, 10),
+      recoveryCode: crypto.randomBytes(4).toString('hex').toUpperCase(),
       name: `${cleanName} Administrator`,
       role: 'ADMIN',
       tier: 'ADMIN',
       schoolId: schoolId,
       registeredAt: Date.now()
     };
-    serverVault[newAdminId] = {
-      passwordHash: newAdmin.password,
-      role: 'ADMIN',
-      email: cleanEmail,
-      username: newAdmin.username
-    };
-    if (!store.keys['ota_admins']) store.keys['ota_admins'] = [];
-    if (Array.isArray(store.keys['ota_admins'])) {
-      store.keys['ota_admins'].push(newAdmin);
+    upsertServerVaultEntry(newAdminRecord, 'ADMIN');
+  }
+
+  const txSchools = await updateOtaStoreListInFirestore('ota_schools_v1', (list: any[]) => [
+    ...list.filter((s: any) => s && s.id !== schoolId),
+    newSchool
+  ]);
+  if (txSchools) {
+    store.keys['ota_schools_v1'] = txSchools;
+  } else {
+    if (!Array.isArray(store.keys['ota_schools_v1'])) store.keys['ota_schools_v1'] = schoolList;
+    store.keys['ota_schools_v1'].push(newSchool);
+  }
+
+  if (newAdminRecord) {
+    const txAdmins = await updateOtaStoreListInFirestore('ota_admins', (list: any[]) => [
+      ...list.filter((a: any) => a && a.id !== newAdminRecord.id),
+      sanitizeAdminRecord(newAdminRecord)
+    ]);
+    if (txAdmins) {
+      store.keys['ota_admins'] = txAdmins.map((ra: any) =>
+        ra.id === newAdminRecord.id ? newAdminRecord : rehydrateAdminRecord(ra, adminsExistingList)
+      );
     } else {
-      store.keys['ota_admins'][newAdminId] = newAdmin;
+      if (!Array.isArray(store.keys['ota_admins'])) store.keys['ota_admins'] = adminsExistingList;
+      store.keys['ota_admins'].push(newAdminRecord);
     }
   }
 
-  // 7. Persist strictly to Firebase Firestore (Zero pre-populated mock data)
   try {
     await syncSchoolDocToFirestore(newSchool);
-    await syncOtaStoreDocToFirestore('ota_schools_v1', store.keys['ota_schools_v1']);
-    if (adminUsername && typeof adminPassword !== 'undefined' && String(adminPassword).length >= 4) {
-      await syncOtaStoreDocToFirestore('ota_admins', store.keys['ota_admins']);
+    if (newAdminRecord) {
       await syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault));
     }
     console.log(`[Firestore Secure Sync] Manually registered institution "${cleanName}" (${newSchool.id}) saved to Firestore.`);
@@ -3253,7 +3138,12 @@ app.delete('/api/schools/:id', async (req, res) => {
     return res.status(404).json({ success: false, error: 'School not found.' });
   }
 
-  if (Array.isArray(store.keys['ota_schools_v1'])) {
+  const txSchools = await updateOtaStoreListInFirestore('ota_schools_v1', (list: any[]) =>
+    list.filter((s: any) => s && s.id !== id)
+  );
+  if (txSchools) {
+    store.keys['ota_schools_v1'] = txSchools;
+  } else if (Array.isArray(store.keys['ota_schools_v1'])) {
     store.keys['ota_schools_v1'] = store.keys['ota_schools_v1'].filter((s: any) => s && s.id !== id);
   } else {
     delete store.keys['ota_schools_v1'][id];
@@ -3264,9 +3154,6 @@ app.delete('/api/schools/:id', async (req, res) => {
   } catch (fsErr) {
     console.info('[Firestore] Cloud sync school deletion handled for ID:', id);
   }
-  try {
-    await syncOtaStoreDocToFirestore('ota_schools_v1', store.keys['ota_schools_v1']);
-  } catch {}
 
   store.version = Date.now();
 
@@ -3278,18 +3165,9 @@ app.delete('/api/schools/:id', async (req, res) => {
   return res.json({ success: true, message: `Institution ${target.name} removed.` });
 });
 
-// Change Password Route
-app.post('/api/auth/change-password', (req, res) => {
-  const authHeader = req.headers.authorization;
-  let decoded: any = null;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.split(' ')[1];
-    try {
-      decoded = jwt.verify(token, JWT_SECRET);
-    } catch (e) {
-      // Token expired or invalid
-    }
-  }
+// Change Password Route (Strictly Authenticated & Role-Enforced)
+app.post('/api/auth/change-password', requireAuth, async (req, res) => {
+  const decoded = (req as any).user;
 
   const { oldPassword, newPassword, adminId, role } = req.body;
   if (typeof newPassword === 'undefined' || String(newPassword).length < 4) {
@@ -3299,13 +3177,16 @@ app.post('/api/auth/change-password', (req, res) => {
   const rawNewPass = typeof newPassword === 'string' ? newPassword : String(newPassword);
   const rawOldPass = typeof oldPassword === 'string' ? oldPassword : (oldPassword ? String(oldPassword) : undefined);
 
-  // 1. Admin Password Change
-  const isAdminRequest = decoded?.role === 'ADMIN' || (role === 'ADMIN' && (decoded?.id || adminId));
+  // 1. Admin Password Change (Admin role only)
+  const isAdminRequest = decoded.role === 'ADMIN' && role !== 'TEACHER';
   if (isAdminRequest) {
     const adminsObj = store.keys['ota_admins'] || {};
     const adminList = Array.isArray(adminsObj) ? adminsObj : Object.values(adminsObj);
-    const targetId = decoded?.id || adminId || 'admin1';
-    const admin = adminList.find((a: any) => a && (a.id === targetId || a.username === 'admin'));
+    const targetId = adminId || decoded.id || 'admin1';
+    if (adminId && adminId !== decoded.id && decoded.tier !== 'SUPER_ADMIN') {
+      return res.status(403).json({ success: false, error: 'Forbidden: Only Super Admins can change another admin password.' });
+    }
+    const admin = adminList.find((a: any) => a && (a.id === targetId || a.username === targetId));
     if (admin) {
       if (rawOldPass) {
         let oldMatch = false;
@@ -3322,27 +3203,31 @@ app.post('/api/auth/change-password', (req, res) => {
       }
       admin.password = bcrypt.hashSync(rawNewPass, 10);
       admin.mustChangePassword = false;
-      serverVault[admin.id] = {
-        passwordHash: admin.password,
-        role: 'ADMIN',
-        email: (admin.adminEmail || admin.email || '').trim().toLowerCase(),
-        username: (admin.username || '').trim().toLowerCase()
-      };
-      saveStoreToDisk();
-      broadcastToClients('update', { key: 'ota_admins', keys: store.keys });
+      upsertServerVaultEntry(admin, 'ADMIN');
+      store.version = Date.now();
+      const sanitizedAdmins = getSanitizedKeys('ADMIN')['ota_admins'];
+      broadcastToClients('update', { version: store.version, key: 'ota_admins', changedKeys: { ota_admins: sanitizedAdmins } });
       try {
-        syncOtaStoreDocToFirestore('ota_admins', store.keys['ota_admins']);
-        syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault));
+        await Promise.all([
+          syncOtaStoreDocToFirestore('ota_admins', sanitizedAdmins),
+          syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault))
+        ]);
       } catch {}
       return res.json({ success: true, message: 'Administrator password updated successfully' });
     }
   }
 
-  // 2. Teacher Password Change
-  if (decoded?.role === 'TEACHER' || role === 'TEACHER') {
+  // 2. Teacher Password Change (Self-only for teachers, or Admin-initiated)
+  if (decoded.role === 'TEACHER' && (role === 'ADMIN' || adminId)) {
+    return res.status(403).json({ success: false, error: 'Forbidden: Teachers cannot modify administrator passwords.' });
+  }
+  if (decoded.role === 'TEACHER' || (decoded.role === 'ADMIN' && role === 'TEACHER' && req.body.id)) {
     const teachersObj = store.keys['ota_teachers_v3'] || {};
     const teacherList = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
-    const targetId = decoded?.id || req.body.id;
+    const targetId = decoded.role === 'TEACHER' ? (req.body.id || decoded.id) : req.body.id;
+    if (decoded.role === 'TEACHER' && targetId !== decoded.id) {
+      return res.status(403).json({ success: false, error: 'Forbidden: You can only update your own password.' });
+    }
     const teacher = teacherList.find((t: any) => t && t.id === targetId);
     if (teacher) {
       if (rawOldPass && teacher.password) {
@@ -3360,16 +3245,12 @@ app.post('/api/auth/change-password', (req, res) => {
       }
       teacher.password = bcrypt.hashSync(rawNewPass, 10);
       teacher.mustChangePassword = false;
-      serverVault[teacher.id] = {
-        passwordHash: teacher.password,
-        role: 'TEACHER',
-        email: (teacher.contactEmail || teacher.email || '').trim().toLowerCase(),
-        username: (teacher.username || '').trim().toLowerCase()
-      };
-      saveStoreToDisk();
-      broadcastToClients('update', { key: 'ota_teachers_v3', keys: store.keys });
+      upsertServerVaultEntry(teacher, 'TEACHER');
+      store.version = Date.now();
+      const sanitizedTeachers = getSanitizedKeys('ADMIN')['ota_teachers_v3'];
+      broadcastToClients('update', { version: store.version, key: 'ota_teachers_v3', changedKeys: { ota_teachers_v3: sanitizedTeachers } });
       try {
-        syncTeachersAndVaultToFirestore();
+        await syncTeachersAndVaultToFirestore();
       } catch {}
       return res.json({ success: true, message: 'Password updated successfully' });
     }
@@ -3471,7 +3352,8 @@ app.get('/api/calendar/:teacherId/:secretToken.ics', (req, res) => {
   const teacherList: any[] = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
   const teacher = teacherList.find((t: any) => t && t.id === teacherId);
 
-  if (!teacher || (teacher.calendarToken && teacher.calendarToken !== secretToken && secretToken !== 'master')) {
+  const effectiveCalendarToken = teacher?.calendarToken || (teacher ? serverVault[teacher.id]?.calendarToken : undefined);
+  if (!teacher || (effectiveCalendarToken && effectiveCalendarToken !== secretToken && secretToken !== 'master')) {
     return res.status(404).send('Calendar feed not found or invalid token');
   }
 
@@ -3501,16 +3383,35 @@ app.get('/api/calendar/:teacherId/:secretToken.ics', (req, res) => {
     return `${yyyy}${mm}${dd}T${hh}${min}${ss}Z`;
   };
 
-  const periodTimes = [
-    { start: [8, 0], end: [8, 40] },
-    { start: [8, 40], end: [9, 20] },
-    { start: [9, 20], end: [10, 0] },
-    { start: [10, 0], end: [10, 40] },
-    { start: [11, 0], end: [11, 40] },
-    { start: [11, 40], end: [12, 20] },
-    { start: [12, 20], end: [13, 0] },
-    { start: [13, 0], end: [13, 40] },
-  ];
+  const rawSettings = (store.keys['ota_settings_v3'] && typeof store.keys['ota_settings_v3'] === 'object')
+    ? store.keys['ota_settings_v3']
+    : {};
+  const startMatch = typeof rawSettings.schoolStartTime === 'string'
+    ? /^(\d{1,2}):(\d{2})$/.exec(rawSettings.schoolStartTime.trim())
+    : null;
+  let cursorMins = startMatch
+    ? (Math.min(23, Math.max(0, parseInt(startMatch[1], 10))) * 60 + Math.min(59, Math.max(0, parseInt(startMatch[2], 10))))
+    : (8 * 60 + 5);
+  const clampMins = (val: any, fallback: number, min: number, max: number) => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback;
+  };
+  const periodDurationMins = clampMins(rawSettings.periodDuration, 40, 20, 90);
+  const shortBreakMins = clampMins(rawSettings.breakDurationShort, 15, 5, 45);
+  const longBreakMins = clampMins(rawSettings.breakDurationLong, 30, 10, 90);
+
+  const periodTimes: { start: [number, number]; end: [number, number] }[] = [];
+  for (let i = 0; i < 8; i++) {
+    if (i === 4) cursorMins += shortBreakMins;
+    else if (i === 7) cursorMins += longBreakMins;
+    const pStart = cursorMins;
+    const pEnd = cursorMins + periodDurationMins;
+    periodTimes.push({
+      start: [Math.floor((pStart % 1440) / 60), pStart % 60],
+      end: [Math.floor((pEnd % 1440) / 60), pEnd % 60],
+    });
+    cursorMins = pEnd;
+  }
 
   let icsEvents = '';
 
@@ -3587,11 +3488,15 @@ function applyItemUpdate(k: string, id: string, itemData: any, isDelete: boolean
     } else {
       const idx = currentArray.findIndex((item: any) => item && item.id === id);
       if (idx >= 0) {
-        currentArray[idx] = itemData;
+        if (currentArray[idx] && typeof currentArray[idx] === 'object' && itemData && typeof itemData === 'object') {
+          currentArray[idx] = { ...currentArray[idx], ...itemData, id: itemData.id || currentArray[idx].id || id };
+        } else {
+          currentArray[idx] = itemData;
+        }
       } else {
         currentArray.push(itemData);
       }
-      store.keys[k] = currentArray;
+      store.keys[k] = enforceListRetentionAndBudget(k, currentArray);
     }
   } else {
     if (!store.keys[k] || typeof store.keys[k] !== 'object' || Array.isArray(store.keys[k])) {
@@ -3678,152 +3583,184 @@ app.get('/api/public/timetable', (req, res) => {
 });
 
 // Authoritative Timetable Publication Endpoint (Awaited, Race-Safe, Revision-Controlled)
-app.post('/api/timetable/publish', requireAdmin, async (req, res) => {
-  const { timetable, baseRevisionId, publisher, force } = req.body;
-  if (!timetable || typeof timetable !== 'object' || Object.keys(timetable).length === 0) {
-    return res.status(400).json({ success: false, error: 'Valid non-empty timetable structure is required for publication' });
-  }
-
-  // Validate schedule structure
-  for (const [classId, days] of Object.entries(timetable)) {
-    if (classId === '_revisionId') continue;
-    if (typeof days !== 'object' || days === null) {
-      return res.status(400).json({ success: false, error: `Invalid days structure for class ${classId}` });
+app.post('/api/timetable/publish', requireAdmin, (req, res) => {
+  return enqueueTimetableOperation(async () => {
+    const { timetable, baseRevisionId, publisher, force } = req.body;
+    if (!timetable || typeof timetable !== 'object' || Object.keys(timetable).length === 0) {
+      return res.status(400).json({ success: false, error: 'Valid non-empty timetable structure is required for publication' });
     }
-  }
 
-  const prevMetaRaw = store.keys['ota_timetable_metadata_v1'];
-  let currentRev = 0;
-  if (prevMetaRaw && typeof prevMetaRaw.revisionId === 'number' && prevMetaRaw.revisionId > 0) {
-    currentRev = prevMetaRaw.revisionId;
-  } else if (store.keys['ota_timetable_v2'] && typeof store.keys['ota_timetable_v2']._revisionId === 'number' && store.keys['ota_timetable_v2']._revisionId > 0) {
-    currentRev = store.keys['ota_timetable_v2']._revisionId;
-  }
+    // Validate schedule structure
+    for (const [classId, days] of Object.entries(timetable)) {
+      if (classId === '_revisionId') continue;
+      if (typeof days !== 'object' || days === null) {
+        return res.status(400).json({ success: false, error: `Invalid days structure for class ${classId}` });
+      }
+    }
 
-  // Monotonic Concurrency check: Reject stale conflicting publication if force: true is not provided
-  // Only trigger conflict if a recent concurrent publish happened in the last 60 seconds
-  const isBaseline = (baseRevisionId === undefined || baseRevisionId <= 1) && currentRev <= 1;
-  const isRecentOtherPublish = prevMetaRaw?.publishedAt && (Date.now() - prevMetaRaw.publishedAt < 60000);
-  const isStaleConflict = !force && typeof baseRevisionId === 'number' && !isBaseline && (baseRevisionId < currentRev) && isRecentOtherPublish;
+    // Enforce strict zero-Interclash (teacher in >1 class at same time) & zero-Extraclash (>1 teacher or >1 subject in 1 class slot)
+    const storeClasses = Array.isArray(store.keys['ota_classes'])
+      ? store.keys['ota_classes']
+      : Object.values(store.keys['ota_classes'] || ALL_CLASSES);
+    const storeTeachers = Array.isArray(store.keys['ota_teachers_v3'])
+      ? store.keys['ota_teachers_v3']
+      : Object.values(store.keys['ota_teachers_v3'] || {});
+    const storeSubjects = Array.isArray(store.keys['ota_subjects_v2'])
+      ? store.keys['ota_subjects_v2']
+      : Object.values(store.keys['ota_subjects_v2'] || ALL_SUBJECTS);
 
-  if (isStaleConflict) {
-    return res.status(409).json({
-      success: false,
-      error: `Conflict: Publication rejected. The timetable has already advanced to revision #${currentRev}. Please refresh and review before publishing.`,
-      currentRevisionId: currentRev
-    });
-  }
+    const clashReport = findTimetableClashes(
+      timetable,
+      storeClasses as any[],
+      storeTeachers as any[],
+      storeSubjects as any[]
+    );
+    if (clashReport.hasClashes) {
+      return res.status(400).json({
+        success: false,
+        code: 'TIMETABLE_CLASH_DETECTED',
+        error: clashReport.summaryMessages[0] || 'Timetable contains an Interclash or Extraclash.',
+        clashes: clashReport.summaryMessages,
+        details: clashReport
+      });
+    }
 
-  // Monotonic publication: Always advance cleanly to the next authoritative revision
-  const nextRevisionId = Math.max(currentRev, typeof baseRevisionId === 'number' ? baseRevisionId : 0) + 1;
-  const adminUser = (req as any).user;
-  const publishingUser = publisher || adminUser?.username || 'Administrator';
+    const prevMetaRaw = store.keys['ota_timetable_metadata_v1'];
+    let currentRev = 0;
+    if (prevMetaRaw && typeof prevMetaRaw.revisionId === 'number' && prevMetaRaw.revisionId > 0) {
+      currentRev = prevMetaRaw.revisionId;
+    } else if (store.keys['ota_timetable_v2'] && typeof store.keys['ota_timetable_v2']._revisionId === 'number' && store.keys['ota_timetable_v2']._revisionId > 0) {
+      currentRev = store.keys['ota_timetable_v2']._revisionId;
+    }
 
-  const newMeta = {
-    revisionId: nextRevisionId,
-    publishedAt: Date.now(),
-    publishedBy: publishingUser,
-    status: 'PUBLISHED'
-  };
+    // Monotonic Concurrency check: Reject stale conflicting publication if force: true is not provided
+    // Only trigger conflict if a recent concurrent publish happened in the last 60 seconds
+    const isBaseline = (baseRevisionId === undefined || baseRevisionId <= 1) && currentRev <= 1;
+    const isRecentOtherPublish = prevMetaRaw?.publishedAt && (Date.now() - prevMetaRaw.publishedAt < 60000);
+    const isStaleConflict = !force && typeof baseRevisionId === 'number' && !isBaseline && (baseRevisionId < currentRev) && isRecentOtherPublish;
 
-  // Archive previous published timetable into history
-  const currentPublished = store.keys['ota_timetable_v2'];
-  if (currentPublished && typeof currentPublished === 'object' && Object.keys(currentPublished).length > 0) {
-    const historyEntry = {
-      id: 'hist_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
-      timestamp: Date.now(),
-      action: `Timetable Published (Rev #${nextRevisionId})`,
-      user: publishingUser,
-      snapshot: currentPublished
+    if (isStaleConflict) {
+      return res.status(409).json({
+        success: false,
+        error: `Conflict: Publication rejected. The timetable has already advanced to revision #${currentRev}. Please refresh and review before publishing.`,
+        currentRevisionId: currentRev
+      });
+    }
+
+    // Monotonic publication: Always advance cleanly to the next authoritative revision
+    const nextRevisionId = Math.max(currentRev, typeof baseRevisionId === 'number' ? baseRevisionId : 0) + 1;
+    const adminUser = (req as any).user;
+    const publishingUser = publisher || adminUser?.username || 'Administrator';
+
+    const newMeta = {
+      revisionId: nextRevisionId,
+      publishedAt: Date.now(),
+      publishedBy: publishingUser,
+      status: 'PUBLISHED'
     };
-    let historyList: any[] = [];
-    if (Array.isArray(store.keys['ota_history_v2'])) {
-      historyList = [...store.keys['ota_history_v2']];
-    } else if (store.keys['ota_history_v2']) {
-      historyList = Object.values(store.keys['ota_history_v2']);
+
+    // Archive previous published timetable into history
+    const currentPublished = store.keys['ota_timetable_v2'];
+    if (currentPublished && typeof currentPublished === 'object' && Object.keys(currentPublished).length > 0) {
+      const historyEntry = {
+        id: 'hist_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+        timestamp: Date.now(),
+        action: `Timetable Published (Rev #${nextRevisionId})`,
+        user: publishingUser,
+        snapshot: currentPublished
+      };
+      let historyList: any[] = [];
+      if (Array.isArray(store.keys['ota_history_v2'])) {
+        historyList = [...store.keys['ota_history_v2']];
+      } else if (store.keys['ota_history_v2']) {
+        historyList = Object.values(store.keys['ota_history_v2']);
+      }
+      historyList.push(historyEntry);
+      if (historyList.length > 5) {
+        historyList = historyList.slice(-5);
+      }
+      store.keys['ota_history_v2'] = historyList;
     }
-    historyList.push(historyEntry);
-    // Retain only the 5 most recent history snapshots to guarantee ultra-fast I/O (<2ms)
-    if (historyList.length > 5) {
-      historyList = historyList.slice(-5);
+
+    // Embed revision ID into the timetable structure
+    const authoritativeTimetable = { ...timetable, _revisionId: nextRevisionId };
+
+    // Update store keys atomically & purge redundant bloated monolithic keys
+    store.keys['ota_timetable_v2'] = authoritativeTimetable;
+    store.keys['ota_timetable_metadata_v1'] = newMeta;
+    delete store.keys['ota_timetable_draft_v1']; // Clear published draft
+    delete store.keys['app_state'];
+
+    // Add system notification (capped at 300 entries to stay well under Firestore 1MB doc limit)
+    const pubNotification = {
+      id: 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+      recipientId: 'ALL',
+      title: `Timetable Published (Revision #${nextRevisionId})`,
+      message: `${publishingUser} has officially published schedule revision #${nextRevisionId}.`,
+      details: 'All faculty and student views have been updated to this authoritative revision.',
+      type: 'INFO',
+      category: 'TIMETABLE',
+      isRead: false,
+      timestamp: Date.now()
+    };
+    let notifs: any[] = [];
+    if (Array.isArray(store.keys['ota_notifications_v2'])) {
+      notifs = [...store.keys['ota_notifications_v2']];
+    } else if (store.keys['ota_notifications_v2']) {
+      notifs = Object.values(store.keys['ota_notifications_v2']);
     }
-    store.keys['ota_history_v2'] = historyList;
-  }
+    notifs = [pubNotification, ...notifs].slice(0, 300);
+    store.keys['ota_notifications_v2'] = notifs;
 
-  // Embed revision ID into the timetable structure
-  const authoritativeTimetable = { ...timetable, _revisionId: nextRevisionId };
+    store.version = Date.now();
 
-  // Update store keys atomically & purge redundant bloated monolithic keys
-  store.keys['ota_timetable_v2'] = authoritativeTimetable;
-  store.keys['ota_timetable_metadata_v1'] = newMeta;
-  delete store.keys['ota_timetable_draft_v1']; // Clear published draft
-  delete store.keys['app_state'];
-
-  // Add system notification
-  const pubNotification = {
-    id: 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
-    recipientId: 'ALL',
-    title: `Timetable Published (Revision #${nextRevisionId})`,
-    message: `${publishingUser} has officially published schedule revision #${nextRevisionId}.`,
-    details: 'All faculty and student views have been updated to this authoritative revision.',
-    type: 'INFO',
-    category: 'TIMETABLE',
-    isRead: false,
-    timestamp: Date.now()
-  };
-  let notifs: any[] = [];
-  if (Array.isArray(store.keys['ota_notifications_v2'])) {
-    notifs = [...store.keys['ota_notifications_v2']];
-  } else if (store.keys['ota_notifications_v2']) {
-    notifs = Object.values(store.keys['ota_notifications_v2']);
-  }
-  notifs.unshift(pubNotification);
-  store.keys['ota_notifications_v2'] = notifs;
-
-  store.version = Date.now();
-
-  // Persist atomically to Firebase Firestore (zero local disk storage)
-  try {
-    const firestoreWrites = [
-      syncOtaStoreDocToFirestore('ota_timetable_v2', authoritativeTimetable),
-      syncOtaStoreDocToFirestore('ota_timetable_metadata_v1', newMeta),
-      syncOtaStoreDocToFirestore('ota_notifications_v2', notifs),
-      deleteOtaStoreDocFromFirestore('ota_timetable_draft_v1')
-    ];
-    if (store.keys['ota_history_v2'] !== undefined) {
-      firestoreWrites.push(syncOtaStoreDocToFirestore('ota_history_v2', store.keys['ota_history_v2']));
+    // Persist atomically to Firebase Firestore (zero local disk storage)
+    try {
+      const firestoreWrites: Promise<any>[] = [
+        syncOtaStoreDocToFirestore('ota_timetable_v2', authoritativeTimetable),
+        syncOtaStoreDocToFirestore('ota_timetable_metadata_v1', newMeta),
+        updateOtaStoreListInFirestore('ota_notifications_v2', (remoteNotifs: any[]) =>
+          [pubNotification, ...remoteNotifs.filter((n: any) => n && n.id !== pubNotification.id)].slice(0, 300)
+        ).then((txNotifs) => {
+          if (txNotifs) store.keys['ota_notifications_v2'] = txNotifs;
+        }),
+        deleteOtaStoreDocFromFirestore('ota_timetable_draft_v1')
+      ];
+      if (store.keys['ota_history_v2'] !== undefined) {
+        firestoreWrites.push(syncOtaStoreDocToFirestore('ota_history_v2', store.keys['ota_history_v2']));
+      }
+      await Promise.all(firestoreWrites);
+    } catch (cloudErr: any) {
+      console.error('[Firestore Cloud Sync] Timetable publish persistence error:', cloudErr);
+      return res.status(500).json({ success: false, error: 'Database persistence failure: could not save published timetable to Firestore' });
     }
-    await Promise.all(firestoreWrites);
-  } catch (cloudErr: any) {
-    console.error('[Firestore Cloud Sync] Timetable publish persistence error:', cloudErr);
-    return res.status(500).json({ success: false, error: 'Database persistence failure: could not save published timetable to Firestore' });
-  }
 
-  // Broadcast canonical update to all connected SSE clients immediately
-  broadcastToClients('update', {
-    version: store.version,
-    changedKeys: {
-      ota_timetable_v2: authoritativeTimetable,
-      ota_timetable_metadata_v1: newMeta,
-      ota_notifications_v2: notifs,
-      ota_timetable_draft_v1: null,
-      ...(store.keys['ota_history_v2'] !== undefined ? { ota_history_v2: store.keys['ota_history_v2'] } : {})
-    }
-  });
+    // Broadcast canonical update to all connected SSE clients immediately
+    broadcastToClients('update', {
+      version: store.version,
+      changedKeys: {
+        ota_timetable_v2: authoritativeTimetable,
+        ota_timetable_metadata_v1: newMeta,
+        ota_notifications_v2: store.keys['ota_notifications_v2'],
+        ota_timetable_draft_v1: null,
+        ...(store.keys['ota_history_v2'] !== undefined ? { ota_history_v2: store.keys['ota_history_v2'] } : {})
+      }
+    });
 
-  return res.json({
-    success: true,
-    revisionId: nextRevisionId,
-    metadata: newMeta,
-    timetable: authoritativeTimetable,
-    version: store.version
+    return res.json({
+      success: true,
+      revisionId: nextRevisionId,
+      metadata: newMeta,
+      timetable: authoritativeTimetable,
+      version: store.version
+    });
   });
 });
 
 // GET full store for Developer Backup (Admin or Developer Passphrase only)
 app.get('/api/sync/store', (req, res) => {
   const pass = req.query.password || req.headers['x-developer-password'];
-  if (pass === 'proxonline26') {
+  if (pass === DEVELOPER_PASSPHRASE) {
     return res.json({ version: store.version, keys: getSanitizedKeys('ADMIN') });
   }
   const auth = authenticateUser(req);
@@ -3834,32 +3771,35 @@ app.get('/api/sync/store', (req, res) => {
 });
 
 // Authenticated Lesson Note Update
-app.post('/api/timetable/lesson-note', requireAuth, async (req, res) => {
-  const { classId, day, period, note, link } = req.body;
-  const user = (req as any).user;
-  const timetable = store.keys['ota_timetable_v2'];
-  if (timetable && timetable[classId]?.[day]?.[period]) {
-    const slot = timetable[classId][day][period];
-    if (user.role === 'ADMIN' || slot.teacherId === user.id || (slot.teacherIds && slot.teacherIds.includes(user.id))) {
-      slot.lessonNote = note;
-      slot.lessonLink = link;
-      store.version = Date.now();
-      await syncOtaStoreDocToFirestore('ota_timetable_v2', timetable);
-      broadcastToClients('update', {
-        version: store.version,
-        changedKeys: { ota_timetable_v2: timetable }
-      });
-      return res.json({ success: true, slot });
+app.post('/api/timetable/lesson-note', requireAuth, (req, res) => {
+  return enqueueTimetableOperation(async () => {
+    const { classId, day, period, note, link } = req.body;
+    const user = (req as any).user;
+    const timetable = store.keys['ota_timetable_v2'];
+    if (timetable && timetable[classId]?.[day]?.[period]) {
+      const slot = timetable[classId][day][period];
+      if (user.role === 'ADMIN' || slot.teacherId === user.id || (slot.teacherIds && slot.teacherIds.includes(user.id))) {
+        slot.lessonNote = note;
+        slot.lessonLink = link;
+        store.version = Date.now();
+        await syncOtaStoreDocToFirestore('ota_timetable_v2', timetable);
+        broadcastToClients('update', {
+          version: store.version,
+          changedKeys: { ota_timetable_v2: timetable }
+        });
+        return res.json({ success: true, slot });
+      }
+      return res.status(403).json({ success: false, error: 'Unauthorized to modify this lesson slot' });
     }
-    return res.status(403).json({ success: false, error: 'Unauthorized to modify this lesson slot' });
-  }
-  return res.status(404).json({ success: false, error: 'Timetable slot not found' });
+    return res.status(404).json({ success: false, error: 'Timetable slot not found' });
+  });
 });
 
 // POST single update (Strictly Authenticated and Authorized)
 app.post('/api/sync/update', requireAuth, async (req, res) => {
   const user = (req as any).user;
-  const { key, item_id, data, isDelete, updates } = req.body;
+  const { key, data, isDelete, updates } = req.body;
+  const item_id = req.body?.item_id || req.body?.itemId;
 
   const TEACHER_ALLOWED_LIST_KEYS = [
     'ota_requests_v2',
@@ -3880,14 +3820,22 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
         delete data.approvalStatus;
         delete data.password;
         delete data.recoveryCode;
+        delete data.calendarToken;
       }
     } else if (key && TEACHER_ALLOWED_LIST_KEYS.includes(key)) {
       // Allowed teacher mutation keys
     } else if (updates && typeof updates === 'object') {
-      for (const p of Object.keys(updates)) {
+      for (const [p, v] of Object.entries(updates)) {
         const root = p.split('.')[0];
         if (!p.startsWith(`ota_teachers_v3.${user.id}`) && !TEACHER_ALLOWED_LIST_KEYS.includes(root)) {
           return res.status(403).json({ success: false, error: 'Forbidden: Unauthorized update key for teacher role' });
+        }
+        if (p.startsWith(`ota_teachers_v3.${user.id}`) && v && typeof v === 'object') {
+          delete (v as any).isApproved;
+          delete (v as any).approvalStatus;
+          delete (v as any).password;
+          delete (v as any).recoveryCode;
+          delete (v as any).calendarToken;
         }
       }
     } else {
@@ -3903,31 +3851,94 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
     });
   }
 
+  // Prevent accidental single-item object overwrite from turning list keys into primitive value arrays
+  if (key && LIST_KEYS.includes(key) && (!item_id || item_id === 'fixed') && !isDelete && data !== null && data !== undefined && !Array.isArray(data)) {
+    const vals = typeof data === 'object' ? Object.values(data) : [];
+    const looksLikeObjectMap = vals.length === 0 || vals.every(v => v && typeof v === 'object');
+    if (!looksLikeObjectMap) {
+      return res.status(400).json({
+        success: false,
+        error: `Invalid list payload for ${key}: whole-list replacement requires an array (or provide item_id for single-item upsert).`
+      });
+    }
+  }
+
   const now = Date.now();
   store.version = now;
   let timetableAffected = false;
   const touchedRoots = new Set<string>();
 
+  const syncCredentialsIfIncluded = async (targetKey: string, itemId: string, itemObj: any, isRemoval: boolean = false) => {
+    if (targetKey !== 'ota_teachers_v3' && targetKey !== 'ota_admins') return;
+    if (isRemoval || itemObj === null || itemObj === undefined) {
+      delete serverVault[itemId];
+      await syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault)).catch(() => {});
+      return;
+    }
+    if (typeof itemObj !== 'object') return;
+
+    const list = Array.isArray(store.keys[targetKey]) ? store.keys[targetKey] : Object.values(store.keys[targetKey] || {});
+    const memItem = list.find((x: any) => x && x.id === itemId);
+
+    let secretsChanged = false;
+    if (typeof itemObj.password === 'string' && itemObj.password.length > 0) {
+      const hashed = /^\$2[aby]\$/.test(itemObj.password)
+        ? itemObj.password
+        : bcrypt.hashSync(itemObj.password, 10);
+      itemObj.password = hashed;
+      if (memItem) memItem.password = hashed;
+      secretsChanged = true;
+    }
+    if (typeof itemObj.recoveryCode === 'string' && itemObj.recoveryCode.length > 0) {
+      if (memItem) memItem.recoveryCode = itemObj.recoveryCode;
+      secretsChanged = true;
+    }
+    if (typeof itemObj.calendarToken === 'string' && itemObj.calendarToken.length > 0) {
+      if (memItem) memItem.calendarToken = itemObj.calendarToken;
+      secretsChanged = true;
+    }
+
+    if (secretsChanged || serverVault[itemId]) {
+      upsertServerVaultEntry(memItem || { ...itemObj, id: itemId }, targetKey === 'ota_admins' ? 'ADMIN' : 'TEACHER');
+      await syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault)).catch(() => {});
+    }
+  };
+
   if (updates && typeof updates === 'object') {
     for (const [pathKey, val] of Object.entries(updates)) {
       if (pathKey.includes('.')) {
         const [k, id] = pathKey.split('.');
-        applyItemUpdate(k, id, val, val === null || val === undefined);
+        const isRemoval = val === null || val === undefined;
+        applyItemUpdate(k, id, val, isRemoval);
         touchedRoots.add(k);
-        if (k === 'ota_teachers_v3' && (val === null || val === undefined)) {
+        await syncCredentialsIfIncluded(k, id, val, isRemoval);
+        if (k === 'ota_teachers_v3' && isRemoval) {
           if (scrubTeacherFromTimetable(id)) timetableAffected = true;
         }
         if (LIST_KEYS.includes(k)) {
           const itemPayload = (k === 'ota_teachers_v3' && val) ? sanitizeTeacherRecord(val, false) : val;
-          await updateOtaStoreListInFirestore(k, (list: any[]) => {
+          const txUpdated = await updateOtaStoreListInFirestore(k, (list: any[]) => {
             if (itemPayload === null || itemPayload === undefined) {
               return list.filter((i: any) => i && i.id !== id);
             }
             const idx = list.findIndex((i: any) => i && i.id === id);
-            if (idx >= 0) list[idx] = itemPayload;
+            if (idx >= 0) list[idx] = { ...list[idx], ...itemPayload };
             else list.push(itemPayload);
             return list;
           });
+          if (txUpdated && !isFirestoreKeyWriteActive(k)) {
+            if (k === 'ota_teachers_v3') {
+              const curList = Array.isArray(store.keys[k]) ? store.keys[k] : Object.values(store.keys[k] || {});
+              store.keys[k] = txUpdated.map((rt: any) => rehydrateTeacherRecord(rt, curList));
+            } else if (k === 'ota_admins') {
+              const curList = Array.isArray(store.keys[k]) ? store.keys[k] : Object.values(store.keys[k] || {});
+              store.keys[k] = txUpdated.map((ra: any) => rehydrateAdminRecord(ra, curList));
+            } else {
+              store.keys[k] = txUpdated;
+            }
+          } else if (!txUpdated && !isFirestoreKeyWriteActive(k)) {
+            syncOtaStoreDocToFirestore(k, store.keys[k]).catch(() => {});
+          }
         }
       } else {
         touchedRoots.add(pathKey);
@@ -3939,14 +3950,15 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
             const cleanArr = Array.isArray(val)
               ? val.filter((i: any) => i !== null && i !== undefined)
               : (val && typeof val === 'object' ? Object.values(val).filter((i: any) => i !== null && i !== undefined) : []);
-            store.keys[pathKey] = cleanArr;
+            store.keys[pathKey] = enforceListRetentionAndBudget(pathKey, cleanArr);
           } else {
             store.keys[pathKey] = val;
           }
-          const toSave = pathKey === 'ota_teachers_v3'
-            ? (store.keys[pathKey] as any[]).map((t: any) => sanitizeTeacherRecord(t, false))
-            : store.keys[pathKey];
-          await syncOtaStoreDocToFirestore(pathKey, toSave);
+          if (pathKey === 'ota_teachers_v3') {
+            await syncTeachersAndVaultToFirestore(store.keys[pathKey]);
+          } else {
+            await syncOtaStoreDocToFirestore(pathKey, store.keys[pathKey]);
+          }
         }
       }
     }
@@ -3954,6 +3966,7 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
     touchedRoots.add(key);
     if (item_id && item_id !== 'fixed') {
       applyItemUpdate(key, item_id, data, !!isDelete);
+      await syncCredentialsIfIncluded(key, item_id, data, !!isDelete);
       if (key === 'ota_teachers_v3' && isDelete) {
         if (scrubTeacherFromTimetable(item_id)) timetableAffected = true;
       }
@@ -3966,32 +3979,43 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
           else list.push(itemPayload);
           return list;
         });
-        if (txUpdated && key !== 'ota_teachers_v3' && key !== 'ota_admins') {
-          store.keys[key] = txUpdated;
+        if (txUpdated && !isFirestoreKeyWriteActive(key)) {
+          if (key === 'ota_teachers_v3') {
+            const curList = Array.isArray(store.keys[key]) ? store.keys[key] : Object.values(store.keys[key] || {});
+            store.keys[key] = txUpdated.map((rt: any) => rehydrateTeacherRecord(rt, curList));
+          } else if (key === 'ota_admins') {
+            const curList = Array.isArray(store.keys[key]) ? store.keys[key] : Object.values(store.keys[key] || {});
+            store.keys[key] = txUpdated.map((ra: any) => rehydrateAdminRecord(ra, curList));
+          } else {
+            store.keys[key] = txUpdated;
+          }
+        } else if (!txUpdated && !isFirestoreKeyWriteActive(key)) {
+          syncOtaStoreDocToFirestore(key, store.keys[key]).catch(() => {});
         }
       } else {
         await syncOtaStoreDocToFirestore(key, store.keys[key]);
       }
     } else {
-      if (isDelete) {
+      if (isDelete || data === null || data === undefined) {
         delete store.keys[key];
         await deleteOtaStoreDocFromFirestore(key);
       } else {
         if (LIST_KEYS.includes(key)) {
+          let rawArr: any[] = [];
           if (Array.isArray(data)) {
-            store.keys[key] = data.filter((i: any) => i !== null && i !== undefined);
+            rawArr = data.filter((i: any) => i !== null && i !== undefined);
           } else if (data && typeof data === 'object') {
-            store.keys[key] = Object.values(data).filter((i: any) => i !== null && i !== undefined);
-          } else {
-            store.keys[key] = [];
+            rawArr = Object.values(data).filter((i: any) => i !== null && i !== undefined);
           }
+          store.keys[key] = enforceListRetentionAndBudget(key, rawArr);
         } else {
           store.keys[key] = data;
         }
-        const toSave = key === 'ota_teachers_v3'
-          ? (store.keys[key] as any[]).map((t: any) => sanitizeTeacherRecord(t, false))
-          : store.keys[key];
-        await syncOtaStoreDocToFirestore(key, toSave);
+        if (key === 'ota_teachers_v3') {
+          await syncTeachersAndVaultToFirestore(store.keys[key]);
+        } else {
+          await syncOtaStoreDocToFirestore(key, store.keys[key]);
+        }
       }
     }
   }
@@ -4048,7 +4072,381 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
   return res.json({ success: true, version: store.version });
 });
 
-// Secure Account Recovery Endpoints (Server-Side Token Verification)
+// Helper to resolve an account (Teacher or Admin) by email or username for password recovery
+async function findAccountForPasswordReset(identifier: string, preferredRole?: string): Promise<{
+  account: any;
+  role: 'TEACHER' | 'ADMIN';
+} | null> {
+  const cleanId = String(identifier || '').trim().toLowerCase();
+  if (!cleanId) return null;
+
+  const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanId);
+  const reqRole = typeof preferredRole === 'string' ? preferredRole.trim().toUpperCase() : '';
+
+  const getTeachers = () => {
+    const raw = store.keys['ota_teachers_v3'] || [];
+    return Array.isArray(raw) ? raw : Object.values(raw);
+  };
+  const getAdmins = () => {
+    const raw = store.keys['ota_admins'] || [];
+    return Array.isArray(raw) ? raw : Object.values(raw);
+  };
+
+  const matchTeacher = (list: any[]) =>
+    list.find((t: any) => {
+      if (!t || isSyntheticTestTeacher(t)) return false;
+      const uName = (t.username || '').trim().toLowerCase();
+      const email = (t.contactEmail || t.email || '').trim().toLowerCase();
+      return isEmail ? email === cleanId : (uName === cleanId || email === cleanId);
+    });
+
+  const matchAdmin = (list: any[]) =>
+    list.find((a: any) => {
+      if (!a) return false;
+      const uName = (a.username || '').trim().toLowerCase();
+      const email = (a.adminEmail || a.contactEmail || a.email || '').trim().toLowerCase();
+      return isEmail ? email === cleanId : (uName === cleanId || email === cleanId);
+    });
+
+  let tMatch = matchTeacher(getTeachers());
+  let aMatch = matchAdmin(getAdmins());
+
+  if (!tMatch && !aMatch) {
+    try {
+      const [remoteTeachers, remoteAdmins] = await Promise.all([
+        getOtaStoreDocFromFirestore('ota_teachers_v3'),
+        getOtaStoreDocFromFirestore('ota_admins')
+      ]);
+      if (Array.isArray(remoteTeachers)) {
+        const mem = getTeachers();
+        const hydrated = remoteTeachers
+          .filter((rt: any) => rt && rt.id && !isSyntheticTestTeacher(rt))
+          .map((rt: any) => rehydrateTeacherRecord(rt, mem));
+        if (hydrated.length > 0) {
+          store.keys['ota_teachers_v3'] = hydrated;
+          tMatch = matchTeacher(hydrated);
+        }
+      }
+      if (Array.isArray(remoteAdmins)) {
+        const mem = getAdmins();
+        const hydratedAdmins = remoteAdmins
+          .filter((ra: any) => ra && ra.id)
+          .map((ra: any) => rehydrateAdminRecord(ra, mem));
+        if (hydratedAdmins.length > 0) {
+          store.keys['ota_admins'] = hydratedAdmins;
+          aMatch = matchAdmin(hydratedAdmins);
+        }
+      }
+    } catch {}
+  }
+
+  if (reqRole === 'ADMIN' && aMatch) return { account: aMatch, role: 'ADMIN' };
+  if (reqRole === 'TEACHER' && tMatch) return { account: tMatch, role: 'TEACHER' };
+  if (tMatch) return { account: tMatch, role: 'TEACHER' };
+  if (aMatch) return { account: aMatch, role: 'ADMIN' };
+  return null;
+}
+
+// 1. Send 6-Digit Email Password Reset Code ("Forgot Password?")
+app.post('/api/auth/forgot-password/send-code', async (req, res) => {
+  const identifier = req.body?.identifier || req.body?.email || req.body?.username;
+  const preferredRole = req.body?.role;
+  if (!identifier || typeof identifier !== 'string' || !identifier.trim()) {
+    return res.status(400).json({ success: false, error: 'Please enter your username or registered email address.' });
+  }
+
+  const found = await findAccountForPasswordReset(identifier, preferredRole);
+  if (!found) {
+    return res.status(404).json({
+      success: false,
+      error: 'No account found with that username or email address.'
+    });
+  }
+
+  const { account, role } = found;
+  if (role === 'TEACHER' && (account.isDisabled === true || account.status === 'DISABLED')) {
+    return res.status(403).json({ success: false, error: 'This account has been disabled. Contact your administrator.' });
+  }
+  if (role === 'TEACHER' && account.approvalStatus === 'REJECTED') {
+    return res.status(403).json({ success: false, error: 'This account was rejected by school administration.' });
+  }
+
+  const accountEmail = String(account.contactEmail || account.adminEmail || account.email || '').trim().toLowerCase();
+  if (!isValidEmailAddress(accountEmail)) {
+    return res.status(400).json({
+      success: false,
+      code: 'NO_EMAIL_ON_FILE',
+      error: 'No email address is registered on this account. Switch to Admin Recovery Code or contact your school administrator.'
+    });
+  }
+
+  const accountKey = `${role}:${account.id}`;
+  if (passwordResetLocks.has(accountKey)) {
+    return res.status(429).json({
+      success: false,
+      error: 'A password reset code is already being dispatched for this account. Please wait.'
+    });
+  }
+
+  const now = Date.now();
+  pruneExpiredOtpMaps(now);
+  const existingReset = pendingPasswordResets.get(accountKey);
+  if (existingReset && (now - existingReset.lastSentAt) < 30000) {
+    const secondsLeft = Math.ceil((30000 - (now - existingReset.lastSentAt)) / 1000);
+    return res.status(429).json({
+      success: false,
+      error: `Please wait ${secondsLeft}s before requesting another password reset code.`
+    });
+  }
+
+  passwordResetLocks.add(accountKey);
+  try {
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const mailResult = await sendPasswordResetEmail(
+      accountEmail,
+      code,
+      account.name || account.username,
+      role
+    );
+
+    if (!mailResult.success) {
+      pendingPasswordResets.delete(accountKey);
+      savePendingPasswordResets(pendingPasswordResets);
+      return res.status(502).json({
+        success: false,
+        error: mailResult.error || 'Failed to send password reset code email. Please try again.'
+      });
+    }
+
+    const record: PendingPasswordReset = {
+      accountKey,
+      targetId: account.id,
+      role,
+      username: (account.username || '').trim().toLowerCase(),
+      email: accountEmail,
+      codeHash: hashOtpCode(CREDENTIAL_VAULT_KEY, 'PWD_RESET', accountEmail, code),
+      expiresAt: now + 15 * 60 * 1000,
+      attempts: 0,
+      lastSentAt: now
+    };
+    pendingPasswordResets.set(accountKey, record);
+
+    await updateOtaStoreListInFirestore('ota_pending_password_resets_v1', (list: any[]) => {
+      const filtered = list.filter((i: any) => i && i.accountKey !== accountKey && i.expiresAt > now);
+      filtered.push(record);
+      return filtered;
+    });
+
+    const maskedEmail = maskEmailAddress(accountEmail);
+    return res.json({
+      success: true,
+      accountId: account.id,
+      role,
+      maskedEmail,
+      sender: mailResult.sender,
+      transport: mailResult.transport,
+      message: `A 6-digit password reset code has been sent to ${maskedEmail}.`
+    });
+  } finally {
+    passwordResetLocks.delete(accountKey);
+  }
+});
+
+// Helper to resolve pending reset record (memory + Firestore cold fallback)
+async function loadPendingPasswordReset(accountKey: string): Promise<PendingPasswordReset | undefined> {
+  const now = Date.now();
+  let record = pendingPasswordResets.get(accountKey);
+  if (record && record.expiresAt > now) return record;
+
+  try {
+    const payload = await getOtaStoreDocFromFirestore('ota_pending_password_resets_v1');
+    if (Array.isArray(payload)) {
+      const found = payload.find((i: any) => i && i.accountKey === accountKey && i.expiresAt > now);
+      if (found) {
+        pendingPasswordResets.set(accountKey, found);
+        return found;
+      }
+    }
+  } catch {}
+  return undefined;
+}
+
+// 2. Verify 6-Digit Email Password Reset Code
+app.post('/api/auth/forgot-password/verify-code', async (req, res) => {
+  const { identifier, accountId, role, code } = req.body || {};
+  const cleanCode = typeof code === 'string' ? code.trim() : '';
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return res.status(400).json({ success: false, error: 'Please enter the 6-digit reset code sent to your email.' });
+  }
+
+  let resolvedRole: 'TEACHER' | 'ADMIN' | undefined =
+    role === 'ADMIN' || role === 'TEACHER' ? role : undefined;
+  let resolvedId = typeof accountId === 'string' ? accountId.trim() : '';
+
+  if ((!resolvedId || !resolvedRole) && identifier) {
+    const found = await findAccountForPasswordReset(String(identifier), role);
+    if (found) {
+      resolvedId = found.account.id;
+      resolvedRole = found.role;
+    }
+  }
+
+  if (!resolvedId || !resolvedRole) {
+    return res.status(404).json({ success: false, error: 'Account not found. Please request a new reset code.' });
+  }
+
+  const accountKey = `${resolvedRole}:${resolvedId}`;
+  const record = await loadPendingPasswordReset(accountKey);
+  if (!record) {
+    return res.status(400).json({ success: false, error: 'No active reset code found. Please request a new code.' });
+  }
+
+  if (Date.now() > record.expiresAt) {
+    pendingPasswordResets.delete(accountKey);
+    savePendingPasswordResets(pendingPasswordResets);
+    return res.status(400).json({ success: false, error: 'Password reset code has expired. Please request a new one.' });
+  }
+
+  if (record.attempts >= 5) {
+    pendingPasswordResets.delete(accountKey);
+    savePendingPasswordResets(pendingPasswordResets);
+    return res.status(400).json({ success: false, error: 'Too many invalid attempts. Please request a new reset code.' });
+  }
+
+  const isValid = verifyHashedOtpCode(CREDENTIAL_VAULT_KEY, 'PWD_RESET', record.email, cleanCode, record.codeHash);
+  if (!isValid) {
+    record.attempts++;
+    if (record.attempts >= 5) {
+      pendingPasswordResets.delete(accountKey);
+      const now = Date.now();
+      await updateOtaStoreListInFirestore('ota_pending_password_resets_v1', (list: any[]) =>
+        list.filter((i: any) => i && i.accountKey !== accountKey && i.expiresAt > now)
+      );
+      return res.status(400).json({
+        success: false,
+        error: 'Too many invalid attempts. Please request a new reset code.'
+      });
+    }
+    savePendingPasswordResets(pendingPasswordResets);
+    return res.status(400).json({
+      success: false,
+      error: `Invalid reset code. ${Math.max(0, 5 - record.attempts)} attempt(s) remaining.`
+    });
+  }
+
+  return res.json({
+    success: true,
+    verified: true,
+    accountId: resolvedId,
+    role: resolvedRole,
+    resetMode: 'EMAIL_CODE',
+    message: 'Reset code verified. Enter your new password.'
+  });
+});
+
+// 3. Complete Password Reset with Verified 6-Digit Email Code
+app.post('/api/auth/forgot-password/reset', async (req, res) => {
+  const { identifier, accountId, role, code, newPassword } = req.body || {};
+  const cleanCode = typeof code === 'string' ? code.trim() : '';
+  const rawPass = typeof newPassword === 'string' ? newPassword : String(newPassword || '');
+
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return res.status(400).json({ success: false, error: 'A valid 6-digit email reset code is required.' });
+  }
+  if (rawPass.length < 6) {
+    return res.status(400).json({ success: false, error: 'Password must be at least 6 characters long.' });
+  }
+
+  let resolvedRole: 'TEACHER' | 'ADMIN' | undefined =
+    role === 'ADMIN' || role === 'TEACHER' ? role : undefined;
+  let resolvedId = typeof accountId === 'string' ? accountId.trim() : '';
+
+  if ((!resolvedId || !resolvedRole) && identifier) {
+    const found = await findAccountForPasswordReset(String(identifier), role);
+    if (found) {
+      resolvedId = found.account.id;
+      resolvedRole = found.role;
+    }
+  }
+
+  if (!resolvedId || !resolvedRole) {
+    return res.status(404).json({ success: false, error: 'Account not found.' });
+  }
+
+  if (resolvedRole === 'ADMIN' && (rawPass === 'admin123' || rawPass === 'admin' || rawPass.toLowerCase() === 'password')) {
+    return res.status(400).json({ success: false, error: 'Security Violation: Choose a stronger administrator password.' });
+  }
+
+  const accountKey = `${resolvedRole}:${resolvedId}`;
+  const record = await loadPendingPasswordReset(accountKey);
+  if (!record || Date.now() > record.expiresAt) {
+    pendingPasswordResets.delete(accountKey);
+    savePendingPasswordResets(pendingPasswordResets);
+    return res.status(400).json({ success: false, error: 'Reset code expired or missing. Please request a new code.' });
+  }
+
+  if (record.attempts >= 5) {
+    pendingPasswordResets.delete(accountKey);
+    savePendingPasswordResets(pendingPasswordResets);
+    return res.status(400).json({ success: false, error: 'Too many failed attempts. Please request a new reset code.' });
+  }
+
+  const isValid = verifyHashedOtpCode(CREDENTIAL_VAULT_KEY, 'PWD_RESET', record.email, cleanCode, record.codeHash);
+  if (!isValid) {
+    record.attempts++;
+    savePendingPasswordResets(pendingPasswordResets);
+    return res.status(400).json({
+      success: false,
+      error: `Invalid reset code. ${Math.max(0, 5 - record.attempts)} attempt(s) remaining.`
+    });
+  }
+
+  // Consume OTP atomically so it can never be reused
+  pendingPasswordResets.delete(accountKey);
+  const now = Date.now();
+  await updateOtaStoreListInFirestore('ota_pending_password_resets_v1', (list: any[]) =>
+    list.filter((i: any) => i && i.accountKey !== accountKey && i.expiresAt > now)
+  );
+
+  if (resolvedRole === 'TEACHER') {
+    const teachersObj = store.keys['ota_teachers_v3'] || [];
+    const teacherList: any[] = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
+    const teacher = teacherList.find((t: any) => t && t.id === resolvedId);
+    if (!teacher) {
+      return res.status(404).json({ success: false, error: 'Teacher account no longer exists.' });
+    }
+    teacher.password = bcrypt.hashSync(rawPass, 10);
+    teacher.recoveryCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+    teacher.mustChangePassword = false;
+    upsertServerVaultEntry(teacher, 'TEACHER');
+    clearLoginRateLimitsForIdentifiers([teacher.username, teacher.contactEmail, teacher.email]);
+    saveStoreToDisk();
+    try {
+      await syncTeachersAndVaultToFirestore();
+    } catch {}
+    return res.json({ success: true, message: 'Password reset successful. You may now log in.' });
+  }
+
+  const adminsObj = store.keys['ota_admins'] || [];
+  const adminList: any[] = Array.isArray(adminsObj) ? adminsObj : Object.values(adminsObj);
+  const admin = adminList.find((a: any) => a && a.id === resolvedId);
+  if (!admin) {
+    return res.status(404).json({ success: false, error: 'Administrator account no longer exists.' });
+  }
+  admin.password = bcrypt.hashSync(rawPass, 10);
+  admin.recoveryCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+  admin.mustChangePassword = false;
+  upsertServerVaultEntry(admin, 'ADMIN');
+  clearLoginRateLimitsForIdentifiers([admin.username, admin.adminEmail, admin.contactEmail, admin.email]);
+  saveStoreToDisk();
+  try {
+    await syncOtaStoreDocToFirestore('ota_admins', adminList.map(sanitizeAdminRecord));
+    await syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault));
+  } catch {}
+  return res.json({ success: true, message: 'Password reset successful. You may now log in.' });
+});
+
+// Secure Account Recovery Endpoints (Admin-Escrowed Recovery Key Fallback for Teachers & Admins)
 app.post('/api/auth/recover-account', (req, res) => {
   const { username, recoveryCode } = req.body;
   if (!username || !recoveryCode) {
@@ -4060,15 +4458,27 @@ app.post('/api/auth/recover-account', (req, res) => {
 
   const teachersObj = store.keys['ota_teachers_v3'] || [];
   const teacherList: any[] = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
-  const teacher = teacherList.find((t: any) => 
-    t && ((t.username || '').toLowerCase() === cleanUser || (t.contactEmail || '').toLowerCase() === cleanUser)
+  const teacher = teacherList.find((t: any) =>
+    t && ((t.username || '').toLowerCase() === cleanUser || (t.contactEmail || t.email || '').toLowerCase() === cleanUser)
   );
+  const teacherRecoveryCode = teacher ? (teacher.recoveryCode || serverVault[teacher.id]?.recoveryCode) : undefined;
 
-  if (!teacher || !teacher.recoveryCode || teacher.recoveryCode.toUpperCase() !== cleanCode) {
-    return res.status(401).json({ success: false, error: 'Invalid recovery code or account not found.' });
+  if (teacher && teacherRecoveryCode && teacherRecoveryCode.toUpperCase() === cleanCode) {
+    return res.json({ success: true, teacherId: teacher.id, role: 'TEACHER', message: 'Recovery code verified.' });
   }
 
-  return res.json({ success: true, teacherId: teacher.id, message: 'Recovery code verified.' });
+  const adminsObj = store.keys['ota_admins'] || [];
+  const adminList: any[] = Array.isArray(adminsObj) ? adminsObj : Object.values(adminsObj);
+  const admin = adminList.find((a: any) =>
+    a && ((a.username || '').toLowerCase() === cleanUser || (a.adminEmail || a.contactEmail || a.email || '').toLowerCase() === cleanUser)
+  );
+  const adminRecoveryCode = admin ? (admin.recoveryCode || serverVault[admin.id]?.recoveryCode) : undefined;
+
+  if (admin && adminRecoveryCode && adminRecoveryCode.toUpperCase() === cleanCode) {
+    return res.json({ success: true, adminId: admin.id, role: 'ADMIN', message: 'Recovery code verified.' });
+  }
+
+  return res.status(401).json({ success: false, error: 'Invalid recovery code or account not found.' });
 });
 
 app.post('/api/auth/reset-password-recovery', async (req, res) => {
@@ -4089,17 +4499,14 @@ app.post('/api/auth/reset-password-recovery', async (req, res) => {
   const teachersObj = store.keys['ota_teachers_v3'] || [];
   const teacherList: any[] = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
   const teacher = teacherList.find((t: any) => t && t.id === targetId);
+  const storedTeacherCode = teacher ? (teacher.recoveryCode || serverVault[teacher.id]?.recoveryCode) : undefined;
 
-  if (teacher && teacher.recoveryCode && teacher.recoveryCode.toUpperCase() === cleanCode) {
+  if (teacher && storedTeacherCode && storedTeacherCode.toUpperCase() === cleanCode) {
     teacher.password = bcrypt.hashSync(rawPass, 10);
     teacher.recoveryCode = crypto.randomBytes(4).toString('hex').toUpperCase();
     teacher.mustChangePassword = false;
-    serverVault[teacher.id] = {
-      passwordHash: teacher.password,
-      role: 'TEACHER',
-      email: (teacher.contactEmail || teacher.email || '').trim().toLowerCase(),
-      username: (teacher.username || '').trim().toLowerCase()
-    };
+    upsertServerVaultEntry(teacher, 'TEACHER');
+    clearLoginRateLimitsForIdentifiers([teacher.username, teacher.contactEmail, teacher.email]);
     saveStoreToDisk();
     try {
       await syncTeachersAndVaultToFirestore();
@@ -4111,20 +4518,17 @@ app.post('/api/auth/reset-password-recovery', async (req, res) => {
   const adminsObj = store.keys['ota_admins'] || [];
   const adminList: any[] = Array.isArray(adminsObj) ? adminsObj : Object.values(adminsObj);
   const admin = adminList.find((a: any) => a && (a.id === targetId || a.username === targetId));
+  const storedAdminCode = admin ? (admin.recoveryCode || serverVault[admin.id]?.recoveryCode) : undefined;
 
-  if (admin && admin.recoveryCode && admin.recoveryCode.toUpperCase() === cleanCode) {
+  if (admin && storedAdminCode && storedAdminCode.toUpperCase() === cleanCode) {
     admin.password = bcrypt.hashSync(rawPass, 10);
     admin.recoveryCode = crypto.randomBytes(4).toString('hex').toUpperCase();
     admin.mustChangePassword = false;
-    serverVault[admin.id] = {
-      passwordHash: admin.password,
-      role: 'ADMIN',
-      email: (admin.adminEmail || admin.email || '').trim().toLowerCase(),
-      username: (admin.username || '').trim().toLowerCase()
-    };
+    upsertServerVaultEntry(admin, 'ADMIN');
+    clearLoginRateLimitsForIdentifiers([admin.username, admin.adminEmail, admin.contactEmail, admin.email]);
     saveStoreToDisk();
     try {
-      await syncOtaStoreDocToFirestore('ota_admins', adminList);
+      await syncOtaStoreDocToFirestore('ota_admins', adminList.map(sanitizeAdminRecord));
       await syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault));
     } catch {}
     return res.json({ success: true, message: 'Password reset successful. You may now log in.' });
@@ -4135,7 +4539,8 @@ app.post('/api/auth/reset-password-recovery', async (req, res) => {
 
 // Developer Endpoints for Recovery Code Escrow (Protected by Developer Master Key)
 app.get('/api/developer/teachers', (req, res) => {
-  if (req.query.password !== 'proxonline26') {
+  const pass = req.query.password || req.headers['x-developer-password'];
+  if (pass !== DEVELOPER_PASSPHRASE) {
     return res.status(401).json({ success: false, error: 'Unauthorized developer access' });
   }
   const teachersObj = store.keys['ota_teachers_v3'] || [];
@@ -4146,25 +4551,78 @@ app.get('/api/developer/teachers', (req, res) => {
       const { password, ...safe } = t;
       return safe;
     });
+
+  const adminsObj = store.keys['ota_admins'] || [];
+  const adminList: any[] = Array.isArray(adminsObj) ? adminsObj : Object.values(adminsObj);
+  let vaultUpdated = false;
+  const devAdmins = adminList
+    .filter((a: any) => a && a.id)
+    .map((a: any) => {
+      let code = a.recoveryCode || serverVault[a.id]?.recoveryCode;
+      if (!code) {
+        code = crypto.randomBytes(4).toString('hex').toUpperCase();
+        a.recoveryCode = code;
+        upsertServerVaultEntry(a, 'ADMIN');
+        vaultUpdated = true;
+      }
+      const { password, ...safe } = a;
+      return { ...safe, recoveryCode: code };
+    });
+  if (vaultUpdated) {
+    saveStoreToDisk();
+    syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault)).catch(() => {});
+  }
+
   const now = Date.now();
   const pendingVerifications = Array.from(pendingEmailVerifications.values())
     .filter((p: any) => p && p.expiresAt > now)
-    .map((p: any) => ({
-      email: p.email,
-      name: p.name,
-      username: p.username,
-      code: p.code,
-      expiresAt: p.expiresAt,
-      createdAt: p.createdAt
-    }));
-  return res.json({ success: true, teachers: devTeachers, pendingVerifications });
+    .map((p: any) => {
+      let escrowCode = p.code || '';
+      if (!escrowCode && p.codeEncrypted?.encrypted) {
+        escrowCode = decryptVault(p.codeEncrypted)?.code || 'HASHED';
+      }
+      return {
+        email: p.email,
+        name: p.name,
+        username: p.username,
+        code: escrowCode,
+        expiresAt: p.expiresAt,
+        createdAt: p.createdAt || p.lastSentAt
+      };
+    });
+  return res.json({
+    success: true,
+    developerEmail: DEVELOPER_EMAIL,
+    teachers: devTeachers,
+    admins: devAdmins,
+    pendingVerifications
+  });
 });
 
 app.post('/api/developer/regenerate-recovery-code', async (req, res) => {
-  const { password, teacherId } = req.body;
-  if (password !== 'proxonline26') {
+  const { password, teacherId, adminId } = req.body;
+  if (password !== DEVELOPER_PASSPHRASE) {
     return res.status(401).json({ success: false, error: 'Unauthorized developer access' });
   }
+
+  if (adminId) {
+    const adminsObj = store.keys['ota_admins'] || [];
+    const adminList: any[] = Array.isArray(adminsObj) ? adminsObj : Object.values(adminsObj);
+    const admin = adminList.find((a: any) => a && (a.id === adminId || a.username === adminId));
+    if (!admin) {
+      return res.status(404).json({ success: false, error: 'Administrator not found' });
+    }
+    const newCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+    admin.recoveryCode = newCode;
+    upsertServerVaultEntry(admin, 'ADMIN');
+    saveStoreToDisk();
+    try {
+      await syncOtaStoreDocToFirestore('ota_admins', adminList.map(sanitizeAdminRecord));
+      await syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault));
+    } catch {}
+    return res.json({ success: true, adminId: admin.id, recoveryCode: newCode });
+  }
+
   const teachersObj = store.keys['ota_teachers_v3'] || [];
   const teacherList: any[] = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
   const teacher = teacherList.find((t: any) => t && t.id === teacherId);
@@ -4176,9 +4634,6 @@ app.post('/api/developer/regenerate-recovery-code', async (req, res) => {
   await syncTeachersAndVaultToFirestore(teacherList);
   return res.json({ success: true, teacherId, recoveryCode: newCode });
 });
-
-// Developer authentication & master passphrase
-const DEVELOPER_PASSPHRASE = 'proxonline26';
 
 // Reset storage on server
 app.post('/api/sync/reset', (req, res, next) => {
@@ -4226,7 +4681,7 @@ app.post('/api/sync/reset', (req, res, next) => {
   res.json({ success: true, version: store.version, message: 'System cleanly reset to factory defaults.' });
 });
 
-// Developer API Endpoints (Master Passphrase: proxonline26)
+// Developer API Endpoints (Protected by server-side DEVELOPER_PASSPHRASE env)
 app.post('/api/developer/verify', (req, res) => {
   const { password } = req.body;
   if (password === DEVELOPER_PASSPHRASE) {
@@ -4636,12 +5091,7 @@ app.post('/api/developer/teacher-action', async (req, res) => {
     target.password = hash;
     target.mustChangePassword = false;
     teacherList[idx] = target;
-    serverVault[target.id] = {
-      passwordHash: hash,
-      role: 'TEACHER',
-      email: (target.contactEmail || target.email || '').trim().toLowerCase(),
-      username: (target.username || '').trim().toLowerCase()
-    };
+    upsertServerVaultEntry(target, 'TEACHER');
     message = `Password updated for ${target.name} (@${target.username})`;
   } else if (action === 'DELETE') {
     teacherList = teacherList.filter((t: any) => t && t.id !== teacherId);
@@ -4863,22 +5313,34 @@ app.post('/api/developer/scan-integrity', (req, res) => {
 });
 
 app.post('/api/developer/test-email', async (req, res) => {
-  const { password, toEmail } = req.body || {};
+  const { password, toEmail, reportTitle, subtitle, summaryBadge, kpis, sections, notes, portalUrl } = req.body || {};
   if (password !== DEVELOPER_PASSPHRASE) {
     return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
   }
-  const targetEmail = String(toEmail || '').trim().toLowerCase();
+  const targetEmail = String(toEmail || DEVELOPER_EMAIL).trim().toLowerCase();
   if (!targetEmail || !targetEmail.includes('@')) {
     return res.status(400).json({ success: false, error: 'Please enter a valid recipient email address.' });
   }
-  const result = await sendEmailMessage({
-    to: targetEmail,
-    subject: 'Pentric Developer Console — Email Delivery Test',
-    text: `Email delivery diagnostic succeeded at ${new Date().toISOString()}.`,
-    html: `<div style="font-family:sans-serif;padding:20px;background:#f8fafc;border-radius:12px;"><h2 style="color:#0f172a;margin:0 0 8px 0;">Email Delivery Test</h2><p style="color:#475569;margin:0;">Your Pentric server successfully dispatched this diagnostic email at <strong>${new Date().toISOString()}</strong>.</p></div>`
-  });
+  const result = Array.isArray(sections) && sections.length > 0
+    ? await sendDeveloperReportEmail({
+        toEmail: targetEmail,
+        title: String(reportTitle || 'Pentric Developer Diagnostic Report'),
+        subtitle: typeof subtitle === 'string' ? subtitle : undefined,
+        summaryBadge: typeof summaryBadge === 'string' ? summaryBadge : undefined,
+        kpis: Array.isArray(kpis) ? kpis : undefined,
+        sections,
+        notes: Array.isArray(notes) ? notes : undefined,
+        portalUrl: typeof portalUrl === 'string' ? portalUrl : undefined,
+      })
+    : await sendEmailMessage({
+        to: targetEmail,
+        subject: 'Pentric Developer Console — Email Delivery Test',
+        text: `Email delivery diagnostic succeeded at ${new Date().toISOString()} for Developer Account (${DEVELOPER_EMAIL}).`,
+        html: `<div style="font-family:sans-serif;padding:20px;background:#f8fafc;border-radius:12px;text-align:left;"><h2 style="color:#0f172a;margin:0 0 8px 0;">Email Delivery Test</h2><p style="color:#475569;margin:0;">Your Pentric server successfully dispatched this developer diagnostic email at <strong>${new Date().toISOString()}</strong>.</p></div>`
+      });
   return res.json({
     success: result.success,
+    toEmail: targetEmail,
     transport: result.transport || null,
     sender: result.sender || null,
     error: result.error || null
@@ -4898,7 +5360,8 @@ app.post('/api/developer/delete-pending-verification', async (req, res) => {
 });
 
 app.get('/api/developer/store-keys', (req, res) => {
-  if (req.query.password !== 'proxonline26') {
+  const pass = req.query.password || req.headers['x-developer-password'];
+  if (pass !== DEVELOPER_PASSPHRASE) {
     return res.status(401).json({ success: false, error: 'Unauthorized developer access' });
   }
   const sanitized = getSanitizedKeys('ADMIN');
@@ -5292,7 +5755,7 @@ app.get('/api/developer/telemetry', (req, res) => {
   const teacherCount = teachersArr.length;
   const pendingApprovals = teachersArr.filter((t: any) => t && t.isApproved === false && t.approvalStatus !== 'REJECTED').length;
   const subjectCount = Array.isArray(store.keys['ota_subjects_v2']) ? store.keys['ota_subjects_v2'].length : Object.keys(store.keys['ota_subjects_v2'] || {}).length;
-  const timetableClasses = Object.keys(store.keys['ota_timetable_v2'] || {}).length;
+  const timetableClasses = Object.keys(store.keys['ota_timetable_v2'] || {}).filter(k => k !== '_revisionId').length;
   const requestCount = Array.isArray(store.keys['ota_requests_v2']) ? store.keys['ota_requests_v2'].length : 0;
 
   res.json({
@@ -5321,30 +5784,38 @@ app.get('/api/developer/telemetry', (req, res) => {
 
 
 // Vite & Static file serving
-async function startServer() {
-  // Hydrate authoritative Firebase Firestore data BEFORE seeding defaults or accepting requests
-  await hydrateStoreFromFirestore();
-  runPasswordMigration();
-  const preSeedTeachersCount = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'].length : 0;
-  seedDefaultStoreData();
-  const postSeedTeachersCount = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'].length : 0;
-  populateServerVaultFromMemory();
-  if (postSeedTeachersCount !== preSeedTeachersCount) {
-    // Persist fake/synthetic teacher removal back to Cloud Firestore immediately
-    await syncTeachersAndVaultToFirestore().catch(() => {});
-  }
-  setupServerFirestoreListeners();
-
+function startServer() {
   const isCompiledBundle = typeof __filename !== 'undefined' && __filename.endsWith('.cjs');
   const isProdServing = process.env.NODE_ENV === 'production' || (isCompiledBundle && process.env.NODE_ENV !== 'test');
+  let viteServerInstance: any = null;
 
   if (!isProdServing && process.env.NODE_ENV !== 'test') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa'
+    let viteMiddleware: express.RequestHandler | null = null;
+    const viteReadyPromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+          allowedHosts: true
+        },
+        appType: 'spa'
+      });
+      viteServerInstance = vite;
+      viteMiddleware = vite.middlewares;
+    })().catch((err) => {
+      console.error('[Vite Dev Server] Failed to initialize middleware:', err);
+      throw err;
     });
-    app.use(vite.middlewares);
+
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api')) return next();
+      if (viteMiddleware) return viteMiddleware(req, res, next);
+      viteReadyPromise
+        .then(() => (viteMiddleware ? viteMiddleware(req, res, next) : next()))
+        .catch(next);
+    });
   } else if (isProdServing) {
     const cwdDist = path.join(process.cwd(), 'dist');
     const bundleDist = typeof __dirname !== 'undefined' ? __dirname : cwdDist;
@@ -5371,18 +5842,67 @@ async function startServer() {
     });
   }
 
+  // Bind HTTP port immediately so dev & Render port probes succeed right away
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT} (mode=${isProdServing ? 'production' : (process.env.NODE_ENV || 'development')})`);
   });
 
+  httpServer.on('error', (err: any) => {
+    console.error(`[Server] HTTP listen error on port ${PORT}:`, err?.message || err);
+    if (err?.code === 'EADDRINUSE') {
+      process.exit(1);
+    }
+  });
+
+  // Hydrate authoritative Firebase Firestore data and start listeners without blocking port binding
+  (async () => {
+    try {
+      let hydrationTimeoutId: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        hydrateStoreFromFirestore(),
+        new Promise<void>((resolve) => {
+          hydrationTimeoutId = setTimeout(() => {
+            console.warn('[Server Startup] Firestore initial hydration exceeded 8s timeout; proceeding with startup and background sync.');
+            resolve();
+          }, 8000);
+        })
+      ]);
+      if (hydrationTimeoutId) clearTimeout(hydrationTimeoutId);
+      runPasswordMigration();
+      const preSeedTeachersCount = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'].length : 0;
+      seedDefaultStoreData();
+      const postSeedTeachersCount = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'].length : 0;
+      populateServerVaultFromMemory();
+      if (postSeedTeachersCount !== preSeedTeachersCount) {
+        await syncTeachersAndVaultToFirestore().catch(() => {});
+      }
+      setupServerFirestoreListeners();
+    } catch (err) {
+      console.error('[Server Startup] Initialization notice:', err);
+      seedDefaultStoreData();
+      populateServerVaultFromMemory();
+    } finally {
+      resolveStartupReady();
+    }
+  })();
+
   const gracefulShutdown = (signal: string) => {
     console.log(`[Server] Received ${signal}, shutting down gracefully...`);
+    clearInterval(sseHeartbeatTimer);
+    clearInterval(maintenanceTimer);
+    stopServerFirestoreListeners();
     for (const client of sseClients) {
       try { client.res.end(); } catch {}
     }
     sseClients = [];
-    httpServer.close(() => {
-      process.exit(0);
+    Promise.resolve(
+      viteServerInstance && typeof viteServerInstance.close === 'function'
+        ? viteServerInstance.close().catch(() => {})
+        : undefined
+    ).finally(() => {
+      httpServer.close(() => {
+        process.exit(0);
+      });
     });
     setTimeout(() => process.exit(0), 5000).unref();
   };

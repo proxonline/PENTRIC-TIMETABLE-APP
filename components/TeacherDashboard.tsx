@@ -2,8 +2,9 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { storage } from '../services/storage';
 import { monitorChatContent } from '../services/ai';
 import { checkProfanity } from '../services/moderation';
-import { ALL_SUBJECTS, ALL_CLASSES, DAYS, PERIODS } from '../constants';
+import { ALL_SUBJECTS, ALL_CLASSES, DAYS } from '../constants';
 import { getEligibleSubjectsForClass } from '../services/curriculum_eligibility';
+import { buildBellSchedule } from '../services/bellSchedule';
 import {
   buildTeacherScheduleSummary,
   formatSwapRequestSummary,
@@ -20,6 +21,7 @@ import {
   TEACHER_THEMES,
 } from '../services/teacherThemes';
 import {
+  AppSettings,
   Teacher,
   TeacherThemeId,
   Room,
@@ -34,6 +36,8 @@ import {
 import { TimetableGrid as TimetableGridView } from './TimetableGrid';
 import { UserGuide } from './UserGuide';
 import { AboutUsModal } from './AboutUsModal';
+import { ThemeToggle } from './ThemeToggle';
+import { getSavedColorMode, setGlobalColorMode } from '../services/themeMode';
 import {
   Check,
   LogOut,
@@ -76,7 +80,6 @@ import {
 
 interface Props {
   onLogout: () => void;
-  onSwitchSchool?: () => void;
 }
 
 const Toast = ({
@@ -97,29 +100,29 @@ const Toast = ({
 
   const styles = isDark
     ? {
-        INFO: 'bg-[#150E29]/92 backdrop-blur-xl border-purple-400/35 ring-1 ring-purple-500/30 text-slate-100 shadow-[0_14px_34px_-10px_rgba(124,58,237,0.45)]',
-        ALERT: 'bg-rose-950/92 backdrop-blur-xl border-rose-400/40 ring-1 ring-rose-500/30 text-rose-100 shadow-[0_14px_34px_-10px_rgba(225,29,72,0.35)]',
-        SUCCESS: 'bg-[#121D2B]/92 backdrop-blur-xl border-emerald-400/40 ring-1 ring-emerald-500/30 text-emerald-100 shadow-[0_14px_34px_-10px_rgba(16,185,129,0.3)]',
+        INFO: 'bg-[#12192e]/95 border-indigo-400/35 text-slate-100',
+        ALERT: 'bg-rose-950/95 border-rose-400/40 text-rose-100',
+        SUCCESS: 'bg-emerald-950/95 border-emerald-400/40 text-emerald-100',
       }
     : {
-        INFO: 'bg-white/85 backdrop-blur-xl border-white ring-1 ring-blue-200/70 text-slate-900 shadow-[0_14px_34px_-10px_rgba(37,99,235,0.22)]',
-        ALERT: 'bg-rose-50/90 backdrop-blur-xl border-rose-200 ring-1 ring-rose-200/60 text-rose-900 shadow-[0_14px_34px_-10px_rgba(225,29,72,0.18)]',
-        SUCCESS: 'bg-gradient-to-r from-white/90 via-sky-50/90 to-emerald-50/90 backdrop-blur-xl border-white ring-1 ring-emerald-200/70 text-emerald-950 shadow-[0_14px_34px_-10px_rgba(16,185,129,0.2)]',
+        INFO: 'bg-white/95 border-slate-200/90 text-slate-900',
+        ALERT: 'bg-rose-50/95 border-rose-200/90 text-rose-900',
+        SUCCESS: 'bg-emerald-50/95 border-emerald-200/90 text-emerald-950',
       };
 
   return (
     <div
-      className={`fixed bottom-5 right-5 left-4 sm:left-auto z-[100] ${styles[type]} border px-4 py-3.5 rounded-xl flex items-center gap-3 sm:max-w-md animate-in slide-in-from-bottom-4 duration-200`}
+      className={`fixed bottom-5 right-5 left-4 sm:left-auto z-[100] ${styles[type]} backdrop-blur-xl border px-4 py-3.5 rounded-2xl shadow-xl flex items-center gap-3 sm:max-w-md animate-in slide-in-from-bottom-4 duration-200`}
       role="status"
     >
       {type === 'SUCCESS' && <CheckCircle size={18} className={isDark ? 'text-emerald-400 shrink-0' : 'text-emerald-600 shrink-0'} />}
       {type === 'ALERT' && <AlertTriangle size={18} className={isDark ? 'text-rose-400 shrink-0' : 'text-rose-600 shrink-0'} />}
-      {type === 'INFO' && <Info size={18} className={isDark ? 'text-violet-400 shrink-0' : 'text-blue-600 shrink-0'} />}
+      {type === 'INFO' && <Info size={18} className={isDark ? 'text-indigo-400 shrink-0' : 'text-blue-600 shrink-0'} />}
       <span className="font-medium text-xs sm:text-sm leading-snug">{message}</span>
       <button
         onClick={onClose}
         aria-label="Dismiss notification"
-        className={`p-1 rounded-md shrink-0 ${isDark ? 'text-slate-400 hover:text-white' : 'text-slate-400 hover:text-slate-700'}`}
+        className={`p-1.5 rounded-xl shrink-0 transition ${isDark ? 'text-slate-400 hover:text-white hover:bg-white/10' : 'text-slate-400 hover:text-slate-700 hover:bg-slate-100'}`}
       >
         <X size={15} />
       </button>
@@ -177,6 +180,8 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
   const [chatInput, setChatInput] = useState('');
   const [moderationError, setModerationError] = useState('');
   const [grid, setGrid] = useState<TimetableGrid | null>(null);
+  const [settings, setSettings] = useState<AppSettings>(() => storage.getSettings());
+  const bellPeriods = useMemo(() => buildBellSchedule(settings).periods, [settings]);
   const [viewClassId, setViewClassId] = useState<string>(() => configuredClasses[0]?.id || ALL_CLASSES?.[0]?.id || 'JS1A');
   const [swapModalData, setSwapModalData] = useState<any>(null);
   const [myOfferSlot, setMyOfferSlot] = useState<string>('');
@@ -213,11 +218,15 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
   const [toast, setToast] = useState<{ message: string; type: 'INFO' | 'ALERT' | 'SUCCESS' } | null>(null);
   const [showAboutModal, setShowAboutModal] = useState(false);
 
-  // Theme Switcher (persisted to Cloud Firestore via teacher.uiTheme)
-  const [activeThemeId, setActiveThemeId] = useState<TeacherThemeId>('white_blue');
+  // Theme Switcher (persisted to Cloud Firestore via teacher.uiTheme & synced with device color mode)
+  const [activeThemeId, setActiveThemeId] = useState<TeacherThemeId>(() =>
+    getSavedColorMode() === 'dark' ? 'obsidian_purple' : 'white_blue'
+  );
   const [showThemePopover, setShowThemePopover] = useState(false);
   const pendingThemeSwitchAtRef = useRef<number>(0);
   const themePopoverRef = useRef<HTMLDivElement>(null);
+  const lastLightThemeRef = useRef<TeacherThemeId>('white_blue');
+  const lastDarkThemeRef = useRef<TeacherThemeId>('obsidian_purple');
 
   const chatEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -225,52 +234,117 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
 
   const theme = useMemo(() => resolveTeacherTheme(activeThemeId), [activeThemeId]);
 
-  const loadData = () => {
-    const teachers = storage.getTeachers();
-    setAllTeachers(teachers);
-    setRooms(storage.getRooms());
-    setConfiguredSubjects(storage.getSubjects());
-    const classesList = storage.getClasses();
-    setConfiguredClasses(classesList);
+  useEffect(() => {
+    if (theme.isDark) {
+      lastDarkThemeRef.current = theme.id;
+    } else {
+      lastLightThemeRef.current = theme.id;
+    }
+    setGlobalColorMode(theme.isDark ? 'dark' : 'light');
+  }, [theme.id, theme.isDark]);
 
-    const t = teachers.find(x => x.id === storage.getLoggedInTeacherId());
+  const lastStoreVerRef = useRef<number>(-1);
+  const loadedVersionsRef = useRef<Record<string, number>>({});
+  const currentTeachersRef = useRef<Teacher[]>([]);
+
+  const loadData = () => {
+    const storeVer = storage.getStoreVersion();
+    if (lastStoreVerRef.current === storeVer) return;
+    lastStoreVerRef.current = storeVer;
+
+    const prev = loadedVersionsRef.current;
+    const K = storage.KEYS;
+    const vTeachers = storage.getKeyVersion(K.TEACHERS);
+    const vRooms = storage.getKeyVersion(K.ROOMS);
+    const vSubjects = storage.getKeyVersion(K.SUBJECTS);
+    const vClasses = storage.getKeyVersion(K.CLASSES);
+    const vNotes = storage.getKeyVersion(K.NOTIFICATIONS);
+    const vRequests = storage.getKeyVersion(K.REQUESTS);
+    const vAbsences = storage.getKeyVersion(K.ABSENCES);
+    const vTimetable = storage.getKeyVersion(K.TIMETABLE);
+    const vChat = storage.getKeyVersion(K.CHAT);
+    const vSettings = storage.getKeyVersion(K.SETTINGS);
+
+    if (prev[K.SETTINGS] !== vSettings) {
+      prev[K.SETTINGS] = vSettings;
+      setSettings(storage.getSettings());
+    }
+
+    const teachersChanged = prev[K.TEACHERS] !== vTeachers;
+    if (teachersChanged) {
+      prev[K.TEACHERS] = vTeachers;
+      currentTeachersRef.current = storage.getTeachers();
+      setAllTeachers(currentTeachersRef.current);
+    }
+    if (prev[K.ROOMS] !== vRooms) {
+      prev[K.ROOMS] = vRooms;
+      setRooms(storage.getRooms());
+    }
+    if (prev[K.SUBJECTS] !== vSubjects) {
+      prev[K.SUBJECTS] = vSubjects;
+      setConfiguredSubjects(storage.getSubjects());
+    }
+    if (prev[K.CLASSES] !== vClasses) {
+      prev[K.CLASSES] = vClasses;
+      setConfiguredClasses(storage.getClasses());
+    }
+
+    const t = currentTeachersRef.current.find(x => x.id === storage.getLoggedInTeacherId());
     if (t) {
-      setTeacher(t);
-      if (t.uiTheme && Date.now() - pendingThemeSwitchAtRef.current > 2500) {
-        setActiveThemeId(t.uiTheme);
+      if (teachersChanged) {
+        setTeacher(t);
+        if (t.uiTheme && Date.now() - pendingThemeSwitchAtRef.current > 2500) {
+          setActiveThemeId(t.uiTheme);
+        }
       }
-      const allNotes = storage.getNotifications(t.id);
-      setNotifications(allNotes);
-      setUnreadCount(allNotes.filter(n => !n.isRead).length);
-      const allRequests = storage.getRequests();
-      setRequests(
-        allRequests.filter(
-          r => r.teacherId === t.id || (r.type === 'AUTOMATED_SWAP' && r.requestData?.targetTeacherId === t.id)
-        )
-      );
-      setAbsences(storage.getAbsences().filter(a => a.teacherId === t.id));
-      setGrid(storage.getTimetable());
-      setChatMessages(storage.getChatMessages());
+      if (prev[K.NOTIFICATIONS] !== vNotes) {
+        prev[K.NOTIFICATIONS] = vNotes;
+        const allNotes = storage.getNotifications(t.id);
+        setNotifications(allNotes);
+        setUnreadCount(allNotes.filter(n => !n.isRead).length);
+      }
+      if (prev[K.REQUESTS] !== vRequests) {
+        prev[K.REQUESTS] = vRequests;
+        const allRequests = storage.getRequests();
+        setRequests(
+          allRequests.filter(
+            r => r.teacherId === t.id || (r.type === 'AUTOMATED_SWAP' && r.requestData?.targetTeacherId === t.id)
+          )
+        );
+      }
+      if (prev[K.ABSENCES] !== vAbsences) {
+        prev[K.ABSENCES] = vAbsences;
+        setAbsences(storage.getAbsences().filter(a => a.teacherId === t.id));
+      }
+      if (prev[K.TIMETABLE] !== vTimetable) {
+        prev[K.TIMETABLE] = vTimetable;
+        setGrid(storage.getTimetable());
+      }
+      if (prev[K.CHAT] !== vChat) {
+        prev[K.CHAT] = vChat;
+        setChatMessages(storage.getChatMessages());
+      }
     }
   };
 
   useEffect(() => {
     loadData();
-    const initialGrid = storage.getTimetable();
-    let prevGridStr: string | null = initialGrid ? JSON.stringify(initialGrid) : null;
+    let prevTimetableVer = storage.getKeyVersion(storage.KEYS.TIMETABLE);
+    let hadTimetable = !!storage.getTimetable();
 
     const unsubscribe = storage.subscribe(() => {
       loadData();
-      const newGrid = storage.getTimetable();
-      if (newGrid) {
-        const newGridStr = JSON.stringify(newGrid);
-        if (prevGridStr !== null && newGridStr !== prevGridStr) {
+      const nextVer = storage.getKeyVersion(storage.KEYS.TIMETABLE);
+      if (nextVer !== prevTimetableVer) {
+        const hasNow = !!storage.getTimetable();
+        if (hadTimetable && hasNow) {
           setToast({
             message: 'Master timetable was updated by Administration. Your schedule is up to date.',
             type: 'SUCCESS',
           });
         }
-        prevGridStr = newGridStr;
+        prevTimetableVer = nextVer;
+        hadTimetable = hasNow;
       }
     });
 
@@ -331,8 +405,9 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       configuredSubjects,
       configuredClasses,
       rooms,
+      settings,
     });
-  }, [teacher, grid, configuredSubjects, configuredClasses, rooms]);
+  }, [teacher, grid, configuredSubjects, configuredClasses, rooms, settings]);
 
   const resolvedSubjects = useMemo(() => {
     if (!teacher) return [];
@@ -366,7 +441,9 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
 
   const handleSelectTheme = (nextThemeId: TeacherThemeId) => {
     pendingThemeSwitchAtRef.current = Date.now();
+    const resolved = resolveTeacherTheme(nextThemeId);
     setActiveThemeId(nextThemeId);
+    setGlobalColorMode(resolved.isDark ? 'dark' : 'light');
     setShowThemePopover(false);
     if (teacher) {
       const updatedTeacher: Teacher = {
@@ -377,6 +454,11 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       storage.saveTeacher(updatedTeacher);
     }
     showToast(`Theme saved: ${TEACHER_THEMES[nextThemeId].name}`, 'SUCCESS');
+  };
+
+  const handleQuickDarkToggle = () => {
+    const nextThemeId = theme.isDark ? lastLightThemeRef.current : lastDarkThemeRef.current;
+    handleSelectTheme(nextThemeId);
   };
 
   const handleMarkRead = (id: string) => {
@@ -648,7 +730,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
             const subName = resolveSubjectDisplayName(cell.subjectId, configuredSubjects);
             const className = resolveClassDisplayName(cId, configuredClasses);
             slots.push({
-              label: `${DAYS[d]} ${PERIODS[p].label} · ${subName} (${className})`,
+              label: `${DAYS[d]} ${bellPeriods[p]?.label || `P${p + 1}`} (${bellPeriods[p]?.time || ''}) · ${subName} (${className})`,
               value: `${cId}|${d}|${p}|${cell.subjectId}`,
             });
           }
@@ -680,7 +762,14 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
             const sx = (img.width - minDim) / 2;
             const sy = (img.height - minDim) / 2;
             ctx.drawImage(img, sx, sy, minDim, minDim, 0, 0, size, size);
-            const optimizedDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+            let optimizedDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+            if (optimizedDataUrl.length > 120_000) {
+              optimizedDataUrl = canvas.toDataURL('image/jpeg', 0.6);
+            }
+            if (optimizedDataUrl.length > 140_000) {
+              showToast('Compressed image is still too large. Please pick a smaller image.', 'ALERT');
+              return;
+            }
             setProfileData(prev => ({ ...prev, profilePicture: optimizedDataUrl }));
             if (teacher) {
               const updatedTeacher: Teacher = {
@@ -697,6 +786,10 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
           }
         } catch {
           const rawData = event.target?.result as string;
+          if (!rawData || rawData.length > 140_000) {
+            showToast('Image could not be resized and exceeds safe size (100KB). Please choose a smaller photo.', 'ALERT');
+            return;
+          }
           setProfileData(prev => ({ ...prev, profilePicture: rawData }));
           if (teacher) {
             const updatedTeacher: Teacher = {
@@ -799,15 +892,15 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
     };
 
     return (
-      <div className={`flex-1 flex flex-col min-h-0 overflow-hidden ${theme.isDark ? 'bg-transparent text-slate-100' : 'bg-gradient-to-br from-white/85 via-sky-50/60 to-blue-50/70 backdrop-blur-xl'}`}>
+      <div className={`flex-1 flex flex-col min-h-0 overflow-hidden ${theme.isDark ? 'bg-transparent text-slate-100' : 'bg-white/80 text-slate-900'}`}>
         {activeStep === 0 && mode === 'ONBOARDING' && (
           <div className="flex-1 flex flex-col justify-between p-5 sm:p-8 overflow-y-auto custom-scrollbar">
             <div className="max-w-lg mx-auto w-full my-auto text-center py-4">
-              <div className={`w-14 h-14 ${theme.accentBadge} rounded-xl mx-auto flex items-center justify-center mb-5`}>
+              <div className={`w-14 h-14 ${theme.accentBadge} rounded-2xl mx-auto flex items-center justify-center mb-5`}>
                 <GraduationCap size={28} />
               </div>
               <div className={`text-xs font-semibold tracking-wide mb-2 ${theme.textAccent}`}>{currentSchool.name}</div>
-              <h2 className={`text-2xl sm:text-3xl font-extrabold mb-2 tracking-tight ${theme.textPrimary}`}>
+              <h2 className={`text-2xl sm:text-3xl font-extrabold mb-2 tracking-tight text-balance ${theme.textPrimary}`}>
                 Welcome, {teacher.name.split(' ')[0]}
               </h2>
               <p className={`text-sm leading-relaxed mb-6 max-w-md mx-auto ${theme.textSecondary}`}>
@@ -816,14 +909,14 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-left mb-6">
                 <div className={`p-4 ${theme.glassCard}`}>
-                  <div className={`w-7 h-7 rounded-lg ${theme.accentBadge} flex items-center justify-center text-xs font-bold mb-2 font-mono-num`}>
+                  <div className={`w-7 h-7 rounded-xl ${theme.accentBadge} flex items-center justify-center text-xs font-bold mb-2 font-mono-num`}>
                     1
                   </div>
                   <div className={`font-bold text-sm mb-0.5 ${theme.textPrimary}`}>Pick Your Classes</div>
                   <div className={`text-xs leading-normal ${theme.textMuted}`}>Select the class arms you teach this term.</div>
                 </div>
                 <div className={`p-4 ${theme.glassCard}`}>
-                  <div className={`w-7 h-7 rounded-lg ${theme.softInset} ${theme.textAccent} flex items-center justify-center text-xs font-bold mb-2 font-mono-num`}>
+                  <div className={`w-7 h-7 rounded-xl ${theme.softInset} ${theme.textAccent} flex items-center justify-center text-xs font-bold mb-2 font-mono-num`}>
                     2
                   </div>
                   <div className={`font-bold text-sm mb-0.5 ${theme.textPrimary}`}>Pick Your Subjects</div>
@@ -835,13 +928,13 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
             <div className={`pt-4 border-t ${theme.isDark ? 'border-white/10' : 'border-blue-100/80'} flex items-center justify-between gap-3 shrink-0`}>
               <button
                 onClick={onLogout}
-                className={`px-4 py-2.5 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                className={`px-4 py-2.5 rounded-xl text-xs font-semibold transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
               >
                 Sign Out
               </button>
               <button
                 onClick={() => setOnboardingStep(1)}
-                className={`px-5 py-2.5 rounded-lg font-bold text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
+                className={`px-5 py-2.5 rounded-xl font-bold text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
               >
                 <span>Get Started</span>
                 <ChevronRight size={17} />
@@ -852,7 +945,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
 
         {activeStep === 1 && (
           <div className="flex-1 flex flex-col min-h-0">
-            <div className={`p-4 sm:p-6 pb-3 ${theme.cardHeader} backdrop-blur-md shrink-0`}>
+            <div className={`p-4 sm:p-6 pb-3 ${theme.cardHeader} shrink-0`}>
               <div className="flex items-center justify-between gap-2 mb-2">
                 <div>
                   <h2 className={`text-lg sm:text-xl font-bold leading-tight ${theme.textPrimary}`}>Select Classes You Teach</h2>
@@ -871,13 +964,13 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     placeholder="Search classes (JS1, SS2, A, B...)"
                     value={onboardingSearch}
                     onChange={e => setOnboardingSearch(e.target.value)}
-                    className={`w-full pl-9 pr-3 py-2 rounded-lg text-xs font-semibold outline-none ${theme.input}`}
+                    className={`w-full pl-9 pr-3 py-2 rounded-xl text-xs font-semibold outline-none ${theme.input}`}
                   />
                 </div>
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
                   <button
                     onClick={() => setClassCategoryFilter('ALL')}
-                    className={`px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 border transition ${
+                    className={`px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition ${
                       classCategoryFilter === 'ALL' ? theme.primaryBtn : theme.secondaryBtn
                     }`}
                   >
@@ -885,7 +978,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   </button>
                   <button
                     onClick={() => setClassCategoryFilter('JS')}
-                    className={`px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 border transition ${
+                    className={`px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition ${
                       classCategoryFilter === 'JS' ? theme.primaryBtn : theme.secondaryBtn
                     }`}
                   >
@@ -893,7 +986,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   </button>
                   <button
                     onClick={() => setClassCategoryFilter('SS')}
-                    className={`px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 border transition ${
+                    className={`px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition ${
                       classCategoryFilter === 'SS' ? theme.primaryBtn : theme.secondaryBtn
                     }`}
                   >
@@ -906,20 +999,20 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 <span className={`font-medium ${theme.textMuted}`}>Quick select:</span>
                 <button
                   onClick={handleSelectAllJunior}
-                  className={`px-2.5 py-1 rounded-lg font-semibold transition ${theme.secondaryBtn}`}
+                  className={`px-2.5 py-1 rounded-xl font-semibold transition ${theme.secondaryBtn}`}
                 >
                   + All Junior
                 </button>
                 <button
                   onClick={handleSelectAllSenior}
-                  className={`px-2.5 py-1 rounded-lg font-semibold transition ${theme.secondaryBtn}`}
+                  className={`px-2.5 py-1 rounded-xl font-semibold transition ${theme.secondaryBtn}`}
                 >
                   + All Senior
                 </button>
                 {tempSelectedClasses.length > 0 && (
                   <button
                     onClick={handleClearAllClasses}
-                    className={`px-2.5 py-1 rounded-lg border font-semibold transition ${
+                    className={`px-2.5 py-1 rounded-xl border font-semibold transition ${
                       theme.isDark
                         ? 'bg-rose-500/20 border-rose-400/35 text-rose-200 hover:bg-rose-500/30'
                         : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
@@ -939,7 +1032,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     <button
                       key={c.id}
                       onClick={() => toggleClassSelection(c.id)}
-                      className={`min-h-[44px] p-2.5 rounded-lg border text-xs sm:text-sm font-bold transition flex items-center justify-center gap-1.5 select-none ${
+                      className={`min-h-[44px] p-2.5 rounded-xl border text-xs sm:text-sm font-bold transition flex items-center justify-center gap-1.5 select-none ${
                         isSelected ? theme.primaryBtn : theme.subjectUnselectedCard
                       }`}
                     >
@@ -954,11 +1047,11 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               )}
             </div>
 
-            <div className={`p-3 sm:p-4 backdrop-blur-md border-t ${theme.isDark ? 'bg-black/25 border-white/10' : 'bg-white/75 border-blue-100/80'} flex items-center justify-between gap-3 shrink-0`}>
+            <div className={`p-3 sm:p-4 border-t ${theme.isDark ? 'bg-black/25 border-white/10' : 'bg-slate-50/80 border-slate-200'} flex items-center justify-between gap-3 shrink-0`}>
               {mode === 'ONBOARDING' ? (
                 <button
                   onClick={() => setOnboardingStep(0)}
-                  className={`px-4 py-2.5 rounded-lg font-semibold text-xs sm:text-sm transition flex items-center gap-1.5 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                  className={`px-4 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition flex items-center gap-1.5 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
                 >
                   <ArrowLeft size={16} />
                   <span>Intro</span>
@@ -966,7 +1059,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               ) : (
                 <button
                   onClick={() => setShowPortfolioModal(false)}
-                  className={`px-4 py-2.5 rounded-lg font-semibold text-xs sm:text-sm transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                  className={`px-4 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
                 >
                   Cancel
                 </button>
@@ -978,7 +1071,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   setOnboardingSearch('');
                 }}
                 disabled={tempSelectedClasses.length === 0}
-                className={`px-5 py-2.5 sm:px-6 rounded-lg font-bold text-xs sm:text-sm transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
+                className={`px-5 py-2.5 sm:px-6 rounded-xl font-bold text-xs sm:text-sm transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
               >
                 <span>Assign Subjects ({tempSelectedClasses.length})</span>
                 <ChevronRight size={17} />
@@ -989,7 +1082,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
 
         {activeStep === 2 && (
           <div className="flex-1 flex flex-col min-h-0">
-            <div className={`p-4 sm:p-6 pb-3 ${theme.cardHeader} backdrop-blur-md shrink-0`}>
+            <div className={`p-4 sm:p-6 pb-3 ${theme.cardHeader} shrink-0`}>
               <div className="flex items-center justify-between gap-2 mb-2">
                 <div>
                   <div className={`text-[11px] font-bold uppercase tracking-wider mb-0.5 font-mono-num ${theme.textAccent}`}>
@@ -1019,7 +1112,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                         setCurrentOnboardingClassIndex(idx);
                         setOnboardingSearch('');
                       }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition flex items-center gap-1.5 border ${
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition flex items-center gap-1.5 border ${
                         isCurrent
                           ? theme.primaryBtn
                           : count > 0
@@ -1044,19 +1137,19 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     placeholder={`Search subjects for ${currentClass?.name}...`}
                     value={onboardingSearch}
                     onChange={e => setOnboardingSearch(e.target.value)}
-                    className={`w-full pl-9 pr-3 py-2 rounded-lg text-xs font-semibold outline-none ${theme.input}`}
+                    className={`w-full pl-9 pr-3 py-2 rounded-xl text-xs font-semibold outline-none ${theme.input}`}
                   />
                 </div>
                 <div className="flex items-center gap-2">
                   <button
                     onClick={handleSelectAllSubjectsForCurrentClass}
-                    className={`px-3 py-2 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition ${theme.secondaryBtn}`}
+                    className={`px-3 py-2 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 transition ${theme.secondaryBtn}`}
                   >
                     Select All Eligible
                   </button>
                   <button
                     onClick={handleClearSubjectsForCurrentClass}
-                    className={`px-3 py-2 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition ${theme.secondaryBtn}`}
+                    className={`px-3 py-2 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 transition ${theme.secondaryBtn}`}
                   >
                     Clear
                   </button>
@@ -1082,7 +1175,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       key={s.id}
                       onClick={() => !isTaken && toggleSubjectForClass(currentClass.id, s.id)}
                       disabled={isTaken}
-                      className={`p-3 rounded-lg border text-left transition flex items-start gap-3 select-none ${
+                      className={`p-3 rounded-xl border text-left transition flex items-start gap-3 select-none ${
                         isTaken
                           ? theme.isDark
                             ? 'bg-white/5 border-white/10 opacity-50 cursor-not-allowed text-slate-400'
@@ -1124,14 +1217,14 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               )}
             </div>
 
-            <div className={`p-3 sm:p-4 backdrop-blur-md border-t ${theme.isDark ? 'bg-black/25 border-white/10' : 'bg-white/75 border-blue-100/80'} flex items-center justify-between gap-3 shrink-0`}>
+            <div className={`p-3 sm:p-4 border-t ${theme.isDark ? 'bg-black/25 border-white/10' : 'bg-slate-50/80 border-slate-200'} flex items-center justify-between gap-3 shrink-0`}>
               {currentOnboardingClassIndex > 0 ? (
                 <button
                   onClick={() => {
                     setCurrentOnboardingClassIndex(prev => prev - 1);
                     setOnboardingSearch('');
                   }}
-                  className={`px-4 py-2.5 rounded-lg font-semibold text-xs sm:text-sm transition flex items-center gap-1.5 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                  className={`px-4 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition flex items-center gap-1.5 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
                 >
                   <ArrowLeft size={16} />
                   <span>Previous Class</span>
@@ -1139,7 +1232,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               ) : (
                 <button
                   onClick={() => setOnboardingStep(1)}
-                  className={`px-4 py-2.5 rounded-lg font-semibold text-xs sm:text-sm transition flex items-center gap-1.5 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                  className={`px-4 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition flex items-center gap-1.5 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
                 >
                   <ArrowLeft size={16} />
                   <span>Back to Classes</span>
@@ -1152,7 +1245,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     setCurrentOnboardingClassIndex(prev => prev + 1);
                     setOnboardingSearch('');
                   }}
-                  className={`px-5 py-2.5 rounded-lg font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
+                  className={`px-5 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
                 >
                   <span>
                     Next: {catalogClasses.find(c => c.id === tempSelectedClasses[currentOnboardingClassIndex + 1])?.name || 'Class'}
@@ -1162,7 +1255,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               ) : (
                 <button
                   onClick={mode === 'ONBOARDING' ? finishOnboarding : savePortfolioChanges}
-                  className={`px-5 py-2.5 rounded-lg font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
+                  className={`px-5 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
                 >
                   <CheckCircle size={17} />
                   <span>{mode === 'ONBOARDING' ? 'Save & Open Home' : 'Save Changes'}</span>
@@ -1177,12 +1270,18 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
 
   if (!teacher.isCompleted) {
     return (
-      <div className={`fixed inset-0 z-50 ${theme.appShell} backdrop-blur-xl flex items-center justify-center p-0 sm:p-4 md:p-6 overflow-hidden font-teacher-ui`}>
-        <div className={`w-full h-[100dvh] sm:h-auto sm:max-h-[92dvh] sm:max-w-4xl ${theme.onboardingContainer} sm:rounded-xl overflow-hidden flex flex-col md:flex-row`}>
+      <div className={`fixed inset-0 z-50 ${theme.appShell} flex items-center justify-center p-0 sm:p-4 md:p-6 overflow-hidden font-teacher-ui`}>
+        <ThemeToggle
+          isDarkOverride={theme.isDark}
+          onToggleOverride={handleQuickDarkToggle}
+          compact
+          className="fixed top-3 right-3 sm:top-4 sm:right-4 z-[60] shadow-lg"
+        />
+        <div className={`w-full h-[100dvh] sm:h-auto sm:max-h-[92dvh] sm:max-w-4xl ${theme.onboardingContainer} sm:rounded-3xl overflow-hidden flex flex-col md:flex-row`}>
           <aside className={`hidden md:flex md:w-64 ${theme.onboardingSidebar} p-6 flex-col justify-between shrink-0`}>
             <div>
               <div className="flex items-center gap-3 mb-6">
-                <div className={`w-9 h-9 ${theme.brandBadge} rounded-lg flex items-center justify-center`}>
+                <div className={`w-9 h-9 ${theme.brandBadge} rounded-xl flex items-center justify-center`}>
                   <GraduationCap size={19} />
                 </div>
                 <div>
@@ -1199,7 +1298,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 ].map(item => (
                   <div
                     key={item.id}
-                    className={`p-3 rounded-lg border text-xs flex items-center justify-between ${
+                    className={`p-3 rounded-xl border text-xs flex items-center justify-between ${
                       onboardingStep === item.id
                         ? theme.softInset + ` ${theme.textPrimary} font-bold shadow-sm`
                         : onboardingStep > item.id
@@ -1211,7 +1310,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   >
                     <div className="flex items-center gap-2.5">
                       <span
-                        className={`w-5 h-5 rounded-md flex items-center justify-center text-[10px] font-bold font-mono-num ${
+                        className={`w-5 h-5 rounded-lg flex items-center justify-center text-[10px] font-bold font-mono-num ${
                           onboardingStep > item.id
                             ? 'bg-emerald-600 text-white'
                             : onboardingStep === item.id
@@ -1232,7 +1331,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
             </div>
 
             <div className={`pt-4 ${theme.sidebarDivider} flex items-center gap-3`}>
-              <div className={`w-8 h-8 rounded-lg ${theme.brandBadge} flex items-center justify-center font-bold text-xs`}>
+              <div className={`w-8 h-8 rounded-xl ${theme.brandBadge} flex items-center justify-center font-bold text-xs`}>
                 {teacher.name.charAt(0)}
               </div>
               <div className="min-w-0 flex-1">
@@ -1245,7 +1344,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
           <div className={`md:hidden ${theme.header} px-4 py-3 shrink-0 flex flex-col gap-2`}>
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <div className={`w-7 h-7 ${theme.brandBadge} rounded-lg flex items-center justify-center`}>
+                <div className={`w-7 h-7 ${theme.brandBadge} rounded-xl flex items-center justify-center`}>
                   <GraduationCap size={14} />
                 </div>
                 <span className={`font-bold text-sm ${theme.textPrimary}`}>Teacher Setup</span>
@@ -1254,9 +1353,9 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 Step {onboardingStep + 1} of 3
               </span>
             </div>
-            <div className="grid grid-cols-3 gap-1.5 h-1 w-full">
+            <div className="grid grid-cols-3 gap-1.5 h-1.5 w-full">
               {[0, 1, 2].map(idx => (
-                <div key={idx} className={`rounded-sm ${onboardingStep >= idx ? 'bg-violet-500' : theme.isDark ? 'bg-white/15' : 'bg-blue-100'}`} />
+                <div key={idx} className={`rounded-full transition-colors ${onboardingStep >= idx ? 'bg-indigo-500' : theme.isDark ? 'bg-white/15' : 'bg-blue-100'}`} />
               ))}
             </div>
           </div>
@@ -1327,7 +1426,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
           setStep(id);
           setIsMobileMenuOpen(false);
         }}
-        className={`w-full min-h-[42px] flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-semibold transition-all whitespace-nowrap shrink-0 ${
+        className={`w-full min-h-[42px] flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-all whitespace-nowrap shrink-0 ${
           isActive ? theme.navActive : theme.navInactive
         }`}
       >
@@ -1335,7 +1434,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
         <span className="flex-1 text-left truncate">{label}</span>
         {badge !== undefined && badge > 0 && (
           <span
-            className={`px-1.5 py-0.5 rounded-md text-[11px] font-bold font-mono-num ${
+            className={`px-1.5 py-0.5 rounded-lg text-[11px] font-bold font-mono-num ${
               isActive ? theme.navBadgeActive : theme.navBadgeInactive
             }`}
           >
@@ -1347,20 +1446,12 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
   };
 
   return (
-    <div className={`relative flex h-screen ${theme.appShell} font-teacher-ui overflow-hidden transition-colors duration-300`}>
-      {/* Ambient Gradient Light Blooms for Genuine Frosted Glass Refraction */}
-      <div className="pointer-events-none select-none fixed inset-0 overflow-hidden z-0" aria-hidden="true">
-        <div className={`absolute -top-32 -left-24 w-[34rem] h-[34rem] rounded-full ${theme.orb1} blur-3xl opacity-90 transition-colors duration-500`} />
-        <div className={`absolute -top-20 right-[-6rem] w-[38rem] h-[38rem] rounded-full ${theme.orb2} blur-3xl opacity-85 transition-colors duration-500`} />
-        <div className={`absolute top-[38%] left-[32%] w-[30rem] h-[30rem] rounded-full ${theme.orb3} blur-3xl opacity-80 transition-colors duration-500`} />
-        <div className={`absolute -bottom-32 right-[12%] w-[36rem] h-[36rem] rounded-full ${theme.orb4} blur-3xl opacity-85 transition-colors duration-500`} />
-      </div>
-
+    <div className={`relative flex h-screen ${theme.appShell} font-teacher-ui overflow-hidden transition-colors duration-200`}>
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} isDark={theme.isDark} />}
 
       {isMobileMenuOpen && (
         <div
-          className="fixed inset-0 bg-black/50 z-40 md:hidden backdrop-blur-sm"
+          className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-40 md:hidden"
           onClick={() => setIsMobileMenuOpen(false)}
         />
       )}
@@ -1373,7 +1464,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       >
         <div className={`p-5 ${theme.sidebarHeader} flex items-center justify-between gap-2`}>
           <div className="flex items-center gap-3 min-w-0">
-            <div className={`w-9 h-9 ${theme.brandBadge} rounded-lg flex items-center justify-center shrink-0`}>
+            <div className={`w-9 h-9 ${theme.brandBadge} rounded-xl flex items-center justify-center shrink-0`}>
               <GraduationCap size={19} />
             </div>
             <div className="min-w-0">
@@ -1384,7 +1475,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
           <button
             onClick={() => setIsMobileMenuOpen(false)}
             aria-label="Close menu"
-            className={`md:hidden p-2 rounded-lg ${theme.iconBtn}`}
+            className={`md:hidden p-2 rounded-xl ${theme.iconBtn}`}
           >
             <X size={18} />
           </button>
@@ -1406,7 +1497,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 setShowAboutModal(true);
                 setIsMobileMenuOpen(false);
               }}
-              className={`w-full min-h-[42px] flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-semibold transition-all whitespace-nowrap shrink-0 ${theme.navInactive}`}
+              className={`w-full min-h-[42px] flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-all whitespace-nowrap shrink-0 ${theme.navInactive}`}
             >
               <Info size={17} className={`shrink-0 ${theme.navIconInactive}`} />
               <span>About Pentric</span>
@@ -1420,12 +1511,12 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               setStep(4);
               setIsMobileMenuOpen(false);
             }}
-            className={`w-full flex items-center gap-3 p-2.5 rounded-lg transition text-left ${theme.profileMiniCard}`}
+            className={`w-full flex items-center gap-3 p-2.5 rounded-xl transition text-left ${theme.profileMiniCard}`}
           >
             {teacher.profilePicture ? (
-              <img src={teacher.profilePicture} alt={teacher.name} className="w-9 h-9 rounded-lg object-cover shrink-0 border border-white/20" />
+              <img src={teacher.profilePicture} alt={teacher.name} className="w-9 h-9 rounded-xl object-cover shrink-0 border border-white/20" />
             ) : (
-              <div className={`w-9 h-9 rounded-lg ${theme.profileMiniAvatar} flex items-center justify-center font-bold text-sm shrink-0`}>
+              <div className={`w-9 h-9 rounded-xl ${theme.profileMiniAvatar} flex items-center justify-center font-bold text-sm shrink-0`}>
                 {teacher.name.charAt(0)}
               </div>
             )}
@@ -1439,7 +1530,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
           </button>
           <button
             onClick={onLogout}
-            className={`flex items-center justify-center gap-2 w-full min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 ${theme.logoutBtn}`}
+            className={`flex items-center justify-center gap-2 w-full min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold transition whitespace-nowrap shrink-0 ${theme.logoutBtn}`}
           >
             <LogOut size={15} className="shrink-0" />
             <span>Sign Out</span>
@@ -1454,7 +1545,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
             <button
               onClick={() => setIsMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className={`md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg transition shrink-0 ${theme.iconBtn}`}
+              className={`md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl transition shrink-0 ${theme.iconBtn}`}
             >
               <Menu size={20} />
             </button>
@@ -1462,7 +1553,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               <button
                 onClick={() => setStep(0)}
                 aria-label="Back to Home"
-                className={`min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg transition shrink-0 ${theme.iconBtn}`}
+                className={`min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl transition shrink-0 ${theme.iconBtn}`}
                 title="Back to Home"
               >
                 <ArrowLeft size={16} />
@@ -1506,16 +1597,16 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 onClick={() => setShowThemePopover(prev => !prev)}
                 aria-label="Choose color theme"
                 aria-expanded={showThemePopover}
-                className={`inline-flex items-center gap-2 px-3 min-h-[38px] rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                className={`inline-flex items-center gap-2 px-3 min-h-[38px] rounded-xl text-xs font-semibold transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
               >
-                <span className={`w-3.5 h-3.5 rounded-md bg-gradient-to-br ${theme.swatchGradient} border border-white/40 shrink-0`} />
+                <span className={`w-3.5 h-3.5 rounded-md ${theme.swatchBg} border border-white/40 shrink-0`} />
                 <Palette size={14} className="sm:hidden shrink-0" />
                 <span className="hidden sm:inline">{theme.name}</span>
               </button>
 
               {showThemePopover && (
                 <div
-                  className={`absolute right-0 mt-2 w-72 ${theme.modalPanel} p-3 z-[80] animate-in fade-in slide-in-from-top-2 duration-150`}
+                  className={`absolute right-0 mt-2 w-72 ${theme.modalPanel} rounded-2xl p-3 z-[80] animate-in fade-in slide-in-from-top-2 duration-150`}
                 >
                   <div className="flex items-center justify-between px-1 pb-2.5 mb-2 border-b border-current/10">
                     <div>
@@ -1532,7 +1623,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                           key={tOpt.id}
                           type="button"
                           onClick={() => handleSelectTheme(tOpt.id)}
-                          className={`w-full flex items-center gap-3 p-2.5 rounded-lg border text-left transition ${
+                          className={`w-full flex items-center gap-3 p-2.5 rounded-xl border text-left transition ${
                             isCurrent
                               ? theme.primaryBtn
                               : theme.isDark
@@ -1541,7 +1632,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                           }`}
                         >
                           <div
-                            className={`w-8 h-8 rounded-lg bg-gradient-to-br ${tOpt.swatchGradient} border border-white/40 shrink-0 shadow-sm`}
+                            className={`w-8 h-8 rounded-xl ${tOpt.swatchBg} border border-white/40 shrink-0`}
                           />
                           <div className="min-w-0 flex-1">
                             <div className={`text-xs font-bold truncate ${isCurrent ? 'text-white' : theme.textPrimary}`}>
@@ -1563,7 +1654,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
             {step !== 1 && (
               <button
                 onClick={() => setStep(1)}
-                className={`hidden sm:inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                className={`hidden sm:inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-xl text-xs font-semibold transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
               >
                 <Calendar size={14} className={theme.textAccent} />
                 <span>My Timetable</span>
@@ -1573,15 +1664,20 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
             <button
               onClick={() => setStep(6)}
               aria-label="Open messages and notifications"
-              className={`relative min-w-[40px] min-h-[40px] rounded-lg flex items-center justify-center transition shrink-0 ${theme.iconBtn}`}
+              className={`relative min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center transition shrink-0 ${theme.iconBtn}`}
             >
               <Bell size={18} />
               {unreadCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-gradient-to-r from-rose-600 to-rose-500 text-white text-[10px] font-bold font-mono-num rounded-md flex items-center justify-center shadow-sm">
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-rose-600 text-white text-[10px] font-bold font-mono-num rounded-full flex items-center justify-center">
                   {unreadCount}
                 </span>
               )}
             </button>
+
+            <ThemeToggle
+              isDarkOverride={theme.isDark}
+              onToggleOverride={handleQuickDarkToggle}
+            />
           </div>
         </header>
 
@@ -1589,22 +1685,18 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
           {/* --- HOME TAB --- */}
           {step === 0 && (
             <div className="max-w-7xl mx-auto space-y-6 animate-in fade-in duration-300">
-              {/* Luminous Frosted Glass Hero Card */}
+              {/* Hero Card */}
               <section className={`relative overflow-hidden ${theme.heroCard} p-5 sm:p-7`}>
-                <div
-                  className={`pointer-events-none absolute -top-16 -right-12 w-72 h-72 rounded-full ${theme.heroGlow} blur-2xl`}
-                  aria-hidden="true"
-                />
                 <div className="relative flex flex-col lg:flex-row lg:items-center justify-between gap-5">
                   <div className="flex items-start gap-4 max-w-2xl">
-                    <div className={`hidden sm:flex w-12 h-12 rounded-lg ${theme.accentBadge} items-center justify-center shrink-0 mt-0.5`}>
+                    <div className={`hidden sm:flex w-12 h-12 rounded-2xl ${theme.accentBadge} items-center justify-center shrink-0 mt-0.5`}>
                       <BookOpen size={22} />
                     </div>
                     <div className="space-y-1.5">
                       <div className={`text-xs font-semibold ${theme.textAccent}`}>
                         {dateLabel} · {currentSchool.name}
                       </div>
-                      <h1 className={`text-2xl sm:text-3xl font-extrabold tracking-tight ${theme.textPrimary}`}>
+                      <h1 className={`text-2xl sm:text-3xl font-extrabold tracking-tight text-balance ${theme.textPrimary}`}>
                         {greeting}, {teacher.name.split(' ')[0]}
                       </h1>
                       <p className={`text-sm leading-relaxed ${theme.textSecondary}`}>
@@ -1629,21 +1721,21 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                     <button
                       onClick={() => setStep(1)}
-                      className={`min-h-[42px] px-4 py-2.5 rounded-lg font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
+                      className={`min-h-[42px] px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
                     >
                       <Calendar size={16} />
                       <span>Open My Timetable</span>
                     </button>
                     <button
                       onClick={openPortfolioEditor}
-                      className={`min-h-[42px] px-4 py-2.5 rounded-lg font-semibold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                      className={`min-h-[42px] px-4 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
                     >
                       <Pencil size={15} className={theme.textAccent} />
                       <span>Edit My Subjects</span>
                     </button>
                     <button
                       onClick={() => setStep(2)}
-                      className={`min-h-[42px] px-4 py-2.5 rounded-lg font-semibold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                      className={`min-h-[42px] px-4 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
                     >
                       <MessageCircle size={15} className={theme.textAccent} />
                       <span>Staff Room</span>
@@ -1657,7 +1749,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 <div className={`${theme.glassCard} p-4 sm:p-5`}>
                   <div className={`flex items-center justify-between text-xs font-semibold ${theme.textAccent} mb-2`}>
                     <span>Subjects You Teach</span>
-                    <div className={`w-7 h-7 rounded-lg ${theme.accentBadge} flex items-center justify-center`}>
+                    <div className={`w-7 h-7 rounded-xl ${theme.accentBadge} flex items-center justify-center`}>
                       <BookOpen size={14} />
                     </div>
                   </div>
@@ -1672,7 +1764,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 <div className={`${theme.glassCard} p-4 sm:p-5`}>
                   <div className={`flex items-center justify-between text-xs font-semibold ${theme.textAccent} mb-2`}>
                     <span>Classes You Teach</span>
-                    <div className={`w-7 h-7 rounded-lg ${theme.accentBadge} flex items-center justify-center`}>
+                    <div className={`w-7 h-7 rounded-xl ${theme.accentBadge} flex items-center justify-center`}>
                       <Users size={14} />
                     </div>
                   </div>
@@ -1687,7 +1779,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 <div className={`${theme.glassCard} p-4 sm:p-5`}>
                   <div className={`flex items-center justify-between text-xs font-semibold ${theme.textAccent} mb-2`}>
                     <span>Periods This Week</span>
-                    <div className={`w-7 h-7 rounded-lg ${theme.accentBadge} flex items-center justify-center`}>
+                    <div className={`w-7 h-7 rounded-xl ${theme.accentBadge} flex items-center justify-center`}>
                       <Clock size={14} />
                     </div>
                   </div>
@@ -1706,7 +1798,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 >
                   <div className={`flex items-center justify-between text-xs font-semibold ${theme.textAccent} mb-2`}>
                     <span>Messages & Requests</span>
-                    <div className={`w-7 h-7 rounded-lg ${theme.accentBadge} flex items-center justify-center`}>
+                    <div className={`w-7 h-7 rounded-xl ${theme.accentBadge} flex items-center justify-center`}>
                       <Inbox size={14} />
                     </div>
                   </div>
@@ -1736,7 +1828,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     </div>
                     <button
                       onClick={openPortfolioEditor}
-                      className={`min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                      className={`min-h-[38px] px-3.5 py-2 rounded-xl text-xs font-semibold transition flex items-center gap-1.5 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
                     >
                       <Pencil size={14} className={theme.textAccent} />
                       <span>Edit Subjects</span>
@@ -1745,7 +1837,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
 
                   {resolvedSubjects.length === 0 ? (
                     <div className="p-8 sm:p-10 text-center">
-                      <div className={`w-12 h-12 rounded-lg ${theme.accentBadge} flex items-center justify-center mx-auto mb-3`}>
+                      <div className={`w-12 h-12 rounded-2xl ${theme.accentBadge} flex items-center justify-center mx-auto mb-3`}>
                         <BookOpen size={22} />
                       </div>
                       <h3 className={`text-sm font-bold mb-1 ${theme.textPrimary}`}>No subjects added yet</h3>
@@ -1754,7 +1846,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       </p>
                       <button
                         onClick={openPortfolioEditor}
-                        className={`min-h-[40px] px-5 py-2.5 rounded-lg text-xs font-bold transition inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
+                        className={`min-h-[40px] px-5 py-2.5 rounded-xl text-xs font-bold transition inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
                       >
                         <BookOpen size={15} />
                         <span>Add Your Subjects</span>
@@ -1770,7 +1862,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                           }`}
                         >
                           <div className="flex items-start gap-3.5 min-w-0">
-                            <div className={`w-11 h-11 rounded-lg ${theme.accentBadge} font-mono-num text-xs font-bold flex items-center justify-center shrink-0`}>
+                            <div className={`w-11 h-11 rounded-xl ${theme.accentBadge} font-mono-num text-xs font-bold flex items-center justify-center shrink-0`}>
                               {sub.code.slice(0, 4)}
                             </div>
                             <div className="min-w-0">
@@ -1807,7 +1899,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                             </div>
                             <button
                               onClick={() => setStep(1)}
-                              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${theme.secondaryBtn}`}
+                              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition whitespace-nowrap ${theme.secondaryBtn}`}
                             >
                               View Timetable
                             </button>
@@ -1836,7 +1928,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       </div>
                       <button
                         onClick={() => setStep(1)}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition ${theme.secondaryBtn}`}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition ${theme.secondaryBtn}`}
                       >
                         Full Timetable
                       </button>
@@ -1851,7 +1943,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                         </p>
                         <button
                           onClick={() => setStep(5)}
-                          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition ${theme.secondaryBtn}`}
+                          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition ${theme.secondaryBtn}`}
                         >
                           Browse School Timetable
                         </button>
@@ -1866,7 +1958,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                             }`}
                           >
                             <div className="flex items-center gap-3 min-w-0">
-                              <div className={`w-14 py-1 px-1.5 rounded-lg ${theme.softInset} text-center shrink-0`}>
+                              <div className={`w-14 py-1 px-1.5 rounded-xl ${theme.softInset} text-center shrink-0`}>
                                 <div className={`text-xs font-bold font-mono-num ${theme.textAccent}`}>{item.periodLabel}</div>
                                 <div className={`text-[10px] font-mono-num ${theme.textMuted}`}>
                                   {item.timeRange.split('–')[0]?.trim()}
@@ -1893,7 +1985,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                                   link: item.lessonLink || '',
                                 })
                               }
-                              className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                              className={`px-3 py-1.5 rounded-xl border text-xs font-semibold transition flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                                 item.hasLessonNote ? theme.primaryBtn : theme.secondaryBtn
                               }`}
                             >
@@ -1932,12 +2024,12 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                         const count = scheduleSummary.dailyBreakdown[idx] || 0;
                         const pct = Math.round((count / maxDailyLoad) * 100);
                         return (
-                          <div key={day} className={`${theme.softInset} rounded-lg p-2.5 text-center shadow-xs`}>
+                          <div key={day} className={`${theme.softInset} rounded-xl p-2.5 text-center shadow-xs`}>
                             <div className={`text-[11px] font-semibold uppercase ${theme.textAccent}`}>{day.slice(0, 3)}</div>
                             <div className="h-12 flex items-end justify-center my-2">
-                              <div className={`w-3 ${theme.barTrack} rounded-sm h-full flex items-end overflow-hidden`}>
+                              <div className={`w-3 ${theme.barTrack} rounded-full h-full flex items-end overflow-hidden`}>
                                 <div
-                                  className={`w-full ${theme.barFill} rounded-sm transition-all`}
+                                  className={`w-full ${theme.barFill} rounded-full transition-all`}
                                   style={{ height: `${Math.max(count > 0 ? 18 : 0, pct)}%` }}
                                 />
                               </div>
@@ -1972,7 +2064,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   <span className={`text-xs font-semibold block mb-2.5 ${theme.textAccent}`}>Lessons Per Day</span>
                   <div className="grid grid-cols-5 gap-2 text-center">
                     {DAYS.map((day, idx) => (
-                      <div key={day} className={`${theme.softInset} p-2 rounded-lg`}>
+                      <div key={day} className={`${theme.softInset} p-2 rounded-xl`}>
                         <span className={`text-[10px] font-bold block uppercase ${theme.textAccent}`}>{day.substring(0, 3)}</span>
                         <span className={`text-sm font-bold font-mono-num ${theme.textPrimary}`}>
                           {scheduleSummary.dailyBreakdown[idx] || 0} p
@@ -1985,12 +2077,12 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 <div className={`${theme.glassCard} p-5 flex flex-col justify-between`}>
                   <span className={`text-xs font-semibold block mb-1 ${theme.textAccent}`}>Weekly Pace</span>
                   {scheduleSummary.fatigueWarning ? (
-                    <div className={`p-2.5 rounded-lg text-xs font-semibold flex items-center gap-2 ${statusPendingCls}`}>
+                    <div className={`p-2.5 rounded-xl text-xs font-semibold flex items-center gap-2 ${statusPendingCls}`}>
                       <AlertTriangle size={16} className="shrink-0" />
                       <span>5+ classes in a row detected</span>
                     </div>
                   ) : (
-                    <div className={`p-2.5 rounded-lg text-xs font-semibold flex items-center gap-2 ${statusApprovedCls}`}>
+                    <div className={`p-2.5 rounded-xl text-xs font-semibold flex items-center gap-2 ${statusApprovedCls}`}>
                       <CheckCircle size={16} className="shrink-0" />
                       <span>Comfortable spacing</span>
                     </div>
@@ -2009,14 +2101,14 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                     <button
                       onClick={() => setShowCalendarModal(true)}
-                      className={`min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 font-semibold text-xs rounded-lg transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                      className={`min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 font-semibold text-xs rounded-xl transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
                     >
                       <Calendar size={15} className={theme.textAccent} />
                       <span>Calendar Feed</span>
                     </button>
                     <button
                       onClick={() => setShowAbsenceModal(true)}
-                      className={`min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 font-semibold text-xs rounded-lg border transition whitespace-nowrap shrink-0 ${statusRejectedCls}`}
+                      className={`min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 font-semibold text-xs rounded-xl border transition whitespace-nowrap shrink-0 ${statusRejectedCls}`}
                     >
                       <CalendarX size={15} />
                       <span>Request Time Off</span>
@@ -2032,11 +2124,12 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     teachers={allTeachers}
                     rooms={rooms}
                     subjects={configuredSubjects}
+                    settings={settings}
                     onCellClick={handleCellClickForNote}
                     themeVariant={theme.timetableVariant}
                   />
                 ) : (
-                  <div className={`text-center py-16 text-sm border border-dashed rounded-xl ${theme.softInset} ${theme.textMuted}`}>
+                  <div className={`text-center py-16 text-sm border border-dashed rounded-2xl ${theme.softInset} ${theme.textMuted}`}>
                     Your timetable has not been published by Administration yet.
                   </div>
                 )}
@@ -2055,7 +2148,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                           <span className={`ml-2 ${theme.textSecondary}`}>{a.reason}</span>
                         </div>
                         <span
-                          className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                          className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold ${
                             a.status === 'APPROVED'
                               ? statusApprovedCls
                               : a.status === 'REJECTED'
@@ -2086,7 +2179,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       Tap a colleague’s lesson slot to propose a friendly period swap.
                     </p>
                   </div>
-                  <div className={`flex items-center gap-2.5 ${theme.softInset} px-3.5 py-2 rounded-lg shadow-xs w-fit`}>
+                  <div className={`flex items-center gap-2.5 ${theme.softInset} px-3.5 py-2 rounded-xl shadow-xs w-fit`}>
                     <Filter size={16} className={`${theme.textAccent} shrink-0`} />
                     <label htmlFor="master-class-select" className={`text-xs font-semibold ${theme.textSecondary}`}>
                       Class:
@@ -2114,6 +2207,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     teachers={allTeachers}
                     rooms={rooms}
                     subjects={configuredSubjects}
+                    settings={settings}
                     themeVariant={theme.timetableVariant}
                     onCellClick={(d, p) => {
                       const cell = grid?.[viewClassId]?.[d]?.[p];
@@ -2130,7 +2224,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     }}
                   />
                 ) : (
-                  <div className={`text-center py-16 text-sm border border-dashed rounded-xl ${theme.softInset} ${theme.textMuted}`}>
+                  <div className={`text-center py-16 text-sm border border-dashed rounded-2xl ${theme.softInset} ${theme.textMuted}`}>
                     School timetable has not been published yet.
                   </div>
                 )}
@@ -2150,7 +2244,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   {unreadCount > 0 && (
                     <button
                       onClick={handleMarkAllRead}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
                     >
                       Mark all read
                     </button>
@@ -2159,7 +2253,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     <button
                       key={f}
                       onClick={() => setInboxFilter(f)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 border ${
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition whitespace-nowrap shrink-0 border ${
                         inboxFilter === f ? theme.primaryBtn : theme.secondaryBtn
                       }`}
                     >
@@ -2185,13 +2279,13 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                         if (!n.isRead) handleMarkRead(n.id);
                         setExpandedNotif(isExpanded ? null : n.id);
                       }}
-                      className={`backdrop-blur-md border rounded-xl p-4 cursor-pointer transition ${
+                      className={`border rounded-2xl p-4 cursor-pointer transition ${
                         n.isRead ? theme.readMessageCard : theme.unreadMessageCard
                       }`}
                     >
                       <div className="flex items-start gap-3.5">
                         <div
-                          className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                          className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
                             n.type === 'ALERT'
                               ? statusRejectedCls
                               : n.type === 'SUCCESS'
@@ -2220,7 +2314,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
 
                           {isExpanded && (
                             <div className={`mt-3 pt-3 border-t ${theme.isDark ? 'border-white/10' : 'border-blue-100/80'} space-y-3`}>
-                              <div className={`text-xs sm:text-sm p-3.5 rounded-lg leading-relaxed whitespace-pre-wrap ${theme.softInset} ${theme.textPrimary}`}>
+                              <div className={`text-xs sm:text-sm p-3.5 rounded-xl leading-relaxed whitespace-pre-wrap ${theme.softInset} ${theme.textPrimary}`}>
                                 {n.details || n.message}
                               </div>
                               <div className="flex justify-end">
@@ -2230,7 +2324,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                                     storage.deleteNotification(n.id);
                                     loadData();
                                   }}
-                                  className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1 ${statusRejectedCls}`}
+                                  className={`px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1 ${statusRejectedCls}`}
                                 >
                                   <Trash size={13} />
                                   <span>Delete</span>
@@ -2268,7 +2362,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     <ShieldAlert size={16} className="shrink-0" />
                     <span>{moderationError}</span>
                   </div>
-                  <button onClick={() => setModerationError('')} className="p-1 rounded-lg">
+                  <button onClick={() => setModerationError('')} className="p-1 rounded-xl">
                     <X size={14} />
                   </button>
                 </div>
@@ -2277,7 +2371,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               <div className={`flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 ${theme.chatRoomBg} custom-scrollbar`}>
                 {chatMessages.length === 0 && (
                   <div className={`flex flex-col items-center justify-center h-full py-12 ${theme.textMuted}`}>
-                    <div className={`w-12 h-12 rounded-lg ${theme.accentBadge} flex items-center justify-center mb-3`}>
+                    <div className={`w-12 h-12 rounded-2xl ${theme.accentBadge} flex items-center justify-center mb-3`}>
                       <MessageCircle size={24} />
                     </div>
                     <p className={`font-bold text-sm ${theme.textPrimary}`}>Welcome to the Staff Room</p>
@@ -2295,7 +2389,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   return (
                     <div key={m.id} className={`flex items-end gap-2.5 ${isMe ? 'justify-end' : 'justify-start'}`}>
                       {!isMe && (
-                        <div className={`w-8 h-8 rounded-lg overflow-hidden shrink-0 ${theme.softInset} flex items-center justify-center ${theme.textAccent} font-bold text-xs`}>
+                        <div className={`w-8 h-8 rounded-xl overflow-hidden shrink-0 ${theme.softInset} flex items-center justify-center ${theme.textAccent} font-bold text-xs`}>
                           {avatar ? (
                             <img src={avatar} alt={m.senderName} className="w-full h-full object-cover" />
                           ) : (
@@ -2305,7 +2399,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       )}
 
                       <div
-                        className={`max-w-[85%] sm:max-w-md rounded-xl p-3.5 ${
+                        className={`max-w-[85%] sm:max-w-md rounded-2xl p-3.5 ${
                           isMe ? theme.chatMeBubble : theme.chatOtherBubble
                         }`}
                       >
@@ -2335,7 +2429,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       </div>
 
                       {isMe && (
-                        <div className={`w-8 h-8 rounded-lg overflow-hidden shrink-0 ${theme.accentBadge} flex items-center justify-center font-bold text-xs`}>
+                        <div className={`w-8 h-8 rounded-xl overflow-hidden shrink-0 ${theme.accentBadge} flex items-center justify-center font-bold text-xs`}>
                           {avatar ? (
                             <img src={avatar} alt="You" className="w-full h-full object-cover" />
                           ) : (
@@ -2349,7 +2443,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 <div ref={chatEndRef} />
               </div>
 
-              <form onSubmit={handleChatSend} className={`p-3 sm:p-4 backdrop-blur-md border-t ${theme.isDark ? 'bg-black/25 border-white/10' : 'bg-white/80 border-blue-100/80'} flex items-center gap-2`}>
+              <form onSubmit={handleChatSend} className={`p-3 sm:p-4 border-t ${theme.isDark ? 'bg-black/25 border-white/10' : 'bg-slate-50/80 border-slate-200'} flex items-center gap-2`}>
                 <input
                   type="text"
                   value={chatInput}
@@ -2358,12 +2452,12 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     if (moderationError) setModerationError('');
                   }}
                   placeholder="Write a message to colleagues..."
-                  className={`flex-1 rounded-lg px-4 py-2.5 text-xs sm:text-sm font-medium outline-none ${theme.input}`}
+                  className={`flex-1 rounded-xl px-4 py-2.5 text-xs sm:text-sm font-medium outline-none ${theme.input}`}
                 />
                 <button
                   type="submit"
                   disabled={!chatInput.trim()}
-                  className={`min-h-[42px] px-4 sm:px-5 py-2.5 disabled:opacity-50 disabled:cursor-not-allowed font-bold text-xs sm:text-sm rounded-lg transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
+                  className={`min-h-[42px] px-4 sm:px-5 py-2.5 disabled:opacity-50 disabled:cursor-not-allowed font-bold text-xs sm:text-sm rounded-xl transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
                 >
                   <Send size={15} />
                   <span className="hidden sm:inline">Send</span>
@@ -2381,7 +2475,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   Ask for a timetable change, room adjustment, or special scheduling note.
                 </p>
                 <textarea
-                  className={`w-full p-4 rounded-lg min-h-[140px] outline-none transition resize-none text-sm mb-4 ${theme.input}`}
+                  className={`w-full p-4 rounded-xl min-h-[140px] outline-none transition resize-none text-sm mb-4 ${theme.input}`}
                   placeholder="Write your request (day, period, class, or reason)..."
                   value={msg}
                   onChange={e => setMsg(e.target.value)}
@@ -2390,7 +2484,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   <button
                     onClick={handleRequestSubmit}
                     disabled={!msg.trim()}
-                    className={`min-h-[42px] px-5 py-2.5 disabled:opacity-50 rounded-lg font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
+                    className={`min-h-[42px] px-5 py-2.5 disabled:opacity-50 rounded-xl font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
                   >
                     <Send size={15} />
                     <span>Submit Request</span>
@@ -2412,7 +2506,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                         <div className="min-w-0">
                           <div className="flex items-center gap-2.5 mb-1">
                             <span
-                              className={`text-[11px] font-bold px-2 py-0.5 rounded-md border ${
+                              className={`text-[11px] font-bold px-2.5 py-0.5 rounded-lg border ${
                                 r.status === 'APPROVED'
                                   ? statusApprovedCls
                                   : r.status === 'REJECTED'
@@ -2446,7 +2540,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 <div className="px-5 sm:px-8 pb-6">
                   <div className="flex flex-col sm:flex-row sm:items-end gap-4 -mt-10 mb-6">
                     <div className="relative w-24 h-24 shrink-0">
-                      <div className={`w-24 h-24 rounded-xl border-4 ${theme.profileAvatarBorder} shadow-md overflow-hidden ${theme.softInset} flex items-center justify-center`}>
+                      <div className={`w-24 h-24 rounded-2xl border-4 ${theme.profileAvatarBorder} shadow-md overflow-hidden ${theme.softInset} flex items-center justify-center`}>
                         {profileData.profilePicture ? (
                           <img src={profileData.profilePicture} alt={teacher.name} className="w-full h-full object-cover" />
                         ) : (
@@ -2456,7 +2550,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       <button
                         onClick={() => fileInputRef.current?.click()}
                         aria-label="Upload profile photo"
-                        className={`absolute -bottom-1.5 -right-1.5 p-2 rounded-lg transition ${theme.primaryBtn}`}
+                        className={`absolute -bottom-1.5 -right-1.5 p-2 rounded-xl transition ${theme.primaryBtn}`}
                       >
                         <Camera size={14} />
                       </button>
@@ -2474,7 +2568,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     <div className="space-y-1.5">
                       <label className={`text-xs font-bold uppercase tracking-wider ${theme.textMuted}`}>About Me / Office Hours</label>
                       <textarea
-                        className={`w-full p-3.5 rounded-lg outline-none transition text-sm min-h-[96px] resize-none ${theme.input}`}
+                        className={`w-full p-3.5 rounded-xl outline-none transition text-sm min-h-[96px] resize-none ${theme.input}`}
                         placeholder="Share your teaching focus, subjects, or best time for student questions..."
                         value={profileData.bio}
                         onChange={e => {
@@ -2489,7 +2583,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                         <div className="relative">
                           <Mail className={`absolute left-3.5 top-1/2 -translate-y-1/2 ${theme.textAccent}`} size={16} />
                           <input
-                            className={`w-full pl-10 pr-3.5 py-2.5 rounded-lg outline-none transition text-sm ${theme.input}`}
+                            className={`w-full pl-10 pr-3.5 py-2.5 rounded-xl outline-none transition text-sm ${theme.input}`}
                             placeholder="contact@school.edu"
                             value={profileData.contactEmail}
                             onChange={e => {
@@ -2504,7 +2598,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                         <div className="relative">
                           <Phone className={`absolute left-3.5 top-1/2 -translate-y-1/2 ${theme.textAccent}`} size={16} />
                           <input
-                            className={`w-full pl-10 pr-3.5 py-2.5 rounded-lg outline-none transition text-sm ${theme.input}`}
+                            className={`w-full pl-10 pr-3.5 py-2.5 rounded-xl outline-none transition text-sm ${theme.input}`}
                             placeholder="+234..."
                             value={profileData.contactPhone}
                             onChange={e => {
@@ -2519,7 +2613,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       <div className="flex justify-end pt-2">
                         <button
                           onClick={saveProfile}
-                          className={`min-h-[42px] px-6 py-2.5 rounded-lg font-bold text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
+                          className={`min-h-[42px] px-6 py-2.5 rounded-xl font-bold text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
                         >
                           <Save size={16} />
                           <span>Save Profile</span>
@@ -2536,7 +2630,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   <div>
                     <h3 className={`text-sm font-bold ${theme.textPrimary}`}>Appearance & Color Theme</h3>
                     <p className={`text-xs ${theme.textMuted}`}>
-                      Choose from 7 glassmorphic color themes — remembered automatically across sessions
+                      Choose from 7 clean color themes — remembered automatically across sessions
                     </p>
                   </div>
                   <Palette size={17} className={theme.textAccent} />
@@ -2549,15 +2643,15 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                         key={tOpt.id}
                         type="button"
                         onClick={() => handleSelectTheme(tOpt.id)}
-                        className={`p-3 rounded-lg border text-left transition flex items-center gap-3 ${
+                        className={`p-3 rounded-xl border text-left transition flex items-center gap-3 ${
                           isSelected
                             ? theme.primaryBtn
                             : theme.isDark
                               ? 'bg-white/5 hover:bg-white/10 border-white/15 text-slate-100'
-                              : 'bg-white/80 hover:bg-white border-slate-200 text-slate-800'
+                              : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-800'
                         }`}
                       >
-                        <div className={`w-9 h-9 rounded-lg bg-gradient-to-br ${tOpt.swatchGradient} border border-white/40 shrink-0 shadow-sm`} />
+                        <div className={`w-9 h-9 rounded-xl ${tOpt.swatchBg} border border-white/40 shrink-0`} />
                         <div className="min-w-0 flex-1">
                           <div className={`text-xs font-bold truncate ${isSelected ? 'text-white' : theme.textPrimary}`}>
                             {tOpt.name}
@@ -2582,7 +2676,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   </div>
                   <button
                     onClick={openPortfolioEditor}
-                    className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
+                    className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
                   >
                     <Pencil size={13} className={theme.textAccent} />
                     <span>Edit Subjects & Classes</span>
@@ -2619,7 +2713,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       {/* EDIT SUBJECTS & CLASSES MODAL */}
       {showPortfolioModal && (
         <div className={`fixed inset-0 z-[100] ${theme.modalBackdrop} flex items-center justify-center p-0 sm:p-4 overflow-hidden`}>
-          <div className={`${theme.modalPanel} w-full h-[100dvh] sm:h-[85dvh] sm:max-w-3xl flex flex-col overflow-hidden`}>
+          <div className={`${theme.modalPanel} rounded-none sm:rounded-3xl w-full h-[100dvh] sm:h-[85dvh] sm:max-w-3xl flex flex-col overflow-hidden`}>
             <div className={`px-5 py-4 ${theme.modalHeader} flex items-center justify-between shrink-0`}>
               <div>
                 <h3 className={`text-base font-bold ${theme.textPrimary}`}>Edit Subjects & Classes</h3>
@@ -2628,7 +2722,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               <button
                 onClick={() => setShowPortfolioModal(false)}
                 aria-label="Close editor"
-                className={`p-2 rounded-lg ${theme.iconBtn}`}
+                className={`p-2 rounded-xl ${theme.iconBtn}`}
               >
                 <X size={18} />
               </button>
@@ -2641,13 +2735,13 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       {/* SWAP MODAL */}
       {swapModalData && (
         <div className={`fixed inset-0 z-50 ${theme.modalBackdrop} flex items-center justify-center p-3 sm:p-6 animate-in fade-in`}>
-          <div className={`${theme.modalPanel} p-5 sm:p-6 max-w-md w-full max-h-[92dvh] overflow-y-auto`}>
+          <div className={`${theme.modalPanel} rounded-3xl p-5 sm:p-6 max-w-md w-full max-h-[92dvh] overflow-y-auto`}>
             <div className="flex items-start justify-between gap-2 mb-3">
               <h3 className={`text-lg font-bold ${theme.textPrimary}`}>Propose Period Swap</h3>
               <button
                 onClick={() => setSwapModalData(null)}
                 aria-label="Close swap modal"
-                className={`p-1.5 rounded-lg ${theme.iconBtn}`}
+                className={`p-1.5 rounded-xl ${theme.iconBtn}`}
               >
                 <X size={18} />
               </button>
@@ -2663,7 +2757,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               </span>{' '}
               at{' '}
               <span className={`font-bold font-mono-num ${theme.textPrimary}`}>
-                {DAYS[swapModalData.coords.d]} {PERIODS[swapModalData.coords.p]?.label}
+                {DAYS[swapModalData.coords.d]} {bellPeriods[swapModalData.coords.p]?.label}
               </span>
               .
             </p>
@@ -2672,7 +2766,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 Offer one of your periods
               </label>
               <select
-                className={`w-full p-3 rounded-lg outline-none font-semibold text-xs sm:text-sm ${theme.input}`}
+                className={`w-full p-3 rounded-xl outline-none font-semibold text-xs sm:text-sm ${theme.input}`}
                 value={myOfferSlot}
                 onChange={e => setMyOfferSlot(e.target.value)}
               >
@@ -2687,14 +2781,14 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
             <div className="flex gap-3">
               <button
                 onClick={() => setSwapModalData(null)}
-                className={`flex-1 min-h-[42px] py-2.5 font-semibold rounded-lg transition text-xs sm:text-sm ${theme.secondaryBtn}`}
+                className={`flex-1 min-h-[42px] py-2.5 font-semibold rounded-xl transition text-xs sm:text-sm ${theme.secondaryBtn}`}
               >
                 Cancel
               </button>
               <button
                 onClick={sendAutomatedSwapRequest}
                 disabled={!myOfferSlot}
-                className={`flex-1 min-h-[42px] py-2.5 rounded-lg font-bold disabled:opacity-50 disabled:cursor-not-allowed transition text-xs sm:text-sm ${theme.primaryBtn}`}
+                className={`flex-1 min-h-[42px] py-2.5 rounded-xl font-bold disabled:opacity-50 disabled:cursor-not-allowed transition text-xs sm:text-sm ${theme.primaryBtn}`}
               >
                 Send Swap Request
               </button>
@@ -2706,15 +2800,15 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       {/* ICAL CALENDAR MODAL */}
       {showCalendarModal && teacher && (
         <div className={`fixed inset-0 z-[100] ${theme.modalBackdrop} flex items-center justify-center p-3 sm:p-4 animate-in fade-in`}>
-          <div className={`${theme.modalPanel} p-5 sm:p-6 max-w-md w-full relative max-h-[92dvh] overflow-y-auto`}>
+          <div className={`${theme.modalPanel} rounded-3xl p-5 sm:p-6 max-w-md w-full relative max-h-[92dvh] overflow-y-auto`}>
             <button
               onClick={() => setShowCalendarModal(false)}
               aria-label="Close calendar modal"
-              className={`absolute top-4 right-4 p-2 rounded-lg ${theme.iconBtn}`}
+              className={`absolute top-4 right-4 p-2 rounded-xl ${theme.iconBtn}`}
             >
               <X className="w-4 h-4" />
             </button>
-            <div className={`w-11 h-11 ${theme.accentBadge} rounded-lg flex items-center justify-center mb-4`}>
+            <div className={`w-11 h-11 ${theme.accentBadge} rounded-xl flex items-center justify-center mb-4`}>
               <Calendar className="w-5 h-5" />
             </div>
             <h3 className={`text-lg font-bold mb-1 ${theme.textPrimary}`}>Calendar Sync Feed</h3>
@@ -2726,7 +2820,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               <label className={`text-xs font-bold uppercase tracking-wider block ${theme.textMuted}`}>
                 Personal iCal Feed URL
               </label>
-              <div className={`p-3 ${theme.softInset} rounded-lg text-xs font-mono-num break-all select-all ${theme.textSecondary}`}>
+              <div className={`p-3 ${theme.softInset} rounded-xl text-xs font-mono-num break-all select-all ${theme.textSecondary}`}>
                 {`${window.location.origin}/api/calendar/${teacher.id}/${teacher.calendarToken || 'master'}.ics`}
               </div>
             </div>
@@ -2738,7 +2832,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 setCopiedCalendar(true);
                 setTimeout(() => setCopiedCalendar(false), 2000);
               }}
-              className={`w-full min-h-[42px] py-2.5 font-bold rounded-lg text-xs sm:text-sm transition flex items-center justify-center gap-2 ${theme.primaryBtn}`}
+              className={`w-full min-h-[42px] py-2.5 font-bold rounded-xl text-xs sm:text-sm transition flex items-center justify-center gap-2 ${theme.primaryBtn}`}
             >
               {copiedCalendar ? <Check size={16} /> : <Copy size={16} />}
               <span>{copiedCalendar ? 'Copied Link' : 'Copy Feed Link'}</span>
@@ -2750,15 +2844,15 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       {/* ABSENCE REQUEST MODAL */}
       {showAbsenceModal && (
         <div className={`fixed inset-0 z-[100] ${theme.modalBackdrop} flex items-center justify-center p-3 sm:p-4 animate-in fade-in`}>
-          <div className={`${theme.modalPanel} p-5 sm:p-6 max-w-md w-full relative max-h-[92dvh] overflow-y-auto`}>
+          <div className={`${theme.modalPanel} rounded-3xl p-5 sm:p-6 max-w-md w-full relative max-h-[92dvh] overflow-y-auto`}>
             <button
               onClick={() => setShowAbsenceModal(false)}
               aria-label="Close absence modal"
-              className={`absolute top-4 right-4 p-2 rounded-lg ${theme.iconBtn}`}
+              className={`absolute top-4 right-4 p-2 rounded-xl ${theme.iconBtn}`}
             >
               <X className="w-4 h-4" />
             </button>
-            <div className={`w-11 h-11 border rounded-lg flex items-center justify-center mb-4 ${statusRejectedCls}`}>
+            <div className={`w-11 h-11 border rounded-xl flex items-center justify-center mb-4 ${statusRejectedCls}`}>
               <CalendarX className="w-5 h-5" />
             </div>
             <h3 className={`text-lg font-bold mb-1 ${theme.textPrimary}`}>Request Time Off</h3>
@@ -2774,7 +2868,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     type="date"
                     value={absenceForm.startDate}
                     onChange={e => setAbsenceForm({ ...absenceForm, startDate: e.target.value })}
-                    className={`w-full p-2.5 rounded-lg text-xs font-semibold outline-none ${theme.input}`}
+                    className={`w-full p-2.5 rounded-xl text-xs font-semibold outline-none ${theme.input}`}
                   />
                 </div>
                 <div>
@@ -2783,7 +2877,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     type="date"
                     value={absenceForm.endDate}
                     onChange={e => setAbsenceForm({ ...absenceForm, endDate: e.target.value })}
-                    className={`w-full p-2.5 rounded-lg text-xs font-semibold outline-none ${theme.input}`}
+                    className={`w-full p-2.5 rounded-xl text-xs font-semibold outline-none ${theme.input}`}
                   />
                 </div>
               </div>
@@ -2795,7 +2889,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   placeholder="Medical, workshop, official school duty..."
                   value={absenceForm.reason}
                   onChange={e => setAbsenceForm({ ...absenceForm, reason: e.target.value })}
-                  className={`w-full p-3 rounded-lg text-xs font-medium outline-none resize-none ${theme.input}`}
+                  className={`w-full p-3 rounded-xl text-xs font-medium outline-none resize-none ${theme.input}`}
                 />
               </div>
             </div>
@@ -2803,13 +2897,13 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
             <div className="flex gap-3">
               <button
                 onClick={() => setShowAbsenceModal(false)}
-                className={`flex-1 min-h-[42px] py-2.5 font-semibold rounded-lg text-xs transition ${theme.secondaryBtn}`}
+                className={`flex-1 min-h-[42px] py-2.5 font-semibold rounded-xl text-xs transition ${theme.secondaryBtn}`}
               >
                 Cancel
               </button>
               <button
                 onClick={handleRequestAbsence}
-                className="flex-1 min-h-[42px] py-2.5 bg-gradient-to-r from-rose-600 to-rose-500 text-white font-bold rounded-lg text-xs hover:from-rose-700 hover:to-rose-600 shadow-md shadow-rose-500/20 transition"
+                className="flex-1 min-h-[42px] py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-xs transition cursor-pointer"
               >
                 Submit Request
               </button>
@@ -2821,22 +2915,22 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       {/* LESSON NOTE MODAL */}
       {lessonModal && (
         <div className={`fixed inset-0 z-[100] ${theme.modalBackdrop} flex items-center justify-center p-3 sm:p-4 animate-in fade-in`}>
-          <div className={`${theme.modalPanel} p-5 sm:p-6 max-w-md w-full relative max-h-[92dvh] overflow-y-auto`}>
+          <div className={`${theme.modalPanel} rounded-3xl p-5 sm:p-6 max-w-md w-full relative max-h-[92dvh] overflow-y-auto`}>
             <button
               onClick={() => setLessonModal(null)}
               aria-label="Close lesson note modal"
-              className={`absolute top-4 right-4 p-2 rounded-lg ${theme.iconBtn}`}
+              className={`absolute top-4 right-4 p-2 rounded-xl ${theme.iconBtn}`}
             >
               <X className="w-4 h-4" />
             </button>
-            <div className={`w-11 h-11 ${theme.accentBadge} rounded-lg flex items-center justify-center mb-4`}>
+            <div className={`w-11 h-11 ${theme.accentBadge} rounded-xl flex items-center justify-center mb-4`}>
               <BookOpen className="w-5 h-5" />
             </div>
             <h3 className={`text-lg font-bold mb-1 ${theme.textPrimary}`}>Lesson Note & Materials</h3>
             <p className={`text-xs mb-5 ${theme.textMuted}`}>
               {lessonModal.subjectName ? (
                 <>
-                  {lessonModal.subjectName} · {lessonModal.className} · {DAYS[lessonModal.day]} {PERIODS[lessonModal.period]?.label}
+                  {lessonModal.subjectName} · {lessonModal.className} · {DAYS[lessonModal.day]} {bellPeriods[lessonModal.period]?.label}
                 </>
               ) : (
                 'Attach teaching notes or class links to this lesson.'
@@ -2851,7 +2945,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   placeholder="E.g., Topic outline, worksheet exercises, homework..."
                   value={lessonModal.note}
                   onChange={e => setLessonModal({ ...lessonModal, note: e.target.value })}
-                  className={`w-full p-3 rounded-lg text-xs sm:text-sm font-medium outline-none resize-none ${theme.input}`}
+                  className={`w-full p-3 rounded-xl text-xs sm:text-sm font-medium outline-none resize-none ${theme.input}`}
                 />
               </div>
 
@@ -2863,7 +2957,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     placeholder="https://docs.google.com/..."
                     value={lessonModal.link}
                     onChange={e => setLessonModal({ ...lessonModal, link: e.target.value })}
-                    className={`flex-1 p-2.5 rounded-lg text-xs font-semibold outline-none ${theme.input}`}
+                    className={`flex-1 p-2.5 rounded-xl text-xs font-semibold outline-none ${theme.input}`}
                   />
                   {lessonModal.link && lessonModal.link.startsWith('http') && (
                     <a
@@ -2871,7 +2965,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       target="_blank"
                       rel="noopener noreferrer"
                       aria-label="Open resource link"
-                      className={`px-3 rounded-lg flex items-center justify-center ${theme.secondaryBtn}`}
+                      className={`px-3 rounded-xl flex items-center justify-center ${theme.secondaryBtn}`}
                     >
                       <ExternalLink size={15} />
                     </a>
@@ -2883,13 +2977,13 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
             <div className="flex gap-3">
               <button
                 onClick={() => setLessonModal(null)}
-                className={`flex-1 min-h-[42px] py-2.5 font-semibold rounded-lg text-xs transition ${theme.secondaryBtn}`}
+                className={`flex-1 min-h-[42px] py-2.5 font-semibold rounded-xl text-xs transition ${theme.secondaryBtn}`}
               >
                 Cancel
               </button>
               <button
                 onClick={handleSaveLessonNote}
-                className={`flex-1 min-h-[42px] py-2.5 font-bold rounded-lg text-xs transition ${theme.primaryBtn}`}
+                className={`flex-1 min-h-[42px] py-2.5 font-bold rounded-xl text-xs transition ${theme.primaryBtn}`}
               >
                 Save Note
               </button>

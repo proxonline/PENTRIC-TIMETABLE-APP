@@ -31,65 +31,65 @@ export const LogViewer: React.FC<Props> = ({ logs, onClose }) => {
   const warningCount = logs.filter(l => l.type === 'warning').length;
 
   return (
-    <div className="bg-white rounded-2xl shadow-xl border border-slate-200 overflow-hidden flex flex-col max-h-[80vh]">
-      <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50">
+    <div className="studio-bento rounded-2xl overflow-hidden flex flex-col max-h-[80vh]">
+      <div className="p-5 sm:p-6 border-b border-slate-200/70 dark:border-white/[0.08] flex justify-between items-center bg-slate-50/60 dark:bg-white/[0.02]">
         <div>
-          <h3 className="text-xl font-black text-slate-800">Generation Report</h3>
-          <div className="flex gap-3 mt-1 text-sm font-medium">
-            <span className={errorCount > 0 ? 'text-red-600' : 'text-slate-400'}>{errorCount} Errors</span>
-            <span className="text-slate-300">•</span>
-            <span className={warningCount > 0 ? 'text-amber-600' : 'text-slate-400'}>{warningCount} Warnings</span>
+          <h3 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white font-display">Generation Report</h3>
+          <div className="flex gap-2.5 mt-1 text-xs font-semibold font-mono-num">
+            <span className={errorCount > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500 dark:text-slate-400'}>{errorCount} Errors</span>
+            <span className="text-slate-300 dark:text-slate-600">·</span>
+            <span className={warningCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'}>{warningCount} Warnings</span>
           </div>
         </div>
         {onClose && (
-          <button onClick={onClose} className="p-2 hover:bg-slate-200 rounded-full transition-colors">
-            <XCircle size={24} className="text-slate-400"/>
+          <button onClick={onClose} className="p-2 hover:bg-slate-200/70 dark:hover:bg-white/10 rounded-xl transition-colors cursor-pointer">
+            <XCircle size={20} className="text-slate-400"/>
           </button>
         )}
       </div>
 
-      <div className="overflow-y-auto p-6 space-y-3 custom-scrollbar flex-1">
+      <div className="overflow-y-auto p-5 sm:p-6 space-y-3 custom-scrollbar flex-1">
         {analyzedLogs.length === 0 ? (
-          <div className="text-center py-10 text-slate-400">No logs available.</div>
+          <div className="text-center py-12 text-xs text-slate-400">No solver execution logs recorded.</div>
         ) : (
           analyzedLogs.map((log, idx) => (
-            <div key={idx} className={`p-4 rounded-xl border flex gap-4 ${
-              log.type === 'error' ? 'bg-red-50 border-red-100' :
-              log.type === 'warning' ? 'bg-amber-50 border-amber-100' :
-              log.type === 'success' ? 'bg-emerald-50 border-emerald-100' :
-              'bg-slate-50 border-slate-100'
+            <div key={idx} className={`p-4 rounded-2xl border flex gap-3.5 ${
+              log.type === 'error' ? 'bg-rose-50/80 dark:bg-rose-500/10 border-rose-200/70 dark:border-rose-400/20' :
+              log.type === 'warning' ? 'bg-amber-50/80 dark:bg-amber-500/10 border-amber-200/70 dark:border-amber-400/20' :
+              log.type === 'success' ? 'bg-emerald-50/80 dark:bg-emerald-500/10 border-emerald-200/70 dark:border-emerald-400/20' :
+              'studio-inset'
             }`}>
-              <div className={`mt-1 ${
-                log.type === 'error' ? 'text-red-500' :
-                log.type === 'warning' ? 'text-amber-500' :
-                log.type === 'success' ? 'text-emerald-500' :
-                'text-blue-500'
+              <div className={`mt-0.5 shrink-0 ${
+                log.type === 'error' ? 'text-rose-600 dark:text-rose-400' :
+                log.type === 'warning' ? 'text-amber-600 dark:text-amber-400' :
+                log.type === 'success' ? 'text-emerald-600 dark:text-emerald-400' :
+                'text-blue-600 dark:text-blue-400'
               }`}>
-                {log.type === 'error' ? <XCircle size={20}/> :
-                 log.type === 'warning' ? <AlertTriangle size={20}/> :
-                 log.type === 'success' ? <CheckCircle size={20}/> :
-                 <Info size={20}/>}
+                {log.type === 'error' ? <XCircle size={18}/> :
+                 log.type === 'warning' ? <AlertTriangle size={18}/> :
+                 log.type === 'success' ? <CheckCircle size={18}/> :
+                 <Info size={18}/>}
               </div>
               
-              <div className="flex-1">
-                <div className={`font-bold text-sm mb-1 ${
-                  log.type === 'error' ? 'text-red-900' :
-                  log.type === 'warning' ? 'text-amber-900' :
-                  log.type === 'success' ? 'text-emerald-900' :
-                  'text-slate-700'
+              <div className="flex-1 min-w-0">
+                <div className={`font-semibold text-sm mb-1 ${
+                  log.type === 'error' ? 'text-rose-900 dark:text-rose-200' :
+                  log.type === 'warning' ? 'text-amber-900 dark:text-amber-200' :
+                  log.type === 'success' ? 'text-emerald-900 dark:text-emerald-200' :
+                  'text-slate-800 dark:text-slate-100'
                 }`}>
                   {log.message}
                 </div>
-                <div className="text-xs text-slate-400 font-mono">
+                <div className="text-[11px] text-slate-400 font-mono-num">
                   {new Date(log.timestamp).toLocaleTimeString()}
                 </div>
 
                 {log.fix && (
-                  <div className="mt-3 flex items-start gap-2 bg-white/60 p-3 rounded-lg border border-black/5">
-                    <Wrench size={14} className="mt-0.5 text-slate-500"/>
+                  <div className="mt-3 flex items-start gap-2 bg-white/75 dark:bg-slate-900/60 p-3 rounded-xl border border-slate-200/70 dark:border-white/10">
+                    <Wrench size={14} className="mt-0.5 text-slate-500 dark:text-slate-400 shrink-0"/>
                     <div>
-                      <span className="text-xs font-bold text-slate-600 uppercase block mb-0.5">Suggested Fix</span>
-                      <span className="text-sm text-slate-700">{log.fix}</span>
+                      <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider block mb-0.5">Suggested Fix</span>
+                      <span className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">{log.fix}</span>
                     </div>
                   </div>
                 )}

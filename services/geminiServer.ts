@@ -69,11 +69,23 @@ function extractUpstreamErrorMessage(err: any): { code?: number; message: string
   }
 }
 
-async function withGeminiRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+async function withGeminiRetry<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 3,
+  timeoutMs = 25000
+): Promise<T> {
   let lastErr: any;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await fn();
+      return await Promise.race([
+        fn(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`ETIMEDOUT: Gemini API request timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
+        }),
+      ]);
     } catch (err: any) {
       lastErr = err;
       const { code, message } = extractUpstreamErrorMessage(err);
@@ -81,12 +93,14 @@ async function withGeminiRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promis
         code === 503 ||
         code === 500 ||
         code === 429 ||
-        /UNAVAILABLE|DEADLINE_EXCEEDED|high demand|overloaded|ECONNRESET|ETIMEDOUT/i.test(message);
+        /UNAVAILABLE|DEADLINE_EXCEEDED|high demand|overloaded|ECONNRESET|ETIMEDOUT|timed out/i.test(message);
       if (!isTransient || attempt === maxAttempts) {
         throw err;
       }
       const delayMs = 500 * attempt + Math.floor(Math.random() * 250);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
   throw lastErr;
@@ -94,6 +108,12 @@ async function withGeminiRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promis
 
 function formatGeminiUpstreamError(err: any): { statusCode: number; message: string } {
   const { code, message } = extractUpstreamErrorMessage(err);
+  if (/timed out|DEADLINE_EXCEEDED/i.test(message)) {
+    return {
+      statusCode: 504,
+      message,
+    };
+  }
   if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED') || code === 403) {
     return {
       statusCode: 502,
@@ -155,27 +175,30 @@ Deeply analyze the schedule for:
 `;
 
   try {
-    const response = await withGeminiRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              pedagogicalScore: { type: Type.NUMBER },
-              fairnessScore: { type: Type.NUMBER },
-              fatigueRisk: { type: Type.STRING },
-              strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
-              weaknesses: { type: Type.ARRAY, items: { type: Type.STRING } },
-              actionableFixes: { type: Type.ARRAY, items: { type: Type.STRING } },
-              summary: { type: Type.STRING },
+    const response = await withGeminiRetry(
+      () =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                pedagogicalScore: { type: Type.NUMBER },
+                fairnessScore: { type: Type.NUMBER },
+                fatigueRisk: { type: Type.STRING },
+                strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
+                weaknesses: { type: Type.ARRAY, items: { type: Type.STRING } },
+                actionableFixes: { type: Type.ARRAY, items: { type: Type.STRING } },
+                summary: { type: Type.STRING },
+              },
             },
           },
-        },
-      })
+        }),
+      2,
+      45000
     );
     return safeParseJsonObject(response.text, defaults);
   } catch (err: any) {
@@ -212,36 +235,39 @@ Evaluate:
 `;
 
   try {
-    const response = await withGeminiRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              comfortScore: { type: Type.NUMBER },
-              cognitiveEfficiency: { type: Type.NUMBER },
-              insights: { type: Type.ARRAY, items: { type: Type.STRING } },
-              suggestedAdjustments: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    classId: { type: Type.STRING },
-                    day: { type: Type.INTEGER },
-                    periodA: { type: Type.INTEGER },
-                    periodB: { type: Type.INTEGER },
-                    reason: { type: Type.STRING },
+    const response = await withGeminiRetry(
+      () =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                comfortScore: { type: Type.NUMBER },
+                cognitiveEfficiency: { type: Type.NUMBER },
+                insights: { type: Type.ARRAY, items: { type: Type.STRING } },
+                suggestedAdjustments: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      classId: { type: Type.STRING },
+                      day: { type: Type.INTEGER },
+                      periodA: { type: Type.INTEGER },
+                      periodB: { type: Type.INTEGER },
+                      reason: { type: Type.STRING },
+                    },
                   },
                 },
               },
             },
           },
-        },
-      })
+        }),
+      2,
+      45000
     );
     return safeParseJsonObject(response.text, defaults);
   } catch (err: any) {
@@ -383,22 +409,25 @@ Message: "${String(params.content || '').slice(0, 2000)}"
 `;
 
   try {
-    const response = await withGeminiRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              safe: { type: Type.BOOLEAN },
-              reason: { type: Type.STRING },
+    const response = await withGeminiRetry(
+      () =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                safe: { type: Type.BOOLEAN },
+                reason: { type: Type.STRING },
+              },
             },
           },
-        },
-      })
+        }),
+      2,
+      12000
     );
     return normalizeModerationResponse(response.text);
   } catch (err: any) {
@@ -461,6 +490,9 @@ Provide a concise, highly specific 2-sentence recommended action for the adminis
   }
 }
 
+const lightningAnalysisCache = new Map<string, { result: LightningAnalysisResult; expiresAt: number }>();
+const lightningInflight = new Map<string, Promise<LightningAnalysisResult>>();
+
 export async function runServerLightningAnalysis(params: {
   level: AcademicLevel;
   subjects: Subject[];
@@ -474,6 +506,24 @@ export async function runServerLightningAnalysis(params: {
   const ai = getServerGeminiClient();
   if (!ai) {
     return deterministic;
+  }
+
+  const cacheKey = JSON.stringify({
+    level,
+    totalSlots,
+    classes: classes.length,
+    teachers: teachers.length,
+    subjects: subjects.map((s) => `${s.id}:${s.defaultPeriodCount || s.periodsPerWeek || 3}`),
+  });
+  const now = Date.now();
+  const cached = lightningAnalysisCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.result;
+  }
+
+  const inflight = lightningInflight.get(cacheKey);
+  if (inflight) {
+    return inflight;
   }
 
   const prompt = `
@@ -491,41 +541,47 @@ ${subjects.map((s) => `  * ${s.name} (${s.code || 'CODE'}): ${s.defaultPeriodCou
 Provide a concise, ultra-fast diagnostic and recommendations.
 `;
 
-  try {
-    const response = await withGeminiRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING },
-              issues: { type: Type.ARRAY, items: { type: Type.STRING } },
-              aiSuggestions: {
-                type: Type.ARRAY,
-                items: {
+  const runPromise = (async (): Promise<LightningAnalysisResult> => {
+    try {
+      const response = await Promise.race([
+        withGeminiRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: prompt,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                responseMimeType: 'application/json',
+                responseSchema: {
                   type: Type.OBJECT,
                   properties: {
-                    id: { type: Type.STRING },
-                    type: { type: Type.STRING },
-                    title: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    severity: { type: Type.STRING },
-                    recommendedAction: { type: Type.STRING },
-                    autoFixPayload: {
-                      type: Type.OBJECT,
-                      properties: {
-                        subjectAdjustments: {
-                          type: Type.ARRAY,
-                          items: {
+                    summary: { type: Type.STRING },
+                    issues: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    aiSuggestions: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          type: { type: Type.STRING },
+                          title: { type: Type.STRING },
+                          description: { type: Type.STRING },
+                          severity: { type: Type.STRING },
+                          recommendedAction: { type: Type.STRING },
+                          autoFixPayload: {
                             type: Type.OBJECT,
                             properties: {
-                              subjectId: { type: Type.STRING },
-                              newPeriodCount: { type: Type.INTEGER },
-                              reason: { type: Type.STRING },
+                              subjectAdjustments: {
+                                type: Type.ARRAY,
+                                items: {
+                                  type: Type.OBJECT,
+                                  properties: {
+                                    subjectId: { type: Type.STRING },
+                                    newPeriodCount: { type: Type.INTEGER },
+                                    reason: { type: Type.STRING },
+                                  },
+                                },
+                              },
                             },
                           },
                         },
@@ -534,30 +590,45 @@ Provide a concise, ultra-fast diagnostic and recommendations.
                   },
                 },
               },
-            },
-          },
-        },
-      })
-    );
+            }),
+          2
+        ),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Lightning AI timeout (8s)')), 8000)),
+      ]);
 
-    if (response.text) {
-      const parsed = safeParseJsonObject<any>(response.text, {});
-      return {
-        slotBudget: deterministic.slotBudget,
-        summary: parsed.summary || deterministic.summary,
-        issues:
-          Array.isArray(parsed.issues) && parsed.issues.length > 0
-            ? parsed.issues
-            : deterministic.issues,
-        suggestions:
-          Array.isArray(parsed.aiSuggestions) && parsed.aiSuggestions.length > 0
-            ? parsed.aiSuggestions
-            : deterministic.suggestions,
-      };
+      if (response.text) {
+        const parsed = safeParseJsonObject<any>(response.text, {});
+        const finalResult: LightningAnalysisResult = {
+          slotBudget: deterministic.slotBudget,
+          summary: parsed.summary || deterministic.summary,
+          issues:
+            Array.isArray(parsed.issues) && parsed.issues.length > 0
+              ? parsed.issues
+              : deterministic.issues,
+          suggestions:
+            Array.isArray(parsed.aiSuggestions) && parsed.aiSuggestions.length > 0
+              ? parsed.aiSuggestions
+              : deterministic.suggestions,
+        };
+        if (lightningAnalysisCache.size >= 100) {
+          const oldest = lightningAnalysisCache.keys().next().value;
+          if (oldest) lightningAnalysisCache.delete(oldest);
+        }
+        lightningAnalysisCache.set(cacheKey, { result: finalResult, expiresAt: Date.now() + 60000 });
+        return finalResult;
+      }
+    } catch (aiErr: any) {
+      console.warn('[AI Analyzer] Gemini call fallback to rule engine:', aiErr?.message || aiErr);
     }
-  } catch (aiErr: any) {
-    console.warn('[AI Analyzer] Gemini call fallback to rule engine:', aiErr?.message || aiErr);
-  }
 
-  return deterministic;
+    lightningAnalysisCache.set(cacheKey, { result: deterministic, expiresAt: Date.now() + 15000 });
+    return deterministic;
+  })();
+
+  lightningInflight.set(cacheKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    lightningInflight.delete(cacheKey);
+  }
 }

@@ -16,7 +16,9 @@ import {
 } from '../types';
 import { DAYS, TIMETABLE_CONFIG } from '../constants';
 import { ConstraintSolver } from './constraint_solver';
+import { EvenRandomSolver } from './even_random_solver';
 import { getEligibleSubjectsForClass, isSubjectEligibleForClass, resolveMaxPerDay, isTeacherQualifiedForSubject } from './curriculum_eligibility';
+import { extractUniqueCellTeacherIds, findTimetableClashes, hasCellMultipleSubjects } from './clashDetection';
 
 const MAX_PERIODS = TIMETABLE_CONFIG.PERIODS_PER_DAY;
 const DAYS_COUNT = TIMETABLE_CONFIG.DAYS_COUNT;
@@ -151,13 +153,14 @@ export const calculateClassFeasibility = (
             }
         }
 
+        const isEvenRandom = config?.distributionMode === 'EVEN_RANDOM';
         for (const [tid, usage] of minForcedDemandByTeacher.entries()) {
             const teacher = teachers.find(t => t.id === tid);
             if (usage.periods > 38) {
                 facultyBottlenecks.push(
                     `Faculty Capacity Bottleneck: ${teacher?.name || tid} is the sole qualified teacher for ${Array.from(usage.subjects).join(', ')} (${usage.periods} periods/week > 38 physical slots). Assign another qualified teacher.`
                 );
-            } else if (usage.morningPeriods > 20) {
+            } else if (!isEvenRandom && usage.morningPeriods > 20) {
                 facultyBottlenecks.push(
                     `Morning Slot Bottleneck: ${teacher?.name || tid} is sole qualified teacher for ${usage.morningPeriods} morning core periods (${Array.from(usage.subjects).join(', ')}), exceeding 20 P1-P4 morning slots/week.`
                 );
@@ -253,7 +256,13 @@ export const generateTimetable = async (
     const logs: LogEntry[] = [];
     const addLog = (type: LogEntry['type'], message: string) => logs.push({ type, message, timestamp: Date.now() });
 
-    addLog('info', `Initializing Intelligent Constraint Solver (Goal: ${goal})...`);
+    const isEvenRandomBrain = config.distributionMode === 'EVEN_RANDOM';
+    addLog(
+        'info',
+        isEvenRandomBrain
+            ? `Initializing Even Random Distribution Engine (Brain 2 — Goal: ${goal})...`
+            : `Initializing Intelligent Constraint Solver (Brain 1: Core Morning — Goal: ${goal})...`
+    );
 
     // --- Strict Curriculum Feasibility Preflight ---
     const feasibility = calculateClassFeasibility(classes, subjects, teachers, existingGrid, config);
@@ -294,7 +303,12 @@ export const generateTimetable = async (
 
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
         const strategy = STRATEGIES[attempt];
-        addLog('info', `Optimization pass ${attempt + 1} of ${MAX_RETRIES} (${strategy})...`);
+        addLog(
+            'info',
+            isEvenRandomBrain
+                ? `Randomized distribution pass ${attempt + 1} of ${MAX_RETRIES}...`
+                : `Optimization pass ${attempt + 1} of ${MAX_RETRIES} (${strategy})...`
+        );
 
         const currentConfig: GeneratorConfig = {
             ...solverConfig,
@@ -302,20 +316,35 @@ export const generateTimetable = async (
             forceSinglePeriods: attempt > 0 ? true : solverConfig.forceSinglePeriods
         };
 
-        const solver = new ConstraintSolver(
-            teachers,
-            classes,
-            subjects,
-            currentConfig,
-            existingGrid,
-            (progress, message) => {
-                onProgress(Math.min(100, Math.round(progress)), { type: 'info', message, timestamp: Date.now() });
-            },
-            onSync
-        );
+        const solver = isEvenRandomBrain
+            ? new EvenRandomSolver(
+                teachers,
+                classes,
+                subjects,
+                currentConfig,
+                existingGrid,
+                (progress, message) => {
+                    onProgress(Math.min(100, Math.round(progress)), { type: 'info', message, timestamp: Date.now() });
+                },
+                onSync
+            )
+            : new ConstraintSolver(
+                teachers,
+                classes,
+                subjects,
+                currentConfig,
+                existingGrid,
+                (progress, message) => {
+                    onProgress(Math.min(100, Math.round(progress)), { type: 'info', message, timestamp: Date.now() });
+                },
+                onSync
+            );
 
         const result = await solver.solve();
         const currentReport = solver.getReasoningReport();
+        if (!currentReport.distributionMode) {
+            currentReport.distributionMode = isEvenRandomBrain ? 'EVEN_RANDOM' : 'CORE_MORNING';
+        }
         const validation = validateTimetable(result.grid, classes, subjects, teachers, isClassLayoutOnly, existingGrid);
 
         const quality = evaluateAttemptQuality(result.grid, classes, subjects, validation, currentReport);
@@ -448,8 +477,8 @@ export const validateTimetable = (
         warnings.push('Class-Layout-Only Draft: Class timetable generated without faculty assignment. Teacher validation deferred.');
     }
 
-    // Teacher slot usage for clash detection across classes
-    const teacherSlotUsage: Record<string, string[]> = {};
+    // Teacher slot usage for Interclash detection across classes (UUID-safe keys)
+    const teacherSlotUsage = new Map<string, { tid: string; d: number; p: number; classIds: Set<string>; classNames: Set<string> }>();
     const classTeacherClashes: Record<string, string[]> = {};
     for (const c of classes) {
         classTeacherClashes[c.id] = [];
@@ -462,27 +491,29 @@ export const validateTimetable = (
                 for (let p = 0; p < MAX_PERIODS; p++) {
                     const cell = grid?.[classObj.id]?.[d]?.[p];
                     if (!cell || cell.subjectId === 'FREE' || cell.subjectId === 'WORSHIP') continue;
-                    const tids = cell.teacherIds || (cell.teacherId && cell.teacherId !== 'SYSTEM' ? [cell.teacherId] : []);
+                    const tids = extractUniqueCellTeacherIds(cell);
                     tids.forEach(tid => {
-                        if (tid === 'SYSTEM') return;
-                        const key = `${tid}-${d}-${p}`;
-                        if (!teacherSlotUsage[key]) teacherSlotUsage[key] = [];
-                        teacherSlotUsage[key].push(classObj.name);
+                        const key = `${tid}\0${d}\0${p}`;
+                        let entry = teacherSlotUsage.get(key);
+                        if (!entry) {
+                            entry = { tid, d, p, classIds: new Set<string>(), classNames: new Set<string>() };
+                            teacherSlotUsage.set(key, entry);
+                        }
+                        entry.classIds.add(classObj.id);
+                        entry.classNames.add(classObj.name);
                     });
                 }
             }
         }
-        for (const [key, classNames] of Object.entries(teacherSlotUsage)) {
-            if (classNames.length > 1) {
-                const [tid, d, p] = key.split('-');
-                const teacherObj = teachers?.find(t => t.id === tid);
-                const teacherName = teacherObj?.name || tid;
-                const msg = `Teacher Clash: Teacher ${teacherName} is scheduled to teach multiple classes simultaneously (${classNames.join(', ')}) on ${DAYS[parseInt(d)]} P${parseInt(p) + 1}.`;
+        for (const entry of teacherSlotUsage.values()) {
+            if (entry.classIds.size > 1) {
+                const teacherObj = teachers?.find(t => t.id === entry.tid);
+                const teacherName = teacherObj?.name || entry.tid;
+                const classNamesList = Array.from(entry.classNames);
+                const msg = `Interclash Violation: Teacher ${teacherName} is scheduled to teach multiple classes simultaneously (${classNamesList.join(', ')}) on ${DAYS[entry.d]} P${entry.p + 1}.`;
                 errors.push(msg);
-                for (const classObj of classes) {
-                    if (classNames.includes(classObj.name)) {
-                        classTeacherClashes[classObj.id].push(msg);
-                    }
+                for (const cId of entry.classIds) {
+                    classTeacherClashes[cId]?.push(msg);
                 }
             }
         }
@@ -546,6 +577,21 @@ export const validateTimetable = (
                 // Rule 4: Strict curriculum eligibility
                 if (!eligibleSubIds.has(cell.subjectId)) {
                     const msg = `Rule 4 Violation: Ineligible subject ${cell.subjectId} scheduled for ${classObj.name} on ${DAYS[d]} P${p + 1}.`;
+                    errors.push(msg);
+                    classClashes.push(msg);
+                }
+
+                // Extraclash Prevention: A class MUST NOT have >1 subject or 2+ teachers in the same slot
+                if (hasCellMultipleSubjects(cell)) {
+                    const msg = `Extraclash Violation: Class ${classObj.name} has multiple subjects scheduled simultaneously on ${DAYS[d]} P${p + 1}.`;
+                    errors.push(msg);
+                    classClashes.push(msg);
+                }
+
+                const uniqueCellTeachers = extractUniqueCellTeacherIds(cell);
+                if (!isLayoutOnly && uniqueCellTeachers.length > 1) {
+                    const names = uniqueCellTeachers.map(tid => teachers?.find(t => t.id === tid)?.name || tid).join(', ');
+                    const msg = `Extraclash Violation: Class ${classObj.name} has ${uniqueCellTeachers.length} teachers (${names}) scheduled simultaneously on ${DAYS[d]} P${p + 1}.`;
                     errors.push(msg);
                     classClashes.push(msg);
                 }
@@ -720,14 +766,49 @@ export const validateTimetable = (
     };
 };
 
-export const detectGridConflicts = (grid: TimetableGrid, classes?: Class[], subjects?: Subject[]): Conflict[] => {
+export const detectGridConflicts = (grid: TimetableGrid, classes?: Class[], subjects?: Subject[], teachers?: Teacher[]): Conflict[] => {
     if (!grid || typeof grid !== 'object') return [];
     const conflicts: Conflict[] = [];
-    const teacherMap: Record<string, string[]> = {};
-    const roomMap: Record<string, string[]> = {};
+    const roomMap = new Map<string, { rmId: string; d: number; p: number; classIds: Set<string> }>();
+
+    // Centralized Interclash & Extraclash detection (teacher double-booking + multi-teacher/multi-subject class slot)
+    const clashReport = findTimetableClashes(grid, classes, teachers, subjects);
+    for (const ic of clashReport.interclashes) {
+        conflicts.push({
+            id: crypto.randomUUID(),
+            type: 'CRITICAL',
+            category: 'INTER_CLASH',
+            message: ic.message,
+            teacherId: ic.teacherId,
+            day: ic.day,
+            period: ic.period
+        });
+    }
+    for (const ec of clashReport.extraclashMultiTeacher) {
+        conflicts.push({
+            id: crypto.randomUUID(),
+            type: 'CRITICAL',
+            category: 'EXTRA_CLASH',
+            message: ec.message,
+            classId: ec.classId,
+            day: ec.day,
+            period: ec.period
+        });
+    }
+    for (const ecSub of clashReport.extraclashMultiSubject) {
+        conflicts.push({
+            id: crypto.randomUUID(),
+            type: 'CRITICAL',
+            category: 'EXTRA_CLASH',
+            message: ecSub.message,
+            classId: ecSub.classId,
+            day: ecSub.day,
+            period: ecSub.period
+        });
+    }
 
     for (const cId in grid) {
-        if (!grid[cId] || typeof grid[cId] !== 'object') continue;
+        if (cId === '_revisionId' || !grid[cId] || typeof grid[cId] !== 'object') continue;
         const classObj = classes ? classes.find(c => c.id === cId) : undefined;
 
         for (let d = 0; d < DAYS_COUNT; d++) {
@@ -768,7 +849,7 @@ export const detectGridConflicts = (grid: TimetableGrid, classes?: Class[], subj
                     continue;
                 }
 
-                if (cell.subjectId === 'FREE') continue;
+                if (!cell.subjectId || cell.subjectId === 'FREE') continue;
 
                 // Rule 3: Cross-class timetable contamination check
                 if (cell.classId && cell.classId !== cId) {
@@ -801,19 +882,14 @@ export const detectGridConflicts = (grid: TimetableGrid, classes?: Class[], subj
                     }
                 }
 
-                if (cell.teacherIds) {
-                    cell.teacherIds.forEach(tid => {
-                        if (tid === 'SYSTEM') return;
-                        const key = `${tid}-${d}-${p}`;
-                        if (!teacherMap[key]) teacherMap[key] = [];
-                        teacherMap[key].push(cId);
-                    });
-                }
-
                 if (cell.roomId) {
-                    const roomKey = `${cell.roomId}-${d}-${p}`;
-                    if (!roomMap[roomKey]) roomMap[roomKey] = [];
-                    roomMap[roomKey].push(cId);
+                    const roomKey = `${cell.roomId}\0${d}\0${p}`;
+                    let rEntry = roomMap.get(roomKey);
+                    if (!rEntry) {
+                        rEntry = { rmId: cell.roomId, d, p, classIds: new Set<string>() };
+                        roomMap.set(roomKey, rEntry);
+                    }
+                    rEntry.classIds.add(cId);
                 }
 
                 const prevCell = p > 0 ? grid[cId]?.[d]?.[p-1] : null;
@@ -837,32 +913,17 @@ export const detectGridConflicts = (grid: TimetableGrid, classes?: Class[], subj
         }
     }
 
-    for (const [key, classes] of Object.entries(teacherMap)) {
-        if (classes.length > 1) {
-            const [tid, d, p] = key.split('-');
-            conflicts.push({
-                id: crypto.randomUUID(),
-                type: 'CRITICAL',
-                category: 'INTER_CLASH',
-                message: `Teacher assigned to multiple classes (${classes.join(', ')})`,
-                teacherId: tid,
-                day: parseInt(d),
-                period: parseInt(p)
-            });
-        }
-    }
-
-    for (const [key, classes] of Object.entries(roomMap)) {
-        if (classes.length > 1) {
-            const [rmId, d, p] = key.split('-');
+    for (const rEntry of roomMap.values()) {
+        if (rEntry.classIds.size > 1) {
+            const classNames = Array.from(rEntry.classIds).map(id => classes?.find(c => c.id === id)?.name || id);
             conflicts.push({
                 id: crypto.randomUUID(),
                 type: 'CRITICAL',
                 category: 'ROOM_CLASH',
-                message: `Room/Venue double-booked across multiple classes (${classes.join(', ')})`,
-                roomId: rmId,
-                day: parseInt(d),
-                period: parseInt(p)
+                message: `Room/Venue double-booked across multiple classes (${classNames.join(', ')})`,
+                roomId: rEntry.rmId,
+                day: rEntry.d,
+                period: rEntry.p
             });
         }
     }

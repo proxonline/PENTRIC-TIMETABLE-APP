@@ -1,10 +1,29 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from 'xlsx';
-import { TimetableGrid, Class, Subject, Teacher, Room, ExamSession } from '../types';
+import { TimetableGrid, Class, Subject, Teacher, Room, ExamSession, AppSettings } from '../types';
 import { DAYS, ALL_SUBJECTS } from '../constants';
+import { buildBellSchedule } from './bellSchedule';
 
-const PERIOD_HEADERS = ['Day', 'P1\n(8:05-8:45)', 'P2\n(8:45-9:25)', 'P3\n(9:25-10:05)', 'P4\n(10:05-10:45)', 'SHORT BREAK', 'P5\n(11:00-11:40)', 'P6\n(11:40-12:20)', 'P7\n(12:20-1:00)', 'LUNCH BREAK', 'P8\n(1:30-2:10)'];
+function getExportColumnHeaders(settings?: Partial<AppSettings>, multiline = true): {
+  headers: string[];
+  shortBreakText: string;
+  lunchBreakText: string;
+} {
+  const schedule = buildBellSchedule(settings);
+  const sep = multiline ? '\n' : ' ';
+  const headers = [
+    'Day',
+    ...schedule.columns.map(col =>
+      col.type === 'BREAK' ? col.label : `${col.label}${sep}(${col.time.replace(' – ', '-')})`
+    ),
+  ];
+  return {
+    headers,
+    shortBreakText: `SHORT BREAK${sep}(${schedule.shortBreak.time.replace(' – ', ' - ')})`,
+    lunchBreakText: `LUNCH BREAK${sep}(${schedule.lunchBreak.time.replace(' – ', ' - ')})`,
+  };
+}
 
 function getSubjectName(id: string, subjects: Subject[]): string {
   if (!id || id === 'FREE') return 'FREE';
@@ -39,9 +58,11 @@ export function generatePDF(
   classes: Class[],
   subjects: Subject[],
   teachers: Teacher[],
-  rooms: Room[] = []
+  rooms: Room[] = [],
+  settings?: Partial<AppSettings>
 ) {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const { headers: periodHeaders, shortBreakText, lunchBreakText } = getExportColumnHeaders(settings, true);
 
   let entityTitle = 'Timetable';
   if (type === 'CLASS') {
@@ -74,9 +95,9 @@ export function generatePDF(
 
     colIndices.forEach(colIdx => {
       if (colIdx === 'BREAK') {
-        row.push('SHORT BREAK\n(10:45 - 11:00)');
+        row.push(shortBreakText);
       } else if (colIdx === 'LUNCH') {
-        row.push('LUNCH BREAK\n(1:00 - 1:30)');
+        row.push(lunchBreakText);
       } else {
         const p = colIdx as number;
         let cellData: any = null;
@@ -113,7 +134,7 @@ export function generatePDF(
 
   autoTable(doc, {
     startY: 28,
-    head: [PERIOD_HEADERS],
+    head: [periodHeaders],
     body: tableData,
     theme: 'grid',
     styles: {
@@ -156,10 +177,12 @@ export function generateMasterPDFBooklet(
   classes: Class[],
   subjects: Subject[],
   teachers: Teacher[],
-  rooms: Room[] = []
+  rooms: Room[] = [],
+  settings?: Partial<AppSettings>
 ) {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const validClasses = classes.filter(c => c && c.id);
+  const { headers: periodHeaders, shortBreakText, lunchBreakText } = getExportColumnHeaders(settings, true);
 
   if (validClasses.length === 0) {
     doc.text('No classes found in institution.', 14, 20);
@@ -192,9 +215,9 @@ export function generateMasterPDFBooklet(
 
       colIndices.forEach(colIdx => {
         if (colIdx === 'BREAK') {
-          row.push('SHORT BREAK\n(10:45 - 11:00)');
+          row.push(shortBreakText);
         } else if (colIdx === 'LUNCH') {
-          row.push('LUNCH BREAK\n(1:00 - 1:30)');
+          row.push(lunchBreakText);
         } else {
           const p = colIdx as number;
           const cellData = timetable[cls.id]?.[d]?.[p];
@@ -218,7 +241,7 @@ export function generateMasterPDFBooklet(
 
     autoTable(doc, {
       startY: 28,
-      head: [PERIOD_HEADERS],
+      head: [periodHeaders],
       body: tableData,
       theme: 'grid',
       styles: {
@@ -266,15 +289,18 @@ export function generateAllClassesCSV(
   classes: Class[],
   subjects: Subject[],
   teachers: Teacher[],
-  rooms: Room[] = []
+  rooms: Room[] = [],
+  settings?: Partial<AppSettings>
 ) {
-  let csvContent = `Institution:,"${schoolName || 'Pentric School'}",Term:,"${term || 'Current Session'}",Exported:,"${new Date().toLocaleString()}"\n\n`;
+  const { headers: csvHeaders } = getExportColumnHeaders(settings, false);
+  const csvHeaderLine = csvHeaders.map(h => `"${h}"`).join(',');
+  let csvContent = `Institution:,"${schoolName || 'OTA Total Academy'}",Term:,"${term || 'Current Session'}",Exported:,"${new Date().toLocaleString()}"\n\n`;
 
   classes.forEach(cls => {
     csvContent += `========================================================\n`;
     csvContent += `CLASS: "${cls.name}" (${cls.level || ''} ${cls.stream || ''})\n`;
     csvContent += `========================================================\n`;
-    csvContent += `"Day","P1 (8:05-8:45)","P2 (8:45-9:25)","P3 (9:25-10:05)","P4 (10:05-10:45)","SHORT BREAK","P5 (11:00-11:40)","P6 (11:40-12:20)","P7 (12:20-1:00)","LUNCH BREAK","P8 (1:30-2:10)"\n`;
+    csvContent += `${csvHeaderLine}\n`;
 
     DAYS.forEach((day, d) => {
       const row = [`"${day.toUpperCase()}"`];
@@ -324,11 +350,12 @@ export function generateExcelWorkbook(
   classes: Class[],
   subjects: Subject[],
   teachers: Teacher[],
-  rooms: Room[] = []
+  rooms: Room[] = [],
+  settings?: Partial<AppSettings>
 ) {
   const wb = XLSX.utils.book_new();
 
-  const periodLabels = ['Day', 'P1 (8:05-8:45)', 'P2 (8:45-9:25)', 'P3 (9:25-10:05)', 'P4 (10:05-10:45)', 'SHORT BREAK', 'P5 (11:00-11:40)', 'P6 (11:40-12:20)', 'P7 (12:20-1:00)', 'LUNCH BREAK', 'P8 (1:30-2:10)'];
+  const { headers: periodLabels } = getExportColumnHeaders(settings, false);
 
   if (type === 'CLASSES') {
     classes.forEach(cls => {

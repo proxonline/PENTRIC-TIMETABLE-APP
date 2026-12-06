@@ -185,6 +185,47 @@ async function runSecurityTests() {
     assert.strictEqual(forceRes.status, 200, `Force publication must succeed: ${forceData.error || ''}`);
     assert.strictEqual(forceData.success, true);
     pass(`Force-publish successfully resolved conflict and advanced to Revision #${forceData.revisionId}`);
+
+    // TEST 9: Server publish endpoint rejects Interclash and Extraclash grids
+    const interclashRes = await fetch(`${BASE_URL}/api/timetable/publish`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        timetable: {
+          JS1A: { 0: { 0: { subjectId: 'math_jss', teacherId: 't_dup', teacherIds: ['t_dup'] } } },
+          JS1B: { 0: { 0: { subjectId: 'math_jss', teacherId: 't_dup', teacherIds: ['t_dup'] } } }
+        },
+        baseRevisionId: forceData.revisionId,
+        force: true,
+        publisher: 'Administrator'
+      })
+    });
+    const interclashData = await interclashRes.json();
+    assert.strictEqual(interclashRes.status, 400, 'Publication with teacher Interclash must be rejected with 400');
+    assert.strictEqual(interclashData.code, 'TIMETABLE_CLASH_DETECTED');
+
+    const extraclashRes = await fetch(`${BASE_URL}/api/timetable/publish`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        timetable: {
+          SS1A1: { 0: { 0: { subjectId: 'fur_sci', teacherId: 't1', teacherIds: ['t1', 't2'] } } }
+        },
+        baseRevisionId: forceData.revisionId,
+        force: true,
+        publisher: 'Administrator'
+      })
+    });
+    const extraclashData = await extraclashRes.json();
+    assert.strictEqual(extraclashRes.status, 400, 'Publication with class multi-teacher Extraclash must be rejected with 400');
+    assert.strictEqual(extraclashData.code, 'TIMETABLE_CLASH_DETECTED');
+    pass('Authoritative /api/timetable/publish strictly rejects both Interclash and Extraclash schedules');
   } catch (e: any) {
     fail('Publication revision concurrency tests failed', e);
   } finally {

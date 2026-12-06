@@ -1,7 +1,8 @@
 import { TIMETABLE_CONFIG, DAYS, PERIODS, SSS_SCIENCE_SUBJECTS, SSS_BC_SUBJECTS, JSS_SUBJECTS, ALL_CLASSES, ALL_SUBJECTS } from '../constants';
 import { getEligibleSubjectsForClass, resolveMaxPerDay, isTeacherQualifiedForSubject } from '../services/curriculum_eligibility';
 import { ConstraintSolver } from '../services/constraint_solver';
-import { generateTimetable, validateTimetable } from '../services/generator';
+import { generateTimetable, validateTimetable, detectGridConflicts } from '../services/generator';
+import { findTimetableClashes } from '../services/clashDetection';
 import { Teacher, Class, Subject, Availability, TimetableGrid, TimetableCell } from '../types';
 
 let passed = 0;
@@ -529,6 +530,18 @@ async function runAllTests() {
         assert(phyTotal === 5, `${sc.name} has exact 5 Physics periods (got ${phyTotal})`);
         assert(phyDays === 5, `${sc.name} spreads Physics across all 5 weekdays (got ${phyDays} days)`);
     }
+
+    // =========================================================================
+    // CASE Q: Zero Interclash & Zero Extraclash Across Full 24-Class Schedule
+    // =========================================================================
+    console.log('\n[CASE Q] Zero Interclash & Zero Extraclash Invariant Verification');
+    const fullClashReport = findTimetableClashes(fullFacRes.timetable, ALL_CLASSES, fullFaculty, ALL_SUBJECTS);
+    const fullConflicts = detectGridConflicts(fullFacRes.timetable, ALL_CLASSES, ALL_SUBJECTS, fullFaculty);
+    const criticalClashes = fullConflicts.filter(c => c.category === 'INTER_CLASH' || c.category === 'EXTRA_CLASH');
+    assert(fullClashReport.interclashes.length === 0, `Full 24-class timetable has 0 Interclashes (found ${fullClashReport.interclashes.length})`);
+    assert(fullClashReport.extraclashMultiTeacher.length === 0, `Full 24-class timetable has 0 multi-teacher Extraclashes (found ${fullClashReport.extraclashMultiTeacher.length})`);
+    assert(fullClashReport.extraclashMultiSubject.length === 0, `Full 24-class timetable has 0 multi-subject Extraclashes (found ${fullClashReport.extraclashMultiSubject.length})`);
+    assert(criticalClashes.length === 0, `detectGridConflicts reports 0 INTER_CLASH/EXTRA_CLASH entries (found ${criticalClashes.length})`);
 
     // -------------------------------------------------------------------------
     // SUMMARY

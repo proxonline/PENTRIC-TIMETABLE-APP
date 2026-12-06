@@ -8,8 +8,14 @@ export default defineConfig(() => {
       server: {
         port: 3000,
         host: '0.0.0.0',
+        allowedHosts: true as const,
+        hmr: false,
+        ws: false as const,
       },
       plugins: [react(), tailwindcss()],
+      optimizeDeps: {
+        include: ['d3', 'lucide-react', 'recharts']
+      },
       build: {
         chunkSizeWarningLimit: 3500,
         rollupOptions: {
@@ -17,6 +23,7 @@ export default defineConfig(() => {
             manualChunks: {
               vendor: ['react', 'react-dom'],
               icons: ['lucide-react'],
+              d3: ['d3'],
               utils: ['jspdf', 'xlsx', 'recharts']
             }
           }

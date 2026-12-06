@@ -126,12 +126,13 @@ test('bindTeacherToTimetableGrid respects UNAVAILABLE periods and per-class clas
   assert.equal(res.grid.SS1A1[0][3]?.teacherId, 'tch_new_1');
 });
 
-test('bindTeacherToTimetableGrid protects non-parallel occupied slots while supporting parallel subjects', () => {
+test('bindTeacherToTimetableGrid protects ALL occupied slots (including parallel subjects) from Extraclash while claiming unassigned slots', () => {
   const publishedGrid: TimetableGrid = {
     SS1A1: {
       2: {
         0: { subjectId: 'phy_sci', teacherId: 'other_teacher', teacherIds: ['other_teacher'] },
         1: { subjectId: 'fur_sci', teacherId: 'other_teacher', teacherIds: ['other_teacher'] },
+        2: { subjectId: 'fur_sci', teacherId: '', teacherIds: [] },
       },
     },
   };
@@ -150,11 +151,15 @@ test('bindTeacherToTimetableGrid protects non-parallel occupied slots while supp
 
   assert.equal(res.updated, true);
   assert.equal(res.boundSlotsCount, 1);
-  // Non-parallel slot keeps existing teacher exclusively
+  // Occupied Physics slot keeps existing teacher exclusively
   assert.equal(res.grid.SS1A1[2][0]?.teacherId, 'other_teacher');
   assert.deepEqual(res.grid.SS1A1[2][0]?.teacherIds, ['other_teacher']);
-  // Parallel subject (Further Maths / Agric) cleanly co-assigns the new teacher
-  assert.deepEqual(res.grid.SS1A1[2][1]?.teacherIds, ['other_teacher', 'tch_new_1']);
+  // Occupied Further Maths slot ALSO keeps existing teacher exclusively (prevents 2-teacher Extraclash)
+  assert.equal(res.grid.SS1A1[2][1]?.teacherId, 'other_teacher');
+  assert.deepEqual(res.grid.SS1A1[2][1]?.teacherIds, ['other_teacher']);
+  // Unassigned Further Maths slot is cleanly claimed by the new teacher
+  assert.equal(res.grid.SS1A1[2][2]?.teacherId, 'tch_new_1');
+  assert.deepEqual(res.grid.SS1A1[2][2]?.teacherIds, ['tch_new_1']);
 });
 
 test('bindTeacherToTimetableGrid skips unapproved or incomplete teachers', () => {

@@ -25,5 +25,7 @@ services:
         sync: false
       - key: EMAIL_WEBHOOK_SECRET
         sync: false
+      - key: DEVELOPER_PASSPHRASE
+        sync: false
       - key: FIREBASE_SERVICE_ACCOUNT_KEY
         sync: false

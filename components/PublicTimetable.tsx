@@ -1,42 +1,33 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { storage } from '../services/storage';
-import { Class, TimetableGrid as TGridType } from '../types';
+import { buildBellSchedule } from '../services/bellSchedule';
+import { AppSettings, Class, Subject, TimetableGrid as TGridType } from '../types';
 import { ALL_SUBJECTS, DAYS } from '../constants';
 import { Calendar, School, ArrowLeft, Search, Clock, Sparkles, UserCheck, ShieldCheck, QrCode, X, Download } from 'lucide-react';
 import QRCode from 'qrcode';
+import { ThemeToggle } from './ThemeToggle';
 
 interface Props {
   onBackToLogin: () => void;
 }
 
-const GRID_COLUMNS = [
-  { type: 'PERIOD', index: 0, label: 'P1', time: '8:05 - 8:45' },
-  { type: 'PERIOD', index: 1, label: 'P2', time: '8:45 - 9:25' },
-  { type: 'PERIOD', index: 2, label: 'P3', time: '9:25 - 10:05' },
-  { type: 'PERIOD', index: 3, label: 'P4', time: '10:05 - 10:45' },
-  { type: 'BREAK', label: 'SHORT BREAK', sub: '15 MIN', time: '10:45 - 11:00' },
-  { type: 'PERIOD', index: 4, label: 'P5', time: '11:00 - 11:40' },
-  { type: 'PERIOD', index: 5, label: 'P6', time: '11:40 - 12:20' },
-  { type: 'PERIOD', index: 6, label: 'P7', time: '12:20 - 1:00' },
-  { type: 'BREAK', label: 'LUNCH BREAK', sub: '30 MIN', time: '1:00 - 1:30' },
-  { type: 'PERIOD', index: 7, label: 'P8', time: '1:30 - 2:10' },
-];
-
 const SUBJECT_COLORS: Record<string, string> = {
-  MTH: 'bg-blue-50 text-blue-700 border-blue-200',
-  ENG: 'bg-indigo-50 text-indigo-700 border-indigo-200',
-  PHY: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-  CHM: 'bg-teal-50 text-teal-700 border-teal-200',
-  BIO: 'bg-green-50 text-green-700 border-green-200',
-  GOV: 'bg-purple-50 text-purple-700 border-purple-200',
-  LIT: 'bg-violet-50 text-violet-700 border-violet-200',
-  ACC: 'bg-amber-50 text-amber-700 border-amber-200',
-  ECO: 'bg-rose-50 text-rose-700 border-rose-200',
+  MTH: 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-200 border-blue-200 dark:border-blue-400/30',
+  ENG: 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-200 border-indigo-200 dark:border-indigo-400/30',
+  PHY: 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-200 border-emerald-200 dark:border-emerald-400/30',
+  CHM: 'bg-teal-50 dark:bg-teal-500/15 text-teal-700 dark:text-teal-200 border-teal-200 dark:border-teal-400/30',
+  BIO: 'bg-green-50 dark:bg-green-500/15 text-green-700 dark:text-green-200 border-green-200 dark:border-green-400/30',
+  GOV: 'bg-purple-50 dark:bg-purple-500/15 text-purple-700 dark:text-purple-200 border-purple-200 dark:border-purple-400/30',
+  LIT: 'bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-200 border-violet-200 dark:border-violet-400/30',
+  ACC: 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-200 border-amber-200 dark:border-amber-400/30',
+  ECO: 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-200 border-rose-200 dark:border-rose-400/30',
 };
 
 export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
   const currentSchool = storage.getCurrentSchool() || { name: 'OTA Total Academy', code: 'OTA' };
   const [classes, setClasses] = useState<Class[]>([]);
+  const [subjects, setSubjects] = useState<Subject[]>(() => storage.getSubjects());
+  const [settings, setSettings] = useState<AppSettings>(() => storage.getSettings());
   const [selectedClassId, setSelectedClassId] = useState<string>('');
   const [grid, setGrid] = useState<TGridType | null>(null);
   const [meta, setMeta] = useState(() => storage.getTimetableMetadata());
@@ -44,8 +35,17 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
+    const K = storage.KEYS;
+    let vClasses = storage.getKeyVersion(K.CLASSES);
+    let vSubjects = storage.getKeyVersion(K.SUBJECTS);
+    let vGrid = storage.getKeyVersion(K.TIMETABLE);
+    let vMeta = storage.getKeyVersion(K.TIMETABLE_METADATA);
+    let vSettings = storage.getKeyVersion(K.SETTINGS);
+
     const clsList = storage.getClasses();
     setClasses(clsList);
+    setSubjects(storage.getSubjects());
+    setSettings(storage.getSettings());
     if (clsList && clsList.length > 0 && clsList[0]?.id) {
       setSelectedClassId(clsList[0].id);
     }
@@ -53,9 +53,31 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
     setMeta(storage.getTimetableMetadata());
 
     const unsub = storage.subscribe(() => {
-      setGrid(storage.getTimetable());
-      setClasses(storage.getClasses());
-      setMeta(storage.getTimetableMetadata());
+      const nextGrid = storage.getKeyVersion(K.TIMETABLE);
+      const nextClasses = storage.getKeyVersion(K.CLASSES);
+      const nextSubjects = storage.getKeyVersion(K.SUBJECTS);
+      const nextMeta = storage.getKeyVersion(K.TIMETABLE_METADATA);
+      const nextSettings = storage.getKeyVersion(K.SETTINGS);
+      if (nextGrid !== vGrid) {
+        vGrid = nextGrid;
+        setGrid(storage.getTimetable());
+      }
+      if (nextClasses !== vClasses) {
+        vClasses = nextClasses;
+        setClasses(storage.getClasses());
+      }
+      if (nextSubjects !== vSubjects) {
+        vSubjects = nextSubjects;
+        setSubjects(storage.getSubjects());
+      }
+      if (nextMeta !== vMeta) {
+        vMeta = nextMeta;
+        setMeta(storage.getTimetableMetadata());
+      }
+      if (nextSettings !== vSettings) {
+        vSettings = nextSettings;
+        setSettings(storage.getSettings());
+      }
     });
     return () => { unsub(); };
   }, []);
@@ -68,68 +90,74 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
 
   const getSubjectName = (id: string) => {
     if (id === 'FREE') return 'FREE';
-    const s = ALL_SUBJECTS.find(sub => sub.id === id);
+    if (id === 'WORSHIP') return 'Worship / Devotion';
+    const s = subjects.find(sub => sub.id === id) || ALL_SUBJECTS.find(sub => sub.id === id);
     return s ? s.name : id;
   };
 
   const selectedClass = classes.find(c => c.id === selectedClassId);
   const classData = grid && selectedClassId ? grid[selectedClassId] : null;
+  const bellSchedule = buildBellSchedule(settings);
+  const gridColumns = bellSchedule.columns;
+  const displaySchoolName = settings.schoolName || currentSchool.name;
 
   return (
-    <div className="min-h-screen bg-slate-50 font-sans p-4 md:p-8">
+    <div className="min-h-screen bg-[#f4f6fb] dark:bg-[#050814] bg-studio-grid text-slate-900 dark:text-slate-100 font-sans p-4 md:p-8 transition-colors duration-200">
       {/* Top Navigation */}
-      <div className="max-w-7xl mx-auto mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-6 rounded-3xl shadow-sm border border-slate-200/80">
+      <div className="max-w-7xl mx-auto mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md p-5 sm:p-6 rounded-2xl shadow-sm border border-slate-200/90 dark:border-slate-800">
         <div className="flex items-center gap-4">
           <button
             onClick={onBackToLogin}
-            className="p-2.5 rounded-2xl bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-900 transition flex items-center justify-center"
+            className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white transition flex items-center justify-center cursor-pointer"
             title="Back to Staff Login"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
           <div>
             <div className="flex items-center gap-2.5 flex-wrap">
-              <School className="w-5 h-5 text-blue-600" />
-              <h1 className="text-xl font-black text-slate-900 tracking-tight">{currentSchool.name}</h1>
+              <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-xs">
+                <School className="w-4 h-4" />
+              </div>
+              <h1 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">{displaySchoolName}</h1>
               {!grid || meta.revisionId === 0 || meta.status === 'DRAFT' ? (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                  <Clock className="w-3.5 h-3.5 text-amber-600" />
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30">
+                  <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                   Draft #{meta.revisionId ?? 0}
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   Rev #{meta.revisionId}
                 </span>
               )}
             </div>
-            <p className="text-xs text-slate-500 font-medium">
+            <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mt-0.5">
               {!grid || meta.revisionId === 0 || meta.status === 'DRAFT'
-                ? `${currentSchool.name} Student & Parent Timetable Portal • No Published Timetable Yet`
-                : `${currentSchool.name} Student & Parent Timetable Portal • Official Published Revision`}
+                ? `${displaySchoolName} Timetable • No Published Timetable Yet`
+                : `${displaySchoolName} Timetable • Published Revision`}
             </p>
           </div>
         </div>
 
-        {/* Class Selection Dropdown & QR Code */}
-        <div className="flex items-center gap-3">
+        {/* Class Selection Dropdown, QR Code & Top-Right Theme Toggle */}
+        <div className="flex items-center gap-2.5 sm:gap-3 flex-wrap justify-end">
           <button
             onClick={() => setShowQRModal(true)}
-            className="flex items-center gap-1.5 px-3.5 py-2.5 bg-blue-50 text-blue-700 hover:bg-blue-100 font-bold text-xs rounded-2xl border border-blue-200 transition"
+            className="flex items-center gap-1.5 px-3.5 py-2.5 bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-blue-500/15 dark:to-indigo-500/15 text-blue-700 dark:text-blue-300 hover:from-blue-100 hover:to-indigo-100 font-bold text-xs rounded-xl border border-blue-200 dark:border-blue-400/30 transition cursor-pointer whitespace-nowrap"
             title="Scan or Share Timetable QR Code"
           >
             <QrCode className="w-4 h-4" />
             <span className="hidden sm:inline">Share QR</span>
           </button>
-          <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">Select Class:</label>
+          <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider hidden sm:inline">Select Class:</label>
           <div className="relative">
             <select
               value={selectedClassId}
               onChange={(e) => setSelectedClassId(e.target.value)}
-              className="appearance-none bg-slate-100 text-slate-800 font-bold text-sm px-4 py-2.5 pr-10 rounded-2xl border border-slate-200 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+              className="appearance-none bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-bold text-sm px-4 py-2.5 pr-10 rounded-xl border border-slate-200 dark:border-slate-700 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
             >
               {classes.map((cls) => (
-                <option key={cls.id} value={cls.id}>
+                <option key={cls.id} value={cls.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
                   {cls.name} ({cls.category})
                 </option>
               ))}
@@ -138,45 +166,46 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
               ▼
             </div>
           </div>
+          <ThemeToggle />
         </div>
       </div>
 
       {/* Main Timetable Content */}
       <div className="max-w-7xl mx-auto">
-        {selectedClass && (
-          <div className="mb-4 flex items-center justify-between bg-blue-50/80 border border-blue-200/80 p-4 rounded-2xl text-blue-900">
+        {selectedClass && classData && meta.status !== 'DRAFT' && meta.revisionId > 0 && (
+          <div className="mb-4 flex items-center justify-between flex-wrap gap-3 bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 p-4 sm:p-5 rounded-2xl text-white shadow-sm">
             <div>
-              <span className="text-xs uppercase tracking-wider font-extrabold text-blue-600">Active Schedule</span>
-              <h2 className="text-lg font-black text-slate-900">{selectedClass.name} Timetable</h2>
+              <span className="text-[11px] uppercase tracking-wider font-extrabold text-blue-100">Active Schedule</span>
+              <h2 className="text-lg sm:text-xl font-bold text-white">{selectedClass.name} Timetable</h2>
             </div>
-            <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-xl border border-blue-200 text-xs font-bold text-blue-700">
-              <ShieldCheck className="w-4 h-4 text-blue-600" /> Official Academic Schedule
+            <div className="flex items-center gap-2 bg-white/15 backdrop-blur-xs px-3 py-1.5 rounded-xl border border-white/20 text-xs font-bold text-white">
+              <ShieldCheck className="w-4 h-4 text-cyan-200" /> Official Academic Schedule
             </div>
           </div>
         )}
 
         {!classData ? (
-          <div className="bg-white rounded-3xl p-12 text-center border border-slate-200">
-            <Sparkles className="w-12 h-12 text-blue-500 mx-auto mb-3" />
-            <h3 className="text-lg font-bold text-slate-800 mb-1">No Schedule Available</h3>
-            <p className="text-xs text-slate-500">A timetable has not yet been published for this class.</p>
+          <div className="bg-white dark:bg-slate-900 rounded-xl p-12 text-center border border-slate-200 dark:border-slate-800">
+            <Sparkles className="w-10 h-10 text-blue-500 dark:text-blue-400 mx-auto mb-3" />
+            <h3 className="text-lg font-bold text-slate-800 dark:text-white mb-1">No Schedule Available</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">A timetable has not yet been published for this class.</p>
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-3xl border border-slate-200 bg-white shadow-sm custom-scrollbar">
+          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs custom-scrollbar">
             <table className="w-full border-collapse text-left">
               <thead>
-                <tr className="bg-slate-100/80 border-b border-slate-200 text-[11px] font-extrabold text-slate-600 uppercase tracking-wider">
-                  <th className="p-3.5 sticky left-0 z-20 bg-slate-200/90 border-r border-slate-200 w-24 text-center">Day</th>
-                  {GRID_COLUMNS.map((col, i) => (
-                    <th key={i} className="p-3.5 border-r border-slate-200 min-w-[130px] text-center last:border-r-0">
+                <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
+                  <th className="p-3.5 sticky left-0 z-20 bg-slate-200 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700 w-24 text-center">Day</th>
+                  {gridColumns.map((col, i) => (
+                    <th key={i} className="p-3.5 border-r border-slate-200 dark:border-slate-700 min-w-[130px] text-center last:border-r-0">
                       {col.type === 'PERIOD' ? (
                         <div>
-                          <div className="text-xs font-black text-slate-800">{col.label}</div>
-                          <div className="text-[10px] font-semibold text-slate-400 font-mono mt-0.5">{col.time}</div>
+                          <div className="text-xs font-black text-slate-800 dark:text-slate-100">{col.label}</div>
+                          <div className="text-[10px] font-semibold text-slate-400 dark:text-slate-400 font-mono mt-0.5">{col.time}</div>
                         </div>
                       ) : (
                         <div className="py-1">
-                          <span className="text-[10px] font-extrabold text-amber-700 bg-amber-100 px-2 py-0.5 rounded-full border border-amber-300">
+                          <span className="text-[10px] font-extrabold text-amber-700 dark:text-amber-300 bg-amber-100 dark:bg-amber-500/20 px-2 py-0.5 rounded-md border border-amber-300 dark:border-amber-500/30">
                             {col.label}
                           </span>
                         </div>
@@ -185,17 +214,17 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
                   ))}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
                 {DAYS.map((day, d) => (
-                  <tr key={day} className="hover:bg-slate-50/50">
-                    <td className="sticky left-0 z-10 p-3.5 font-black text-slate-700 bg-slate-100/90 border-r border-slate-200 text-center uppercase tracking-wider">
+                  <tr key={day} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
+                    <td className="sticky left-0 z-10 p-3.5 font-black text-slate-700 dark:text-slate-200 bg-slate-100/90 dark:bg-slate-800/95 border-r border-slate-200 dark:border-slate-700 text-center uppercase tracking-wider">
                       {day.substring(0, 3)}
                     </td>
-                    {GRID_COLUMNS.map((col, i) => {
+                    {gridColumns.map((col, i) => {
                       if (col.type === 'BREAK') {
                         return (
-                          <td key={i} className="bg-slate-50/60 border-r border-slate-100 text-center p-2">
-                            <div className="h-16 flex items-center justify-center opacity-40 text-amber-600 text-[10px] font-black uppercase tracking-widest">
+                          <td key={i} className="bg-slate-50/60 dark:bg-amber-500/5 border-r border-slate-100 dark:border-slate-800 text-center p-2">
+                            <div className="h-16 flex items-center justify-center opacity-50 text-amber-600 dark:text-amber-400 text-[10px] font-black uppercase tracking-widest">
                               {col.label}
                             </div>
                           </td>
@@ -204,16 +233,16 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
 
                       const cell = classData?.[d]?.[col.index!];
                       const subName = cell ? getSubjectName(cell.subjectId) : '';
-                      const styleClass = cell && SUBJECT_COLORS[cell.subjectId] ? SUBJECT_COLORS[cell.subjectId] : 'bg-slate-100 text-slate-800 border-slate-200';
+                      const styleClass = cell && SUBJECT_COLORS[cell.subjectId] ? SUBJECT_COLORS[cell.subjectId] : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700';
 
                       return (
-                        <td key={i} className="p-2 border-r border-slate-100 h-20 text-center relative last:border-r-0">
+                        <td key={i} className="p-2 border-r border-slate-100 dark:border-slate-800 h-20 text-center relative last:border-r-0">
                           {cell ? (
-                            <div className={`h-full w-full rounded-2xl p-2 border flex flex-col justify-between relative shadow-2xs ${
-                              cell.subjectId === 'FREE' ? 'bg-slate-50 border-slate-200 text-slate-400' : styleClass
+                            <div className={`h-full w-full rounded-lg p-2 border flex flex-col justify-between relative ${
+                              cell.subjectId === 'FREE' ? 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500' : styleClass
                             }`}>
                               {cell.isManual && (
-                                <div className="absolute top-1 right-1 flex items-center gap-1 bg-amber-500 text-white text-[8px] font-bold px-1.5 py-0.5 rounded-full shadow-xs" title="Substitute Assigned">
+                                <div className="absolute top-1 right-1 flex items-center gap-1 bg-amber-500 text-white text-[8px] font-bold px-1.5 py-0.5 rounded-md" title="Substitute Assigned">
                                   <UserCheck className="w-2.5 h-2.5" /> substitute today
                                 </div>
                               )}
@@ -227,7 +256,7 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
                               </div>
                             </div>
                           ) : (
-                            <div className="h-full w-full rounded-2xl border border-dashed border-slate-200 flex items-center justify-center text-slate-300">
+                            <div className="h-full w-full rounded-lg border border-dashed border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-300 dark:text-slate-600">
                               -
                             </div>
                           )}
@@ -244,21 +273,21 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
 
       {/* QR CODE MODAL */}
       {showQRModal && (
-        <div className="fixed inset-0 z-[100] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
-          <div className="bg-white rounded-3xl p-8 max-w-sm w-full text-center shadow-2xl relative border border-slate-100">
+        <div className="fixed inset-0 z-[100] bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl p-8 max-w-sm w-full text-center shadow-lg relative border border-slate-200 dark:border-slate-800">
             <button
               onClick={() => setShowQRModal(false)}
-              className="absolute top-4 right-4 p-2 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100"
+              className="absolute top-4 right-4 p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
-            <div className="w-12 h-12 bg-blue-50 text-blue-600 rounded-2xl flex items-center justify-center mx-auto mb-4">
+            <div className="w-12 h-12 bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 rounded-xl flex items-center justify-center mx-auto mb-4">
               <QrCode className="w-6 h-6" />
             </div>
-            <h3 className="text-xl font-black text-slate-900 mb-1">Live Timetable QR</h3>
-            <p className="text-xs text-slate-500 mb-6">Scan with any smartphone camera to open this schedule on mobile</p>
-            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 inline-block mb-6">
-              <canvas ref={canvasRef} className="mx-auto rounded-xl"></canvas>
+            <h3 className="text-xl font-bold text-slate-900 dark:text-white mb-1">Live Timetable QR</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-6">Scan with any smartphone camera to open this schedule on mobile</p>
+            <div className="p-4 bg-white rounded-xl border border-slate-200 inline-block mb-6">
+              <canvas ref={canvasRef} className="mx-auto rounded-lg"></canvas>
             </div>
             <p className="text-[11px] text-slate-400 font-mono break-all">{window.location.href}</p>
           </div>
