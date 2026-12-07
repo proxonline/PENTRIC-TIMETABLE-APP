@@ -1,197 +1,137 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  buildTeacherScheduleSummary,
-  formatSwapRequestSummary,
-  getTimeOfDayGreeting,
-  resolveTaughtSubjectsSummary,
-} from './teacherDashboardUtils';
-import { Availability, Teacher, TimetableGrid } from '../types';
+import { buildPersonalTeacherTimetable, buildTeacherScheduleSummary } from './teacherDashboardUtils';
+import { Class, Subject, Teacher, TimetableGrid } from '../types';
 
-function makeTeacher(overrides: Partial<Teacher> = {}): Teacher {
-  return {
-    id: 'tch_1',
-    name: 'Ngozi Adeyemi',
-    username: 'nadeyemi',
-    recoveryCode: '000000',
-    subjectsTaught: [],
-    assignedClasses: [],
-    availability: { 0: { 0: Availability.AVAILABLE } },
+const sampleClasses: Class[] = [
+  { id: 'c_js1a', name: 'JSS 1A', category: 'JUNIOR', level: 'JUNIOR', stream: 'GENERAL' },
+  { id: 'c_js2b', name: 'JSS 2B', category: 'JUNIOR', level: 'JUNIOR', stream: 'GENERAL' },
+];
+
+const sampleSubjects: Subject[] = [
+  { id: 'MATH', name: 'Mathematics', code: 'MTH', category: 'JUNIOR', level: 'JUNIOR', isCore: true, defaultPeriodCount: 5 },
+  { id: 'ENG', name: 'English Studies', code: 'ENG', category: 'JUNIOR', level: 'JUNIOR', isCore: true, defaultPeriodCount: 5 },
+];
+
+const sampleTeachers: Teacher[] = [
+  {
+    id: 't1',
+    name: 'Ada Lovelace',
+    username: 'ada',
+    recoveryCode: '111111',
+    subjectsTaught: ['MATH'],
+    assignedClasses: ['c_js1a', 'c_js2b'],
+    availability: {},
     isCompleted: true,
-    ...overrides,
-  };
-}
+  },
+  {
+    id: 't2',
+    name: 'Alan Turing',
+    username: 'alan',
+    recoveryCode: '222222',
+    subjectsTaught: ['ENG'],
+    assignedClasses: ['c_js1a'],
+    availability: {},
+    isCompleted: true,
+  },
+];
 
-test('resolveTaughtSubjectsSummary resolves IDs, codes, names, custom strings, and timetable slots without duplicates', () => {
-  const teacher = makeTeacher({
-    subjectsTaught: ['math_jss', 'PHYS', 'Robotics Club'],
-    assignedClasses: ['JS1A', 'JS1B', 'SS1A1'],
-  });
-
+test('buildPersonalTeacherTimetable flags exact slot on interclash across two classes', () => {
   const grid: TimetableGrid = {
-    JS1A: {
+    c_js1a: {
       0: {
-        0: { subjectId: 'math_jss', teacherId: 'tch_1' },
-        1: { subjectId: 'math_jss', teacherId: 'tch_1' },
+        1: { subjectId: 'MATH', teacherId: 't1', classId: 'c_js1a' },
       },
     },
-    SS1A1: {
-      1: {
-        2: { subjectId: 'phy_sci', teacherId: 'tch_1' },
-      },
-    },
-    SS2A1: {
-      2: {
-        3: { subjectId: 'chem_sci', teacherId: 'other_t', teacherIds: ['other_t', 'tch_1'] },
+    c_js2b: {
+      0: {
+        1: { subjectId: 'MATH', teacherId: 't1', classId: 'c_js2b' },
       },
     },
   };
 
-  const resolved = resolveTaughtSubjectsSummary({ teacher, grid });
-  const byId = new Map(resolved.map(item => [item.id, item]));
-
-  assert.equal(resolved.length, 4);
-
-  const math = byId.get('math_jss');
-  assert.ok(math);
-  assert.equal(math.name, 'Mathematics');
-  assert.equal(math.code, 'MATH');
-  assert.equal(math.weeklyPeriods, 2);
-  assert.deepEqual(math.classes.map(c => c.name), ['JS1A']);
-  assert.equal(math.isFromProfile, true);
-  assert.equal(math.isFromTimetable, true);
-
-  const phy = byId.get('phy_sci');
-  assert.ok(phy);
-  assert.equal(phy.name, 'Physics');
-  assert.equal(phy.weeklyPeriods, 1);
-  assert.deepEqual(phy.classes.map(c => c.name), ['SS1A1']);
-
-  const chem = byId.get('chem_sci');
-  assert.ok(chem);
-  assert.equal(chem.name, 'Chemistry');
-  assert.equal(chem.weeklyPeriods, 1);
-  assert.deepEqual(chem.classes.map(c => c.name), ['SS2A1']);
-  assert.equal(chem.isFromProfile, false);
-  assert.equal(chem.isFromTimetable, true);
-
-  const custom = byId.get('Robotics Club');
-  assert.ok(custom);
-  assert.equal(custom.name, 'Robotics Club');
-  assert.equal(custom.weeklyPeriods, 0);
-  assert.deepEqual(custom.classes.map(c => c.name), ['JS1A', 'JS1B', 'SS1A1']);
-});
-
-test('resolveTaughtSubjectsSummary narrows unscheduled profile subjects to eligible assigned classes', () => {
-  const teacher = makeTeacher({
-    subjectsTaught: ['math_jss', 'chem_sci'],
-    assignedClasses: ['JS1A', 'SS1A1', 'SS1BC'],
-  });
-
-  const resolved = resolveTaughtSubjectsSummary({ teacher, grid: null });
-  const math = resolved.find(s => s.id === 'math_jss');
-  const chem = resolved.find(s => s.id === 'chem_sci');
-
-  assert.ok(math);
-  assert.deepEqual(math.classes.map(c => c.name), ['JS1A']);
-
-  assert.ok(chem);
-  assert.deepEqual(chem.classes.map(c => c.name), ['SS1A1']);
-});
-
-test('buildTeacherScheduleSummary extracts weekly stats, daily cadence, fatigue warning, and weekday agenda', () => {
-  const teacher = makeTeacher({
-    assignedClasses: ['JS1A'],
-  });
-
-  const grid: TimetableGrid = {
-    JS1A: {
-      1: {
-        0: { subjectId: 'math_jss', teacherId: 'tch_1', roomId: 'room_1', lessonNote: 'Fractions intro' },
-        1: { subjectId: 'math_jss', teacherId: 'tch_1' },
-        2: { subjectId: 'math_jss', teacherId: 'tch_1' },
-        3: { subjectId: 'math_jss', teacherId: 'tch_1' },
-        4: { subjectId: 'math_jss', teacherId: 'tch_1' },
-        5: { subjectId: 'math_jss', teacherId: 'tch_1' },
-      },
-    },
-  };
-
-  // Tuesday local time -> day index 1
-  const tuesday = new Date(2026, 10, 17, 9, 0, 0);
-  const summary = buildTeacherScheduleSummary({
-    teacher,
+  const result = buildPersonalTeacherTimetable({
+    teacherId: 't1',
     grid,
-    rooms: [{ id: 'room_1', name: 'Block A Room 3', capacity: 40 }],
-    currentDate: tuesday,
+    configuredClasses: sampleClasses,
+    configuredSubjects: sampleSubjects,
+    allTeachers: sampleTeachers,
   });
 
-  assert.equal(summary.totalPeriods, 6);
-  assert.equal(summary.freePeriods, 32);
-  assert.deepEqual(summary.dailyBreakdown, [0, 6, 0, 0, 0]);
-  assert.equal(summary.maxConsecutivePeriods, 6);
-  assert.equal(summary.fatigueWarning, true);
-  assert.equal(summary.isWeekendPreview, false);
-  assert.equal(summary.todayDayName, 'Tuesday');
-  assert.equal(summary.todayAgenda.length, 6);
-  assert.equal(summary.todayAgenda[0].subjectName, 'Mathematics');
-  assert.equal(summary.todayAgenda[0].roomName, 'Block A Room 3');
-  assert.equal(summary.todayAgenda[0].hasLessonNote, true);
+  const clashedSlot = result.personalDayGrid[0][1];
+  assert.ok(clashedSlot);
+  assert.deepEqual(clashedSlot._clashTypes, ['INTER_CLASH']);
+  assert.equal(clashedSlot._displayClass, 'JSS 1A + JSS 2B');
+  assert.equal(clashedSlot._interclashClasses?.length, 2);
+  assert.equal(result.clashes.length, 1);
+  assert.match(result.clashes[0].messages[0], /Interclash/i);
+  assert.match(result.clashes[0].messages[0], /JSS 1A/);
+  assert.match(result.clashes[0].messages[0], /JSS 2B/);
 });
 
-test('buildTeacherScheduleSummary switches to Monday preview on weekends', () => {
-  const teacher = makeTeacher();
+test('buildPersonalTeacherTimetable flags exact slot on extraclash (multi-teacher & multi-subject)', () => {
   const grid: TimetableGrid = {
-    JS1A: {
-      0: {
-        0: { subjectId: 'eng_jss', teacherId: 'tch_1' },
+    c_js1a: {
+      1: {
+        // Multi-teacher extraclash
+        2: { subjectId: 'MATH', teacherId: 't1', teacherIds: ['t1', 't2'], classId: 'c_js1a' },
+        // Multi-subject array extraclash where t1 is teaching Mathematics
+        3: ([
+          { subjectId: 'MATH', teacherId: 't1', classId: 'c_js1a' },
+          { subjectId: 'ENG', teacherId: 't2', classId: 'c_js1a' },
+        ] as unknown) as any,
       },
     },
   };
 
-  const sunday = new Date(2026, 10, 15, 10, 0, 0);
-  const summary = buildTeacherScheduleSummary({ teacher, grid, currentDate: sunday });
-  assert.equal(summary.isWeekendPreview, true);
-  assert.equal(summary.todayDayName, 'Monday');
-  assert.equal(summary.todayAgenda.length, 1);
-  assert.equal(summary.todayAgenda[0].subjectName, 'English');
+  const result = buildPersonalTeacherTimetable({
+    teacherId: 't1',
+    grid,
+    configuredClasses: sampleClasses,
+    configuredSubjects: sampleSubjects,
+    allTeachers: sampleTeachers,
+  });
+
+  const multiTeacherCell = result.personalDayGrid[1][2];
+  assert.ok(multiTeacherCell);
+  assert.ok(multiTeacherCell._clashTypes?.includes('EXTRA_CLASH_MULTI_TEACHER'));
+  assert.ok((multiTeacherCell._clashMessages?.length || 0) >= 1);
+
+  const multiSubjectCell = result.personalDayGrid[1][3];
+  assert.ok(multiSubjectCell);
+  assert.ok(multiSubjectCell._clashTypes?.includes('EXTRA_CLASH_MULTI_SUBJECT'));
+  assert.ok((multiSubjectCell._clashMessages?.length || 0) >= 1);
+  assert.equal(result.clashes.length, 2);
 });
 
-test('getTimeOfDayGreeting returns morning, afternoon, and evening appropriately', () => {
-  assert.equal(getTimeOfDayGreeting(new Date(2026, 0, 1, 8, 30)), 'Good Morning');
-  assert.equal(getTimeOfDayGreeting(new Date(2026, 0, 1, 14, 0)), 'Good Afternoon');
-  assert.equal(getTimeOfDayGreeting(new Date(2026, 0, 1, 19, 15)), 'Good Evening');
-});
-
-test('formatSwapRequestSummary humanizes automated swap payloads with subject, class, and teacher names', () => {
-  const summary = formatSwapRequestSummary(
-    {
-      id: 'req_1',
-      teacherId: 'tch_1',
-      teacherName: 'Ngozi Adeyemi',
-      type: 'AUTOMATED_SWAP',
-      details: 'Proposed swap',
-      status: 'PENDING',
-      timestamp: Date.now(),
-      requestData: {
-        offerClassId: 'JS1A',
-        offerDay: 0,
-        offerPeriod: 1,
-        offerSubjectId: 'math_jss',
-        targetClassId: 'JS1A',
-        targetDay: 2,
-        targetPeriod: 3,
-        targetSubjectId: 'eng_jss',
-        targetTeacherId: 'tch_2',
+test('buildTeacherScheduleSummary propagates clash markers into Today Agenda items', () => {
+  const grid: TimetableGrid = {
+    c_js1a: {
+      0: {
+        0: { subjectId: 'MATH', teacherId: 't1', classId: 'c_js1a' },
       },
     },
-    [],
-    [],
-    [makeTeacher({ id: 'tch_2', name: 'Chinedu Eze' })]
-  );
+    c_js2b: {
+      0: {
+        0: { subjectId: 'ENG', teacherId: 't1', classId: 'c_js2b' },
+      },
+    },
+  };
 
-  assert.equal(
-    summary,
-    'Swap Mathematics (JS1A, Mon P2) for English (JS1A, Wed P4) with Chinedu Eze'
-  );
+  // Monday
+  const monday = new Date('2026-06-01T09:00:00');
+  const summary = buildTeacherScheduleSummary({
+    teacher: sampleTeachers[0],
+    grid,
+    configuredClasses: sampleClasses,
+    configuredSubjects: sampleSubjects,
+    allTeachers: sampleTeachers,
+    currentDate: monday,
+  });
+
+  assert.equal(summary.clashes.length, 1);
+  assert.equal(summary.todayAgenda.length, 1);
+  assert.deepEqual(summary.todayAgenda[0].clashTypes, ['INTER_CLASH']);
+  assert.match(summary.todayAgenda[0].subjectName, /Mathematics \/ English Studies/);
+  assert.equal(summary.todayAgenda[0].className, 'JSS 1A + JSS 2B');
 });

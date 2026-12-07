@@ -3,7 +3,7 @@ import { AppSettings, Teacher, Room, Subject, TimetableGrid as TGridType } from 
 import { DAYS, ALL_SUBJECTS } from '../constants';
 import { storage } from '../services/storage';
 import { buildBellSchedule } from '../services/bellSchedule';
-import { Lock, Clock, BookOpen, Calendar } from 'lucide-react';
+import { Lock, Clock, BookOpen, Calendar, AlertTriangle } from 'lucide-react';
 
 interface Props {
   timetable: TGridType | null;
@@ -242,39 +242,73 @@ export const TimetableGrid: React.FC<Props> = ({
                   const cell = (rawCell && rawCell.classId && rawCell.classId !== classId && classId !== 'MY_SCHEDULE') ? null : rawCell;
                   const isWorship = cell?.subjectId === 'WORSHIP';
                   const subObj = cell ? resolveSubject(cell.subjectId) : undefined;
-                  const subName = cell ? (isWorship ? 'Worship' : getSubjectName(cell.subjectId)) : '';
+                  const subName = cell ? (isWorship ? 'Worship' : ((cell as any)?._displaySubject || getSubjectName(cell.subjectId))) : '';
                   const teacherName = cell && !isWorship ? getTeacherNames(cell) : '';
                   const displayClass = (cell as any)?._displayClass;
+                  const clashTypes = (((cell as any)?._clashTypes) || []) as (
+                    | 'INTER_CLASH'
+                    | 'EXTRA_CLASH_MULTI_TEACHER'
+                    | 'EXTRA_CLASH_MULTI_SUBJECT'
+                  )[];
+                  const clashMessages = (((cell as any)?._clashMessages) || []) as string[];
+                  const interclashClasses = (((cell as any)?._interclashClasses) || []) as {
+                    classId: string;
+                    className: string;
+                    subjectId: string;
+                    subjectName: string;
+                  }[];
+                  const hasInterclash = clashTypes.includes('INTER_CLASH');
+                  const hasExtraclash =
+                    clashTypes.includes('EXTRA_CLASH_MULTI_TEACHER') ||
+                    clashTypes.includes('EXTRA_CLASH_MULTI_SUBJECT');
+                  const hasClash = hasInterclash || hasExtraclash;
+                  const clashBadgeLabel =
+                    hasInterclash && hasExtraclash
+                      ? 'INTER + EXTRA'
+                      : hasInterclash
+                        ? 'INTERCLASH'
+                        : 'EXTRA CLASH';
                   const roomObj = cell?.roomId ? rooms.find(r => r.id === cell.roomId) : null;
                   const roomLabel = roomObj ? roomObj.name : cell?.roomId;
                   const styleClass = isWorship
                     ? isDark
                       ? 'bg-amber-500/20 text-amber-100 border-amber-400/40 font-bold'
                       : 'bg-amber-50 text-amber-900 border-amber-200 font-bold'
-                    : (cell ? getSubjectStyle(cell.subjectId, subObj?.code, isDark) : '');
+                    : hasInterclash
+                      ? isDark
+                        ? 'bg-rose-950/85 text-rose-100 border-rose-400 ring-2 ring-rose-500/80'
+                        : 'bg-rose-50 text-rose-950 border-rose-500 ring-2 ring-rose-500/70'
+                      : hasExtraclash
+                        ? isDark
+                          ? 'bg-orange-950/80 text-orange-100 border-orange-400 ring-2 ring-orange-500/80'
+                          : 'bg-orange-50 text-orange-950 border-orange-500 ring-2 ring-orange-500/70'
+                        : (cell ? getSubjectStyle(cell.subjectId, subObj?.code, isDark) : '');
 
                   return (
                     <td
                       key={i}
                       onClick={() => onCellClick && onCellClick(d, col.index!)}
-                      className={`p-1.5 border-r h-20 text-center relative transition-colors last:border-r-0 ${isDark ? darkCellBorder : 'border-slate-200/70'} ${
+                      className={`p-1.5 border-r min-h-20 h-20 text-center relative transition-colors last:border-r-0 ${isDark ? darkCellBorder : 'border-slate-200/70'} ${
                         onCellClick ? (isDark ? 'cursor-pointer hover:bg-white/5' : 'cursor-pointer hover:bg-blue-50/50') : ''
                       }`}
                     >
                       {cell ? (
-                        <div className={`h-full w-full rounded-lg p-2 border flex flex-col justify-between transition-colors relative ${
-                          cell.subjectId === 'FREE'
-                            ? isDark
-                              ? 'bg-white/5 border-white/10 text-slate-400'
-                              : 'bg-slate-50 border-slate-200/70 text-slate-400'
-                            : styleClass
-                        }`}>
-                          {cell.isManual && !isWorship && (
+                        <div
+                          title={clashMessages.length > 0 ? clashMessages.join('\n') : undefined}
+                          className={`min-h-full h-full w-full rounded-lg p-2 border flex flex-col justify-between transition-colors relative ${
+                            cell.subjectId === 'FREE'
+                              ? isDark
+                                ? 'bg-white/5 border-white/10 text-slate-400'
+                                : 'bg-slate-50 border-slate-200/70 text-slate-400'
+                              : styleClass
+                          }`}
+                        >
+                          {cell.isManual && !isWorship && !hasClash && (
                             <div className={`absolute top-1 right-1 ${isDark ? 'text-amber-300' : 'text-amber-600'}`} title="Manual Lock">
                               <Lock className="w-3 h-3" />
                             </div>
                           )}
-                          {cell.isDouble && (
+                          {cell.isDouble && !hasClash && (
                             <div
                               className={`absolute top-1 left-1 text-white text-[8px] font-bold px-1 rounded ${
                                 isPurpleDark ? 'bg-violet-600' : isDark ? 'bg-cyan-600' : 'bg-blue-600'
@@ -282,6 +316,16 @@ export const TimetableGrid: React.FC<Props> = ({
                               title="Double Period"
                             >
                               2X
+                            </div>
+                          )}
+                          {hasClash && (
+                            <div
+                              className={`inline-flex items-center justify-center gap-1 self-center px-1.5 py-0.5 rounded text-[8px] font-extrabold uppercase tracking-wider text-white mb-0.5 ${
+                                hasInterclash ? 'bg-rose-600' : 'bg-orange-600'
+                              }`}
+                            >
+                              <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                              <span>{clashBadgeLabel}</span>
                             </div>
                           )}
                           {cell.lessonNote && (
@@ -295,19 +339,27 @@ export const TimetableGrid: React.FC<Props> = ({
                             </div>
                           )}
 
-                          <div className={`font-bold text-[11px] leading-tight truncate mt-0.5 ${isWorship ? (isDark ? 'text-amber-200 tracking-wide uppercase' : 'text-amber-800 tracking-wide uppercase') : ''}`}>
+                          <div className={`font-bold text-[11px] leading-tight truncate ${hasClash ? '' : 'mt-0.5'} ${isWorship ? (isDark ? 'text-amber-200 tracking-wide uppercase' : 'text-amber-800 tracking-wide uppercase') : ''}`}>
                             {subName}
                           </div>
 
                           {cell.subjectId !== 'FREE' && (
-                            <div className="text-[10px] font-semibold opacity-90 truncate font-mono tabular-nums mt-0.5 flex flex-col">
+                            <div className="text-[10px] font-semibold opacity-90 font-mono tabular-nums mt-0.5 flex flex-col">
                               {isWorship ? (
                                 <span className={`text-[9px] font-semibold ${isDark ? 'text-amber-200/80' : 'text-amber-700'}`}>Non-Teaching</span>
+                              ) : interclashClasses.length > 1 ? (
+                                <div className="flex flex-col gap-0.5 text-[9px] leading-tight">
+                                  {interclashClasses.map((occ, idx) => (
+                                    <span key={`${occ.classId}-${occ.subjectId}-${idx}`} className="truncate font-bold">
+                                      {occ.className}: {occ.subjectName}
+                                    </span>
+                                  ))}
+                                </div>
                               ) : (
                                 <>
-                                  <span>{displayClass || teacherName}</span>
+                                  <span className="truncate">{displayClass || teacherName}</span>
                                   {roomLabel && (
-                                    <span className={`text-[9px] font-bold ${isPurpleDark ? 'text-violet-300' : isDark ? 'text-cyan-300' : 'text-blue-700'}`}>
+                                    <span className={`text-[9px] font-bold truncate ${isPurpleDark ? 'text-violet-300' : isDark ? 'text-cyan-300' : 'text-blue-700'}`}>
                                       {roomLabel}
                                     </span>
                                   )}

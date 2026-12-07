@@ -397,6 +397,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
         todayDayName: 'Monday',
         isWeekendPreview: false,
         todayAgenda: [],
+        clashes: [],
       };
     }
     return buildTeacherScheduleSummary({
@@ -404,10 +405,11 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       grid,
       configuredSubjects,
       configuredClasses,
+      allTeachers,
       rooms,
       settings,
     });
-  }, [teacher, grid, configuredSubjects, configuredClasses, rooms, settings]);
+  }, [teacher, grid, configuredSubjects, configuredClasses, allTeachers, rooms, settings]);
 
   const resolvedSubjects = useMemo(() => {
     if (!teacher) return [];
@@ -1950,11 +1952,28 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       </div>
                     ) : (
                       <div className={theme.divider}>
-                        {scheduleSummary.todayAgenda.map(item => (
+                        {scheduleSummary.todayAgenda.map(item => {
+                          const hasInterclash = item.clashTypes?.includes('INTER_CLASH');
+                          const hasExtraclash =
+                            item.clashTypes?.includes('EXTRA_CLASH_MULTI_TEACHER') ||
+                            item.clashTypes?.includes('EXTRA_CLASH_MULTI_SUBJECT');
+                          const hasClash = Boolean(hasInterclash || hasExtraclash);
+                          return (
                           <div
                             key={`${item.dayIndex}-${item.periodIndex}-${item.classId}`}
+                            title={item.clashMessages?.join('\n')}
                             className={`px-5 py-3.5 flex items-center justify-between gap-3 transition ${
-                              theme.isDark ? 'hover:bg-white/[0.04]' : 'hover:bg-white/60'
+                              hasInterclash
+                                ? theme.isDark
+                                  ? 'bg-rose-950/45 border-l-4 border-l-rose-500'
+                                  : 'bg-rose-50/90 border-l-4 border-l-rose-500'
+                                : hasExtraclash
+                                  ? theme.isDark
+                                    ? 'bg-orange-950/40 border-l-4 border-l-orange-500'
+                                    : 'bg-orange-50/90 border-l-4 border-l-orange-500'
+                                  : theme.isDark
+                                    ? 'hover:bg-white/[0.04]'
+                                    : 'hover:bg-white/60'
                             }`}
                           >
                             <div className="flex items-center gap-3 min-w-0">
@@ -1965,11 +1984,32 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </div>
                               </div>
                               <div className="min-w-0">
-                                <div className={`text-sm font-bold truncate ${theme.textPrimary}`}>{item.subjectName}</div>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <div className={`text-sm font-bold truncate ${theme.textPrimary}`}>{item.subjectName}</div>
+                                  {hasClash && (
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider text-white ${
+                                        hasInterclash ? 'bg-rose-600' : 'bg-orange-600'
+                                      }`}
+                                    >
+                                      <AlertTriangle size={11} />
+                                      {hasInterclash && hasExtraclash
+                                        ? 'Inter + Extra Clash'
+                                        : hasInterclash
+                                          ? 'Interclash'
+                                          : 'Extra Clash'}
+                                    </span>
+                                  )}
+                                </div>
                                 <div className={`text-xs truncate ${theme.textSecondary}`}>
                                   {item.className}
                                   {item.roomName ? ` · ${item.roomName}` : ''}
                                 </div>
+                                {hasClash && item.clashMessages?.[0] && (
+                                  <div className={`text-[11px] font-semibold mt-0.5 ${hasInterclash ? (theme.isDark ? 'text-rose-300' : 'text-rose-700') : (theme.isDark ? 'text-orange-300' : 'text-orange-700')}`}>
+                                    {item.clashMessages[0]}
+                                  </div>
+                                )}
                               </div>
                             </div>
 
@@ -1993,7 +2033,8 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                               <span>{item.hasLessonNote ? 'Edit Note' : '+ Add Note'}</span>
                             </button>
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </section>
@@ -2115,6 +2156,35 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     </button>
                   </div>
                 </div>
+
+                {scheduleSummary.clashes.length > 0 && (
+                  <div
+                    className={`mb-5 p-4 rounded-2xl border space-y-2 ${
+                      theme.isDark
+                        ? 'bg-rose-950/50 border-rose-500/50 text-rose-100'
+                        : 'bg-rose-50 border-rose-300 text-rose-950'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold">
+                      <AlertTriangle size={16} className={theme.isDark ? 'text-rose-400 shrink-0' : 'text-rose-600 shrink-0'} />
+                      <span>
+                        {scheduleSummary.clashes.length} Timetable Slot{' '}
+                        {scheduleSummary.clashes.length === 1 ? 'Clash Detected' : 'Clashes Detected'} in Your Personal Schedule
+                      </span>
+                    </div>
+                    <ul className="space-y-1 text-xs font-medium pl-6 list-disc">
+                      {scheduleSummary.clashes.map(clash => (
+                        <li key={`${clash.dayIndex}-${clash.periodIndex}`}>
+                          <strong className="font-bold">
+                            {clash.dayName} {clash.periodLabel} (
+                            {clash.kinds.includes('INTER_CLASH') ? 'Interclash' : 'Extra Clash'}):
+                          </strong>{' '}
+                          {clash.messages.join(' ')}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {scheduleSummary.personalGrid ? (
                   <TimetableGridView

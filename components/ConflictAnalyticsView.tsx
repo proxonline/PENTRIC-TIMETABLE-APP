@@ -855,7 +855,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
                     onClick={() => setSelectedSlot(null)}
                     className="studio-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-semibold"
                   >
-                    <span>Pinned: {DAYS[selectedSlot.day]} {PERIODS[selectedSlot.period]?.label}</span>
+                    <span>Pinned: {DAYS[selectedSlot.day]} {bellPeriods[selectedSlot.period]?.label}</span>
                     <X size={13} />
                   </button>
                 )}

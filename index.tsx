@@ -175,7 +175,6 @@ const App = () => {
         window.removeEventListener('offline', handleOffline);
         splashTimersRef.current.forEach(t => clearTimeout(t));
         splashTimersRef.current = [];
-        if (walkthroughTimer) clearTimeout(walkthroughTimer);
         clearTimeout(maxWaitTimer);
         clearInterval(syncInterval);
         unsubConn();

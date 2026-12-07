@@ -336,6 +336,19 @@ export interface Teacher {
   updatedAt?: number;
 }
 
+export type PersonalSlotClashKind =
+  | 'INTER_CLASH'
+  | 'EXTRA_CLASH_MULTI_TEACHER'
+  | 'EXTRA_CLASH_MULTI_SUBJECT';
+
+export interface PersonalSlotOccurrence {
+  classId: string;
+  className: string;
+  subjectId: string;
+  subjectName: string;
+  subjectCode?: string;
+}
+
 export interface TimetableCell {
   subjectId: string;
   teacherId: string; // Primary teacher (or SYSTEM)
@@ -348,6 +361,10 @@ export interface TimetableCell {
   lessonLink?: string;
   _realClassId?: string;
   _displayClass?: string;
+  _displaySubject?: string;
+  _clashTypes?: PersonalSlotClashKind[];
+  _clashMessages?: string[];
+  _interclashClasses?: PersonalSlotOccurrence[];
   classId?: string;
 }
 

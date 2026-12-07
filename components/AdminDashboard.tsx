@@ -5,8 +5,10 @@ import { generateTimetable, detectGridConflicts } from '../services/generator';
 import { getEligibleSubjectsForClass, isSubjectEligibleForClass, getSubjectStream, getClassStream } from '../services/curriculum_eligibility';
 import { checkTeacherBusyAtSlot, findTimetableClashes, validateAutomatedSwap } from '../services/clashDetection';
 import { evaluateManualPlacement } from '../services/manualPlacement';
-import { ALL_CLASSES, ALL_SUBJECTS, DAYS, PERIODS, TIMETABLE_CONFIG } from '../constants';
+import { ALL_CLASSES, ALL_SUBJECTS, DAYS, TIMETABLE_CONFIG } from '../constants';
 import { LogEntry, TimetableGrid as GridType, Teacher, SwapRequest, AdminUser, AdminTier, AppNotification, Class, Subject, AppSettings, ChatMessage, Conflict, Availability, OptimizationGoal, DistributionMode, ReasoningReport, Room, TeacherAbsence, AuditLogEntry, AcademicLevel, SlotBudgetInfo, AIFixSuggestion, TimetableMetadata, ClassCompletionStatus, ClassAuditReport, ClassSubjectAudit } from '../types';
+import { buildBellSchedule } from '../services/bellSchedule';
+import { buildPersonalTeacherTimetable } from '../services/teacherDashboardUtils';
 import { auditTimetableSchedule, suggestConflictFix, analyzeTimetableLightningFast } from '../services/ai';
 import { TimetableGrid } from './TimetableGrid';
 import { ManualTimetableBuilder } from './ManualTimetableBuilder';
@@ -376,7 +378,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   const [generationStatus, setGenerationStatus] = useState('');
   const [showCellEditModal, setShowCellEditModal] = useState<{d: number, p: number, cell: any} | null>(null);
   const [cellEditForm, setCellEditForm] = useState<{subjectId: string, teacherId: string, roomId?: string}>({subjectId: '', teacherId: '', roomId: ''});
-  const [modalType, setModalType] = useState<'ADMIN' | 'CLASS' | 'SUBJECT' | 'TEACHER' | 'ROOM' | null>(null);
+  const [modalType, setModalType] = useState<'ADMIN' | 'CLASS' | 'SUBJECT' | 'TEACHER' | null>(null);
+  const [confirmSystemReset, setConfirmSystemReset] = useState(false);
+  const bellSchedule = useMemo(() => buildBellSchedule(settings), [settings]);
   const [entityForm, setEntityForm] = useState<any>({});
   const [toast, setToast] = useState<{message: string, type: 'INFO'|'ALERT'|'SUCCESS'} | null>(null);
   const [unsavedSettings, setUnsavedSettings] = useState(false);
@@ -403,8 +407,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   const [genReportTab, setGenReportTab] = useState<'AUDIT' | 'FEASIBILITY' | 'LOGS'>('AUDIT');
   const [auditClassSearch, setAuditClassSearch] = useState('');
   const [preserveManualEdits, setPreserveManualEdits] = useState(false);
-  const [optimizationGoal, setOptimizationGoal] = useState<OptimizationGoal>('BALANCED');
-  const [distributionMode, setDistributionMode] = useState<DistributionMode>('CORE_MORNING');
+  const [optimizationGoal, setOptimizationGoal] = useState<OptimizationGoal>(() => settings.defaultOptimizationGoal || 'BALANCED');
+  const [distributionMode, setDistributionMode] = useState<DistributionMode>(() => settings.defaultDistributionMode || 'CORE_MORNING');
   const [reasoningReport, setReasoningReport] = useState<ReasoningReport | null>(null);
   const [aiAuditResult, setAiAuditResult] = useState<any>(null);
   const [isAuditingWithAI, setIsAuditingWithAI] = useState(false);
@@ -759,7 +763,12 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
     const vSettings = storage.getKeyVersion(K.SETTINGS);
     if (!unsavedSettingsRef.current && prev[K.SETTINGS] !== vSettings) {
       prev[K.SETTINGS] = vSettings;
-      setSettings(storage.getSettings());
+      const latestSettings = storage.getSettings();
+      setSettings(latestSettings);
+      if (!isGenerating) {
+        setOptimizationGoal(latestSettings.defaultOptimizationGoal || 'BALANCED');
+        setDistributionMode(latestSettings.defaultDistributionMode || 'CORE_MORNING');
+      }
     }
 
     const vChat = storage.getKeyVersion(K.CHAT);
@@ -865,7 +874,21 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 setGenerationProgress(p);
                 setGenerationStatus(log.message);
             }, 
-            { goal: optimizationGoal, forceSinglePeriods: true, preserveManualEdits, distributionMode },
+            {
+              goal: optimizationGoal,
+              forceSinglePeriods: true,
+              preserveManualEdits,
+              distributionMode,
+              maxConsecutiveTeacherPeriods: settings.maxConsecutiveTeacherPeriods,
+              maxWeeklyPeriodsPerTeacher: settings.maxWeeklyPeriodsPerTeacher,
+              respectTeacherPreferences: settings.respectTeacherPreferences,
+              style: {
+                allowMorningDoubles: true,
+                heavySubjectLimitPerDay: 2,
+                scienceConsecutiveAllowed: true,
+                fridayRelaxation: settings.fridayRelaxation,
+              },
+            },
             grid || {}, 
             (syncGrid) => {
                 setDraftGrid(syncGrid);
@@ -940,7 +963,6 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       }
       else if (type === 'CLASS') storage.deleteClass(id);
       else if (type === 'SUBJECT') storage.deleteSubject(id);
-      else if (type === 'ROOM') storage.deleteRoom(id);
       else if (type === 'ADMIN') {
           if (admins.length <= 1) { showToast('Cannot delete last admin', 'ALERT'); setDeleteModal(null); return; }
           storage.deleteAdmin(id);
@@ -951,7 +973,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       setDeleteModal(null);
   };
 
-  const openEditModal = (type: 'TEACHER'|'CLASS'|'SUBJECT'|'ADMIN'|'ROOM', item: any) => {
+  const openEditModal = (type: 'TEACHER'|'CLASS'|'SUBJECT'|'ADMIN', item: any) => {
       setModalType(type);
       setEntityForm({...item}); // Spread to avoid mutation
   };
@@ -963,11 +985,18 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       if (modalType === 'TEACHER') {
           // Preserve existing data if editing, otherwise defaults
           const existing = teachers.find(t => t.id === entityForm.id);
+          const parsedMaxWeekly = parseInt(entityForm.maxPeriodsPerWeek, 10);
+          const maxPeriodsPerWeek = !Number.isNaN(parsedMaxWeekly) && parsedMaxWeekly > 0
+            ? Math.min(TIMETABLE_CONFIG.INSTRUCTIONAL_SLOTS, Math.max(1, parsedMaxWeekly))
+            : undefined;
+          const cleanPassword = typeof entityForm.password === 'string' && entityForm.password.trim()
+            ? entityForm.password.trim()
+            : undefined;
           const teacherData: Teacher = {
               ...(existing || {
                   id, 
                   username: entityForm.username || (entityForm.name || 'teacher').toLowerCase().replace(/\s/g, ''),
-                  password: 'password', // Default
+                  password: cleanPassword || 'password',
                   recoveryCode: '123456',
                   isCompleted: false,
                   subjectsTaught: [],
@@ -981,8 +1010,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                   }, {} as any) as Record<number, Record<number, Availability>>
               }),
               name: entityForm.name,
-              // Fix: ensure username is updated if provided in form
               username: entityForm.username || existing?.username || (entityForm.name || 'teacher').toLowerCase().replace(/\s/g, ''),
+              maxPeriodsPerWeek,
+              ...(cleanPassword ? { password: cleanPassword } : {}),
           };
           storage.saveTeacher(teacherData);
       }
@@ -1020,15 +1050,6 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
               maxPerDay,
               preferredTeacherId: entityForm.preferredTeacherId,
               color: entityForm.color
-          });
-      }
-      else if (modalType === 'ROOM') {
-          storage.saveRoom({
-              id,
-              name: entityForm.name,
-              capacity: parseInt(entityForm.capacity) || 30,
-              category: entityForm.category || 'GENERAL',
-              features: entityForm.features ? (Array.isArray(entityForm.features) ? entityForm.features : String(entityForm.features).split(',').map((s: string) => s.trim())) : []
           });
       }
       else if (modalType === 'ADMIN') {
@@ -1074,11 +1095,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
   const handleSaveSettings = () => {
       storage.saveSettings(settings);
+      setOptimizationGoal(settings.defaultOptimizationGoal || 'BALANCED');
+      setDistributionMode(settings.defaultDistributionMode || 'CORE_MORNING');
       setUnsavedSettings(false);
       showToast('System settings updated successfully', 'SUCCESS');
   };
 
   const handleSystemReset = async () => {
+      setConfirmSystemReset(false);
       await storage.resetSystem();
       showToast('System Factory Reset Complete', 'ALERT');
       setTimeout(() => window.location.reload(), 1500);
@@ -1211,7 +1235,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
   const handleCellClick = (d: number, p: number) => {
       if (!selectedClassId || currentUser?.tier === 'SUPPORT_ADMIN') return;
-      const periodsCount = settings.periodsPerDay || 8;
+      const periodsCount = TIMETABLE_CONFIG.PERIODS_PER_DAY;
       // Rule 2: Friday worship — final two periods only (reserved)
       if (d === 4 && p >= periodsCount - 2) {
           showToast(`Friday final two periods (P${periodsCount - 1} & P${periodsCount}) are strictly reserved for Worship.`, 'INFO');
@@ -1229,7 +1253,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       const targetGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : grid;
       const newGrid = targetGrid ? JSON.parse(JSON.stringify(targetGrid)) : {};
       const { d, p } = showCellEditModal;
-      const periodsCount = settings.periodsPerDay || 8;
+      const periodsCount = TIMETABLE_CONFIG.PERIODS_PER_DAY;
 
       if (!newGrid[selectedClassId]) newGrid[selectedClassId] = {};
       if (!newGrid[selectedClassId][d]) newGrid[selectedClassId][d] = {};
@@ -1640,19 +1664,33 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 
                 {/* --- CLEAN EXECUTIVE ADMIN DASHBOARD --- */}
                 {activeView === 'DASHBOARD' && (() => {
+                    const classIdSet = new Set(classes.map(c => c.id));
                     let totalSlotsScheduled = 0;
                     if (grid) {
                         for (const cId in grid) {
-                            for (let d = 0; d < 5; d++) {
-                                for (let p = 0; p < (settings.periodsPerDay || 8); p++) {
-                                    const cell = grid[cId]?.[d]?.[p];
-                                    if (cell && cell.subjectId !== 'FREE') {
+                            if (cId === '_revisionId' || (classIdSet.size > 0 && !classIdSet.has(cId))) continue;
+                            for (let d = 0; d < DAYS.length; d++) {
+                                for (let p = 0; p < TIMETABLE_CONFIG.PERIODS_PER_DAY; p++) {
+                                    const rawCell = (grid as any)[cId]?.[d]?.[p];
+                                    const cell = Array.isArray(rawCell) ? rawCell[0] : rawCell;
+                                    if (cell && cell.subjectId && cell.subjectId !== 'FREE' && cell.subjectId !== 'WORSHIP') {
                                         totalSlotsScheduled++;
                                     }
                                 }
                             }
                         }
                     }
+
+                    const hasPublishedGrid = Boolean(grid && Object.keys(grid).some(k => k !== '_revisionId' && (classIdSet.size === 0 || classIdSet.has(k))));
+                    const isPublishedLive = hasPublishedGrid && totalSlotsScheduled > 0 && timetableMetadata.revisionId > 0 && timetableMetadata.status !== 'DRAFT';
+                    const totalTargetSlots = classes.length * TIMETABLE_CONFIG.INSTRUCTIONAL_SLOTS;
+                    const completionPct = hasPublishedGrid && totalTargetSlots > 0
+                        ? Math.min(100, Math.round((totalSlotsScheduled / totalTargetSlots) * 100))
+                        : 0;
+                    const liveClashReport = hasPublishedGrid
+                        ? findTimetableClashes(grid, classes, teachers, subjects)
+                        : { hasClashes: false, interclashes: [], extraclashMultiTeacher: [], extraclashMultiSubject: [], summaryMessages: [] };
+                    const liveClashCount = liveClashReport.summaryMessages.length;
 
                     const pendingRequests = requests.filter(r => r.status === 'PENDING').length;
                     const onlineTeachers = teachers.filter(t => t.lastActive && Date.now() - t.lastActive < 120000).length;
@@ -1668,8 +1706,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         <span className="px-2.5 py-0.5 rounded-lg text-xs font-bold bg-white/10 text-cyan-200 border border-white/15">
                                             {settings.currentSession} • {settings.currentTerm}
                                         </span>
-                                        <span className={`px-2.5 py-0.5 rounded-lg text-xs font-bold border ${grid ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/30' : 'bg-amber-500/20 text-amber-200 border-amber-400/30'}`}>
-                                            {grid ? 'Timetable Published' : 'Draft Mode'}
+                                        <span className={`px-2.5 py-0.5 rounded-lg text-xs font-bold border ${isPublishedLive ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/30' : 'bg-amber-500/20 text-amber-200 border-amber-400/30'}`}>
+                                            {isPublishedLive ? `Timetable Published • Rev #${timetableMetadata.revisionId}` : hasDraft ? 'Draft Ready for Review' : 'Draft Mode'}
                                         </span>
                                     </div>
                                     <h1 className="text-2xl md:text-3xl font-black text-white tracking-tight">
@@ -1787,9 +1825,15 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         </div>
                                     </div>
                                     <div className="text-3xl font-black font-mono-num text-slate-900 dark:text-white">{totalSlotsScheduled}</div>
-                                    <div className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold mt-1 flex items-center gap-1">
+                                    <div className={`text-xs font-semibold mt-1 flex items-center gap-1 ${
+                                        isPublishedLive
+                                            ? completionPct === 100
+                                                ? 'text-emerald-600 dark:text-emerald-400'
+                                                : 'text-amber-600 dark:text-amber-400'
+                                            : 'text-slate-400 dark:text-slate-500'
+                                    }`}>
                                         <CheckCircle2 size={13} />
-                                        <span>100% Scheduled</span>
+                                        <span>{isPublishedLive ? `${completionPct}% Scheduled` : 'Not Published'}</span>
                                     </div>
                                 </div>
                             </div>
@@ -1804,29 +1848,44 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <Calendar size={18} className="text-blue-600 dark:text-blue-400" />
                                             Timetable Overview
                                         </h2>
-                                        <span className="text-xs font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-1 rounded-full border border-emerald-100 dark:border-emerald-800/70">
-                                            0 Clashes
+                                        <span className={`text-xs font-bold px-2.5 py-1 rounded-full border ${
+                                            !isPublishedLive
+                                                ? 'text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                                                : liveClashCount === 0
+                                                    ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 border-emerald-100 dark:border-emerald-800/70'
+                                                    : 'text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800/70'
+                                        }`}>
+                                            {!isPublishedLive ? 'Draft #0' : `${liveClashCount} ${liveClashCount === 1 ? 'Clash' : 'Clashes'}`}
                                         </span>
                                     </div>
 
                                     <div className="space-y-2">
                                         <div className="flex justify-between text-xs font-semibold text-slate-600 dark:text-slate-300">
-                                            <span>Curriculum Completion</span>
-                                            <span>100%</span>
+                                            <span>Instructional Slot Fill</span>
+                                            <span>{completionPct}%</span>
                                         </div>
                                         <div className="w-full h-2.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
-                                            <div className="h-full bg-emerald-500 rounded-full w-full" />
+                                            <div
+                                                className={`h-full rounded-full transition-all duration-300 ${
+                                                    liveClashCount > 0 ? 'bg-amber-500' : 'bg-emerald-500'
+                                                }`}
+                                                style={{ width: `${completionPct}%` }}
+                                            />
                                         </div>
                                     </div>
 
                                     <div className="grid grid-cols-2 gap-3 pt-2 text-xs text-slate-600 dark:text-slate-300">
                                         <div className="p-3 bg-slate-50 dark:bg-slate-800/70 rounded-xl border border-slate-100 dark:border-slate-800">
-                                            <span className="text-slate-400 dark:text-slate-400 block text-[11px] mb-0.5">Morning Cores</span>
-                                            <strong className="text-slate-800 dark:text-slate-100">Periods 1–4 Strict</strong>
+                                            <span className="text-slate-400 dark:text-slate-400 block text-[11px] mb-0.5">Distribution Brain</span>
+                                            <strong className="text-slate-800 dark:text-slate-100">
+                                                {distributionMode === 'EVEN_RANDOM' ? 'Even Random Spread' : 'Periods 1–4 Strict'}
+                                            </strong>
                                         </div>
                                         <div className="p-3 bg-slate-50 dark:bg-slate-800/70 rounded-xl border border-slate-100 dark:border-slate-800">
                                             <span className="text-slate-400 dark:text-slate-400 block text-[11px] mb-0.5">Friday Worship</span>
-                                            <strong className="text-slate-800 dark:text-slate-100">Periods 7 & 8 Reserved</strong>
+                                            <strong className="text-slate-800 dark:text-slate-100">
+                                                Periods {TIMETABLE_CONFIG.PERIODS_PER_DAY - 1} & {TIMETABLE_CONFIG.PERIODS_PER_DAY} Reserved
+                                            </strong>
                                         </div>
                                     </div>
 
@@ -1911,7 +1970,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
                             <div>
                                 <h1 className="text-3xl font-black text-slate-900 dark:text-white">Configuration</h1>
-                                <p className="text-slate-500 dark:text-slate-400">Manage system parameters and academic constraints.</p>
+                                <p className="text-slate-500 dark:text-slate-400">Configure institution identity, live bell schedule timings, and solver rules.</p>
                             </div>
                             {unsavedSettings && (
                                 <button onClick={handleSaveSettings} className="px-6 py-3 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 shadow-sm flex items-center justify-center gap-2 w-full md:w-auto">
@@ -1949,61 +2008,162 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </div>
                             </section>
 
-                            {/* Time Configuration */}
+                            {/* Real Bell Schedule Configurator */}
                             <section className="bg-white dark:bg-slate-900 rounded-2xl p-8 shadow-sm border border-slate-200 dark:border-slate-800">
                                 <div className="flex items-center gap-3 mb-6">
                                     <div className="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center"><CalendarClock size={20}/></div>
-                                    <h2 className="text-xl font-bold text-slate-800 dark:text-slate-100">Time Configuration</h2>
-                                </div>
-                                <div className="space-y-5">
-                                    <div className="flex items-center justify-between p-4 bg-slate-50 dark:bg-slate-800/70 rounded-xl border border-slate-100 dark:border-slate-800 opacity-85">
-                                        <div>
-                                            <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                                                <span>Saturday School</span>
-                                                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300 uppercase">Standard OTA</span>
-                                            </div>
-                                            <div className="text-xs text-slate-500 dark:text-slate-400">OTA timetable standard is Monday–Friday (38 instructional teaching slots)</div>
-                                        </div>
-                                        <div className="text-xs font-bold text-slate-500 dark:text-slate-300 px-3 py-1.5 bg-slate-200/60 dark:bg-slate-700 rounded-lg">
-                                            Mon–Fri (38 Slots)
-                                        </div>
+                                    <div>
+                                        <h2 className="text-xl font-bold text-slate-800 dark:text-slate-100">Bell Schedule</h2>
+                                        <p className="text-xs text-slate-500 dark:text-slate-400">Applies live to grids, PDFs, Excel exports & teacher calendars</p>
                                     </div>
+                                </div>
+                                <div className="space-y-4">
                                     <div className="grid grid-cols-2 gap-4">
                                         <div>
-                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Periods Per Day</label>
-                                            <input type="number" min="1" max="12" value={settings.periodsPerDay} onChange={(e) => handleSettingChange('periodsPerDay', parseInt(e.target.value))} className="w-full p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"/>
+                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">First Bell Start Time</label>
+                                            <input
+                                                type="time"
+                                                value={settings.schoolStartTime || '08:05'}
+                                                onChange={(e) => handleSettingChange('schoolStartTime', e.target.value || '08:05')}
+                                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"
+                                            />
                                         </div>
                                         <div>
-                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Duration (Mins)</label>
-                                            <input type="number" min="15" max="120" value={settings.periodDuration} onChange={(e) => handleSettingChange('periodDuration', parseInt(e.target.value))} className="w-full p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"/>
+                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Period Duration (Mins)</label>
+                                            <input
+                                                type="number"
+                                                min="20"
+                                                max="90"
+                                                value={settings.periodDuration || 40}
+                                                onChange={(e) => handleSettingChange('periodDuration', Math.max(20, Math.min(90, parseInt(e.target.value, 10) || 40)))}
+                                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Short Break (After P4)</label>
+                                            <input
+                                                type="number"
+                                                min="0"
+                                                max="60"
+                                                value={settings.breakDurationShort ?? 15}
+                                                onChange={(e) => handleSettingChange('breakDurationShort', Math.max(0, Math.min(60, parseInt(e.target.value, 10) || 0)))}
+                                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Lunch Break (After P7)</label>
+                                            <input
+                                                type="number"
+                                                min="0"
+                                                max="90"
+                                                value={settings.breakDurationLong ?? 30}
+                                                onChange={(e) => handleSettingChange('breakDurationLong', Math.max(0, Math.min(90, parseInt(e.target.value, 10) || 0)))}
+                                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"
+                                            />
+                                        </div>
+                                    </div>
+                                    <div className="p-3 bg-slate-50 dark:bg-slate-800/70 rounded-xl border border-slate-100 dark:border-slate-800">
+                                        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">Live Daily Bell Preview (Mon–Fri • {TIMETABLE_CONFIG.INSTRUCTIONAL_SLOTS} Instructional Slots)</div>
+                                        <div className="flex flex-wrap gap-1.5">
+                                            {bellSchedule.columns.map((col, idx) => (
+                                                <span
+                                                    key={idx}
+                                                    className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold ${
+                                                        col.type === 'BREAK'
+                                                            ? 'bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60'
+                                                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700'
+                                                    }`}
+                                                >
+                                                    {col.label}: {col.time}
+                                                </span>
+                                            ))}
                                         </div>
                                     </div>
                                 </div>
                             </section>
 
-                            {/* Constraints */}
+                            {/* Real Solver & Faculty Defaults */}
                             <section className="bg-white dark:bg-slate-900 rounded-2xl p-8 shadow-sm border border-slate-200 dark:border-slate-800">
                                 <div className="flex items-center gap-3 mb-6">
                                     <div className="w-10 h-10 rounded-xl bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400 flex items-center justify-center"><Sliders size={20}/></div>
-                                    <h2 className="text-xl font-bold text-slate-800 dark:text-slate-100">Algorithm Constraints</h2>
+                                    <div>
+                                        <h2 className="text-xl font-bold text-slate-800 dark:text-slate-100">Solver & Faculty Constraints</h2>
+                                        <p className="text-xs text-slate-500 dark:text-slate-400">Enforced during automated timetable generation & fatigue checks</p>
+                                    </div>
                                 </div>
                                 <div className="space-y-5">
                                     <div>
-                                        <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Max Subjects / Teacher</label>
+                                        <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Max Consecutive Teacher Periods (Before Fatigue Alert)</label>
                                         <div className="flex items-center gap-4">
-                                            <input type="range" min="1" max="20" value={settings.maxSubjectsPerTeacher} onChange={(e) => handleSettingChange('maxSubjectsPerTeacher', parseInt(e.target.value))} className="flex-1 accent-blue-600 h-2 bg-slate-100 dark:bg-slate-800 rounded-lg appearance-none cursor-pointer"/>
-                                            <span className="w-12 h-12 flex items-center justify-center bg-slate-100 dark:bg-slate-800 rounded-xl font-bold text-slate-700 dark:text-slate-100">{settings.maxSubjectsPerTeacher}</span>
+                                            <input
+                                                type="range"
+                                                min="2"
+                                                max="6"
+                                                value={settings.maxConsecutiveTeacherPeriods || 4}
+                                                onChange={(e) => handleSettingChange('maxConsecutiveTeacherPeriods', parseInt(e.target.value, 10))}
+                                                className="flex-1 accent-blue-600 h-2 bg-slate-100 dark:bg-slate-800 rounded-lg appearance-none cursor-pointer"
+                                            />
+                                            <span className="w-12 h-12 flex items-center justify-center bg-slate-100 dark:bg-slate-800 rounded-xl font-bold text-slate-700 dark:text-slate-100">{settings.maxConsecutiveTeacherPeriods || 4}</span>
+                                        </div>
+                                    </div>
+                                    <div>
+                                        <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">School Default Weekly Period Cap / Teacher</label>
+                                        <div className="flex items-center gap-4">
+                                            <input
+                                                type="range"
+                                                min="10"
+                                                max="38"
+                                                value={settings.maxWeeklyPeriodsPerTeacher || 30}
+                                                onChange={(e) => handleSettingChange('maxWeeklyPeriodsPerTeacher', parseInt(e.target.value, 10))}
+                                                className="flex-1 accent-blue-600 h-2 bg-slate-100 dark:bg-slate-800 rounded-lg appearance-none cursor-pointer"
+                                            />
+                                            <span className="w-12 h-12 flex items-center justify-center bg-slate-100 dark:bg-slate-800 rounded-xl font-bold text-slate-700 dark:text-slate-100">{settings.maxWeeklyPeriodsPerTeacher || 30}</span>
                                         </div>
                                     </div>
                                     <div className="grid grid-cols-2 gap-4">
                                         <div>
-                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Min Classes</label>
-                                            <input type="number" value={settings.minClassesPerTeacher} onChange={(e) => handleSettingChange('minClassesPerTeacher', parseInt(e.target.value))} className="w-full p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"/>
+                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Default Brain Mode</label>
+                                            <select
+                                                value={settings.defaultDistributionMode || 'CORE_MORNING'}
+                                                onChange={(e) => handleSettingChange('defaultDistributionMode', e.target.value as DistributionMode)}
+                                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-sm text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"
+                                            >
+                                                <option value="CORE_MORNING">Core Morning Strict</option>
+                                                <option value="EVEN_RANDOM">Even Random Mix</option>
+                                            </select>
                                         </div>
                                         <div>
-                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Max Classes</label>
-                                            <input type="number" value={settings.maxClassesPerTeacher} onChange={(e) => handleSettingChange('maxClassesPerTeacher', parseInt(e.target.value))} className="w-full p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"/>
+                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Default Optimization</label>
+                                            <select
+                                                value={settings.defaultOptimizationGoal || 'BALANCED'}
+                                                onChange={(e) => handleSettingChange('defaultOptimizationGoal', e.target.value as OptimizationGoal)}
+                                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-sm text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"
+                                            >
+                                                <option value="BALANCED">Balanced</option>
+                                                <option value="TEACHER_FRIENDLY">Teacher-Friendly</option>
+                                                <option value="STUDENT_FRIENDLY">Student-Friendly</option>
+                                            </select>
                                         </div>
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                                        <label className="flex items-center justify-between p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                                            <span className="text-xs font-bold text-slate-700 dark:text-slate-200">Respect Teacher Availability</span>
+                                            <input
+                                                type="checkbox"
+                                                checked={settings.respectTeacherPreferences !== false}
+                                                onChange={(e) => handleSettingChange('respectTeacherPreferences', e.target.checked)}
+                                                className="w-4 h-4 accent-blue-600"
+                                            />
+                                        </label>
+                                        <label className="flex items-center justify-between p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                                            <span className="text-xs font-bold text-slate-700 dark:text-slate-200">Friday Afternoon Relaxation</span>
+                                            <input
+                                                type="checkbox"
+                                                checked={Boolean(settings.fridayRelaxation)}
+                                                onChange={(e) => handleSettingChange('fridayRelaxation', e.target.checked)}
+                                                className="w-4 h-4 accent-blue-600"
+                                            />
+                                        </label>
                                     </div>
                                 </div>
                             </section>
@@ -2018,9 +2178,33 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     <p className="text-sm text-red-700/80 dark:text-red-300/80 leading-relaxed">
                                         Resetting the system will permanently delete all teachers, classes, subjects, and generated timetables. This action cannot be undone.
                                     </p>
-                                    <button onClick={handleSystemReset} className="w-full py-4 bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 rounded-xl font-bold hover:bg-red-600 dark:hover:bg-red-600 hover:text-white dark:hover:text-white transition-all shadow-sm flex items-center justify-center gap-2">
-                                        <Trash2 size={18}/> Factory Reset System
-                                    </button>
+                                    {confirmSystemReset ? (
+                                        <div className="p-4 rounded-xl bg-red-100/80 dark:bg-red-950/70 border border-red-300 dark:border-red-800 space-y-3">
+                                            <p className="text-xs font-bold text-red-800 dark:text-red-200">
+                                                Confirm permanent factory reset? All school rosters and schedules will be wiped.
+                                            </p>
+                                            <div className="flex gap-2">
+                                                <button
+                                                    type="button"
+                                                    onClick={handleSystemReset}
+                                                    className="flex-1 py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold text-xs transition flex items-center justify-center gap-1.5"
+                                                >
+                                                    <Trash2 size={16}/> Confirm Permanent Reset
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setConfirmSystemReset(false)}
+                                                    className="px-4 py-3 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-xl font-bold text-xs border border-slate-200 dark:border-slate-700"
+                                                >
+                                                    Cancel
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <button type="button" onClick={() => setConfirmSystemReset(true)} className="w-full py-4 bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 rounded-xl font-bold hover:bg-red-600 dark:hover:bg-red-600 hover:text-white dark:hover:text-white transition-all shadow-sm flex items-center justify-center gap-2">
+                                            <Trash2 size={18}/> Factory Reset System
+                                        </button>
+                                    )}
                                 </div>
                             </section>
                         </div>
@@ -2227,7 +2411,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                             <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed mb-2">{conflict.message}</p>
                                                             <div className="flex gap-4 text-xs font-mono opacity-60">
                                                                 {conflict.day !== undefined && <span>Day: {DAYS[conflict.day]}</span>}
-                                                                {conflict.period !== undefined && <span>Period: {PERIODS[conflict.period]?.label || conflict.period + 1}</span>}
+                                                                {conflict.period !== undefined && <span>Period: {bellSchedule.periods[conflict.period]?.label || `P${conflict.period + 1}`}</span>}
                                                             </div>
                                                         </div>
                                                     </div>
@@ -2260,6 +2444,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         classes={classes}
                         teachers={teachers}
                         subjects={subjects}
+                        settings={settings}
                         onJumpToClassInSchedule={(classId, useDraft) => {
                             setSelectedClassId(classId);
                             if (useDraft && hasDraft && draftGrid) {
@@ -2282,7 +2467,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                     <div className="space-y-6 animate-in fade-in duration-500">
                         {/* AUTHORITATIVE REVISION & DRAFT STATUS BANNER */}
                         {(() => {
-                            const hasPublishedGrid = !!(grid && Object.keys(grid).some(k => k !== '_revisionId'));
+                            const hasPublishedGrid = !!(grid && Object.keys(grid).some(k => k !== '_revisionId' && (classes.length === 0 || classes.some(c => c.id === k))));
                             const isUnpublishedBaseline = !hasPublishedGrid || timetableMetadata.revisionId === 0 || timetableMetadata.status === 'DRAFT';
                             return (
                         <div className={`p-5 rounded-2xl border shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4 transition-all ${
@@ -2433,13 +2618,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 subjects={subjects}
                                 teachers={teachers}
                                 rooms={rooms}
+                                settings={settings}
                                 selectedClassId={selectedClassId}
                                 onSelectClassId={setSelectedClassId}
                                 onSaveDraft={handleSaveManualDraft}
                                 onPublish={handlePublishManualGrid}
                                 isPublishing={isPublishing}
                                 onNotify={showToast}
-                                periodsPerDay={settings.periodsPerDay || 8}
+                                periodsPerDay={TIMETABLE_CONFIG.PERIODS_PER_DAY}
                             />
                         ) : (
                             <>
@@ -2595,7 +2781,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <button
                                                 onClick={() => {
                                                     setShowExportMenu(false);
-                                                    generateMasterPDFBooklet(grid || {}, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms);
+                                                    generateMasterPDFBooklet(grid || {}, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
                                                 }}
                                                 className="w-full px-4 py-3 text-left hover:bg-indigo-50/80 dark:hover:bg-slate-800 transition-colors flex items-start gap-3 group"
                                             >
@@ -2614,7 +2800,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <button
                                                 onClick={() => {
                                                     setShowExportMenu(false);
-                                                    generateExcelWorkbook(grid || {}, 'CLASSES', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms);
+                                                    generateExcelWorkbook(grid || {}, 'CLASSES', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
                                                 }}
                                                 className="w-full px-4 py-3 text-left hover:bg-emerald-50/80 dark:hover:bg-slate-800 transition-colors flex items-start gap-3 group"
                                             >
@@ -2633,7 +2819,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <button
                                                 onClick={() => {
                                                     setShowExportMenu(false);
-                                                    generateAllClassesCSV(grid || {}, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms);
+                                                    generateAllClassesCSV(grid || {}, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
                                                 }}
                                                 className="w-full px-4 py-3 text-left hover:bg-blue-50/80 dark:hover:bg-slate-800 transition-colors flex items-start gap-3 group"
                                             >
@@ -2658,7 +2844,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <button
                                                 onClick={() => {
                                                     setShowExportMenu(false);
-                                                    generatePDF(grid || {}, selectedClassId, 'CLASS', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms);
+                                                    generatePDF(grid || {}, selectedClassId, 'CLASS', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
                                                 }}
                                                 className="w-full px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors flex items-center gap-3 text-slate-700 dark:text-slate-200"
                                             >
@@ -2816,6 +3002,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     onCellClick={handleCellClick} 
                                     teachers={teachers}
                                     rooms={rooms}
+                                    subjects={subjects}
+                                    settings={settings}
                                     themeVariant={isDark ? 'dark_cyan' : 'light'}
                                  />
                              ) : (
@@ -3601,13 +3789,21 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         Administrator Profile & Credentials
                                     </h2>
                                     <p className="text-slate-300 text-sm max-w-2xl leading-relaxed">
-                                        Manage your administrator account credentials, master passkey, and system access. The default development administrator password is <code className="bg-slate-800 px-2 py-0.5 rounded text-amber-300 font-mono font-bold">admin123</code>. You can change it anytime below.
+                                        Manage your administrator account credentials and security access for {currentSchool.name}.
                                     </p>
                                 </div>
                                 <div className="flex items-center gap-3">
-                                    <div className="px-4 py-2.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-xl text-xs font-bold flex items-center gap-2">
-                                        <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-                                        Development Mode: Ready
+                                    <div className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 border ${
+                                        !currentUser?.mustChangePassword && currentUser?.password !== 'admin123'
+                                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                                            : 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                                    }`}>
+                                        <span className={`w-2 h-2 rounded-full ${
+                                            !currentUser?.mustChangePassword && currentUser?.password !== 'admin123' ? 'bg-emerald-400' : 'bg-amber-400'
+                                        }`}></span>
+                                        {!currentUser?.mustChangePassword && currentUser?.password !== 'admin123'
+                                            ? 'Custom Password Secured'
+                                            : 'Default Password Active'}
                                     </div>
                                 </div>
                             </div>
@@ -3639,12 +3835,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         </div>
                                         <div>
                                             <h3 className="font-black text-slate-900 dark:text-white text-lg">Change Administrator Password</h3>
-                                            <p className="text-xs text-slate-500 dark:text-slate-400">Update the master administrative password for this system</p>
+                                            <p className="text-xs text-slate-500 dark:text-slate-400">Update the administrative password for @{currentUser?.username || 'admin'}</p>
                                         </div>
                                     </div>
-                                    <span className="px-3 py-1 bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 rounded-full text-[11px] font-bold">
-                                        Default: admin123
-                                    </span>
                                 </div>
 
                                 <form onSubmit={handleUpdateAdminPassword} className="space-y-5">
@@ -3652,14 +3845,13 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     <div className="space-y-1.5">
                                         <label className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider flex items-center justify-between">
                                             <span>Current Password</span>
-                                            <span className="text-[11px] font-normal text-slate-400">Default is admin123</span>
                                         </label>
                                         <div className="relative">
                                             <input 
                                                 type={showAdminPass.current ? "text" : "password"}
                                                 value={adminPassForm.currentPassword}
                                                 onChange={e => setAdminPassForm({ ...adminPassForm, currentPassword: e.target.value })}
-                                                placeholder="Enter current password (e.g. admin123)"
+                                                placeholder="Enter your current password"
                                                 className="w-full px-4 py-3.5 pr-11 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all font-mono"
                                             />
                                             <button 
@@ -3760,45 +3952,47 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </form>
                             </div>
 
-                            {/* Right Column: Admin Profile & Dev Status */}
+                            {/* Right Column: Live Admin Profile Card */}
                             <div className="lg:col-span-5 space-y-6">
                                 {/* Profile Card */}
                                 <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200 dark:border-slate-800 shadow-sm space-y-5">
                                     <div className="flex items-center gap-4">
-                                        <div className="w-14 h-14 rounded-2xl bg-blue-600 text-white flex items-center justify-center font-black text-xl">
-                                            SA
+                                        <div className="w-14 h-14 rounded-2xl bg-blue-600 text-white flex items-center justify-center font-black text-xl uppercase">
+                                            {(currentUser?.name || 'AD').slice(0, 2)}
                                         </div>
                                         <div>
-                                            <h4 className="font-black text-slate-900 dark:text-white text-base">Super Administrator</h4>
-                                            <p className="text-xs text-slate-500 dark:text-slate-400">Username: <span className="font-mono font-bold text-slate-800 dark:text-slate-100">admin</span></p>
+                                            <h4 className="font-black text-slate-900 dark:text-white text-base">{currentUser?.name || 'Administrator'}</h4>
+                                            <p className="text-xs text-slate-500 dark:text-slate-400">Username: <span className="font-mono font-bold text-slate-800 dark:text-slate-100">@{currentUser?.username || 'admin'}</span></p>
                                             <div className="mt-1 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/70">
-                                                <ShieldCheck size={12} /> Master Root Admin
+                                                <ShieldCheck size={12} /> {currentUser?.tier || 'SUPER_ADMIN'}
                                             </div>
                                         </div>
                                     </div>
 
                                     <div className="space-y-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
                                         <div className="flex items-center justify-between py-1.5 text-slate-600 dark:text-slate-400">
-                                            <span>Account Role</span>
-                                            <span className="font-bold text-slate-900 dark:text-slate-100">SUPER_ADMIN</span>
+                                            <span>Account Tier</span>
+                                            <span className="font-bold text-slate-900 dark:text-slate-100">{currentUser?.tier || 'SUPER_ADMIN'}</span>
                                         </div>
                                         <div className="flex items-center justify-between py-1.5 text-slate-600 dark:text-slate-400">
-                                            <span>Default Credentials</span>
-                                            <span className="font-mono font-bold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 rounded">admin / admin123</span>
+                                            <span>Password Security</span>
+                                            <span className={`font-bold ${
+                                                !currentUser?.mustChangePassword && currentUser?.password !== 'admin123'
+                                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                                    : 'text-amber-600 dark:text-amber-400'
+                                            }`}>
+                                                {!currentUser?.mustChangePassword && currentUser?.password !== 'admin123'
+                                                    ? 'Custom Password Active'
+                                                    : 'Default Password Needs Change'}
+                                            </span>
                                         </div>
                                         <div className="flex items-center justify-between py-1.5 text-slate-600 dark:text-slate-400">
                                             <span>Active Institution</span>
                                             <span className="font-bold text-slate-900 dark:text-slate-100">{currentSchool.name}</span>
                                         </div>
                                         <div className="flex items-center justify-between py-1.5 text-slate-600 dark:text-slate-400">
-                                            <span>Single Session Lock</span>
-                                            <span className="font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                                                <CheckCircle2 size={14} /> Active
-                                            </span>
-                                        </div>
-                                        <div className="flex items-center justify-between py-1.5 text-slate-600 dark:text-slate-400">
-                                            <span>Cloud Sync State</span>
-                                            <span className="font-bold text-blue-600 dark:text-blue-400">Connected & Verified</span>
+                                            <span>Cloud Sync</span>
+                                            <span className="font-bold text-blue-600 dark:text-blue-400">Firestore & Real-Time SSE</span>
                                         </div>
                                     </div>
                                 </div>
@@ -3869,7 +4063,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 teachers,
                 subjects,
                 rooms,
-                periodsPerDay: settings.periodsPerDay || 8
+                periodsPerDay: TIMETABLE_CONFIG.PERIODS_PER_DAY
             });
             const selectedTeacherBusy =
                 cellEditForm.subjectId &&
@@ -3888,7 +4082,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                     <div className="space-y-4 mb-6">
                         <div className="p-4 bg-slate-50 dark:bg-slate-800/70 rounded-xl border border-slate-100 dark:border-slate-700">
                              <div className="text-xs font-bold text-slate-400 uppercase mb-1">Time Slot</div>
-                             <div className="font-medium text-slate-800 dark:text-slate-100">{DAYS[showCellEditModal.d]} • {PERIODS[showCellEditModal.p].label}</div>
+                             <div className="font-medium text-slate-800 dark:text-slate-100">
+                               {DAYS[showCellEditModal.d]} • {bellSchedule.periods[showCellEditModal.p]?.label || `P${showCellEditModal.p + 1}`}{' '}
+                               {bellSchedule.periods[showCellEditModal.p]?.time ? `(${bellSchedule.periods[showCellEditModal.p].time})` : ''}
+                             </div>
                         </div>
 
                         <div>
@@ -4016,10 +4213,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         {modalType === 'TEACHER' && (
                              <>
                                 <input className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-xl border outline-none" placeholder="Username (e.g. teacher1)" value={entityForm.username||''} onChange={e=>setEntityForm({...entityForm, username: e.target.value})} />
-                                <input className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-xl border outline-none" placeholder="Set Password" value={entityForm.password||''} onChange={e=>setEntityForm({...entityForm, password: e.target.value})} />
+                                <input type="password" className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-xl border outline-none" placeholder={entityForm.id ? 'New Password (optional)' : 'Set Password'} value={entityForm.password||''} onChange={e=>setEntityForm({...entityForm, password: e.target.value})} />
                                 <div className="flex flex-col gap-1">
-                                    <label className="text-xs font-bold text-slate-500 dark:text-slate-400 ml-1">Max Subjects Load</label>
-                                    <input type="number" className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-xl border outline-none" placeholder="Subject Limit (e.g. 4)" value={entityForm.subjectLimit||''} onChange={e=>setEntityForm({...entityForm, subjectLimit: e.target.value})} />
+                                    <label className="text-xs font-bold text-slate-500 dark:text-slate-400 ml-1">Max Weekly Periods (1–{TIMETABLE_CONFIG.INSTRUCTIONAL_SLOTS})</label>
+                                    <input type="number" min={1} max={TIMETABLE_CONFIG.INSTRUCTIONAL_SLOTS} className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-xl border outline-none" placeholder={`Leave blank for school default (${settings.maxWeeklyPeriodsPerTeacher || 30})`} value={entityForm.maxPeriodsPerWeek ?? ''} onChange={e=>setEntityForm({...entityForm, maxPeriodsPerWeek: e.target.value})} />
                                 </div>
                              </>
                         )}
@@ -4276,29 +4473,6 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </div>
                             );
                         })()}
-
-                        {/* ROOM SPECIFIC FIELDS */}
-                        {modalType === 'ROOM' && (
-                             <>
-                                <div className="flex flex-col gap-1">
-                                    <label className="text-xs font-bold text-slate-500 dark:text-slate-400 ml-1">Capacity</label>
-                                    <input type="number" className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl border outline-none" placeholder="Capacity (e.g. 40)" value={entityForm.capacity||''} onChange={e=>setEntityForm({...entityForm, capacity: e.target.value})} />
-                                </div>
-                                <div className="flex flex-col gap-1">
-                                    <label className="text-xs font-bold text-slate-500 dark:text-slate-400 ml-1">Category / Type</label>
-                                    <select className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl border outline-none" value={entityForm.category||'GENERAL'} onChange={e=>setEntityForm({...entityForm, category: e.target.value})}>
-                                         <option value="GENERAL">General Classroom</option>
-                                         <option value="LABORATORY">Science Laboratory</option>
-                                         <option value="ICT">ICT Lab</option>
-                                         <option value="HALL">Multi-purpose Hall</option>
-                                    </select>
-                                </div>
-                                <div className="flex flex-col gap-1">
-                                    <label className="text-xs font-bold text-slate-500 dark:text-slate-400 ml-1">Features</label>
-                                    <input className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl border outline-none" placeholder="Comma-separated (e.g. Projector, AC)" value={Array.isArray(entityForm.features) ? entityForm.features.join(', ') : (entityForm.features || '')} onChange={e=>setEntityForm({...entityForm, features: e.target.value})} />
-                                </div>
-                             </>
-                        )}
                     </div>
                     <div className="flex justify-end gap-3 mt-6">
                         <button onClick={() => setModalType(null)} className="px-6 py-3 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-bold">Cancel</button>
@@ -4392,7 +4566,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                     })()}
                                                 </span>
                                             </div>
-                                            <div className="text-xs text-slate-400">Target: {settings.maxSubjectsPerTeacher * settings.periodsPerDay} (Max)</div>
+                                            <div className="text-xs text-slate-400">
+                                                Cap: {viewTeacher.maxPeriodsPerWeek || settings.maxWeeklyPeriodsPerTeacher || 30} periods/week (max)
+                                            </div>
                                         </div>
                                     </div>
                                 </div>
@@ -4477,52 +4653,54 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </div>
 
                                 {/* Personal Schedule Grid */}
-                                <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm">
-                                    <h3 className="font-bold text-slate-800 dark:text-slate-100 mb-4">Personal Schedule</h3>
+                                <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm space-y-4">
+                                    <h3 className="font-bold text-slate-800 dark:text-slate-100">Personal Schedule</h3>
                                     {(() => {
-                                        // Construct Personal Grid for View
-                                        // Similar logic to TeacherDashboard
                                         if (!grid) return <div className="text-center py-10 text-slate-400">Timetable not generated.</div>;
 
-                                        const personalGrid: Record<number, Record<number, any>> = {};
-                                        for(let d=0; d<DAYS.length; d++) {
-                                            personalGrid[d] = {};
-                                            for(let p=0; p<8; p++) personalGrid[d][p] = null;
-                                        }
-
-                                        let hasClasses = false;
-                                        for(const cId in grid) {
-                                            const days = grid[cId];
-                                            if (!days || typeof days !== 'object') continue;
-                                            for(const dStr in days) {
-                                                const d = parseInt(dStr);
-                                                if (!personalGrid[d]) continue;
-                                                if (!days[d] || typeof days[d] !== 'object') continue;
-                                                for(const pStr in days[d]) {
-                                                    const p = parseInt(pStr);
-                                                    const cell = days[d]?.[p];
-                                                    if (cell && (cell.teacherId === viewTeacher.id || cell.teacherIds?.includes(viewTeacher.id))) {
-                                                        hasClasses = true;
-                                                        personalGrid[d][p] = { 
-                                                            ...cell, 
-                                                            _displayClass: classes.find(c=>c.id===cId)?.name || cId 
-                                                        };
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        const {
+                                            personalDayGrid,
+                                            clashes: personalClashes,
+                                            hasClasses,
+                                        } = buildPersonalTeacherTimetable({
+                                            teacherId: viewTeacher.id,
+                                            grid,
+                                            configuredSubjects: subjects,
+                                            configuredClasses: classes,
+                                            allTeachers: teachers,
+                                            settings,
+                                        });
 
                                         if (!hasClasses) return <div className="text-center py-10 text-slate-400">No classes scheduled for this teacher.</div>;
 
                                         return (
-                                            <TimetableGrid 
-                                                timetable={{ 'MY_SCHEDULE': personalGrid }} 
-                                                classId="MY_SCHEDULE" 
-                                                isEditable={false} 
-                                                teachers={teachers}
-                                                rooms={rooms}
-                                                themeVariant={isDark ? 'dark_cyan' : 'light'}
-                                            />
+                                            <div className="space-y-4">
+                                                {personalClashes.length > 0 && (
+                                                    <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-100 space-y-1.5">
+                                                        <div className="flex items-center gap-2 text-xs font-extrabold">
+                                                            <AlertTriangle size={15} className="text-rose-600 dark:text-rose-400 shrink-0" />
+                                                            <span>{personalClashes.length} Personal Timetable {personalClashes.length === 1 ? 'Clash' : 'Clashes'} Highlighted Below</span>
+                                                        </div>
+                                                        <ul className="space-y-1 text-xs pl-5 list-disc">
+                                                            {personalClashes.map(c => (
+                                                                <li key={`${c.dayIndex}-${c.periodIndex}`}>
+                                                                    <strong>{c.dayName} {c.periodLabel}:</strong> {c.messages.join(' ')}
+                                                                </li>
+                                                            ))}
+                                                        </ul>
+                                                    </div>
+                                                )}
+                                                <TimetableGrid 
+                                                    timetable={{ 'MY_SCHEDULE': personalDayGrid }} 
+                                                    classId="MY_SCHEDULE" 
+                                                    isEditable={false} 
+                                                    teachers={teachers}
+                                                    rooms={rooms}
+                                                    subjects={subjects}
+                                                    settings={settings}
+                                                    themeVariant={isDark ? 'dark_cyan' : 'light'}
+                                                />
+                                            </div>
                                         );
                                     })()}
                                 </div>
