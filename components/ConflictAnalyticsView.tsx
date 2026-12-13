@@ -876,7 +876,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
           </div>
 
           {/* PRIMARY D3 CHART: WEEKLY TIMESLOT CONFLICT HEATMAP */}
-          <div className="studio-bento rounded-3xl p-6">
+          <div className="studio-bento rounded-3xl p-4 sm:p-6">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-5">
               <div>
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
@@ -909,8 +909,8 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
               <svg ref={heatmapSvgRef} className="block w-full" />
               {tooltip.visible && (
                 <div
-                  className="studio-popover pointer-events-none absolute z-30 w-72 rounded-2xl p-3.5 text-xs"
-                  style={{ left: tooltip.x, top: tooltip.y }}
+                  className="studio-popover pointer-events-none absolute z-30 w-64 sm:w-72 max-w-[calc(100%-1rem)] rounded-2xl p-3.5 text-xs"
+                  style={{ left: Math.max(8, tooltip.x), top: tooltip.y }}
                 >
                   <div className="font-bold text-slate-900 dark:text-white mb-1">{tooltip.title}</div>
                   <div className="space-y-0.5 text-slate-600 dark:text-slate-300 font-mono-num">
@@ -926,7 +926,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
           {/* SECONDARY D3 CHARTS: STACKED BREAKDOWN + PERIOD CONTENTION */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* D3 Stacked Bar Chart */}
-            <div className="studio-bento rounded-3xl p-6">
+            <div className="studio-bento rounded-3xl p-4 sm:p-6">
               <div className="flex items-center justify-between gap-3 mb-5">
                 <div>
                   <h3 className="text-base font-bold text-slate-900 dark:text-white">

@@ -33,6 +33,43 @@ import { findTimetableClashes } from './services/clashDetection';
 import { enforceListRetentionAndBudget, MAX_PROFILE_PICTURE_CHARS } from './services/retention';
 import { collection, getDocs, doc, getDoc, setDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
 import firebaseConfigJson from './firebase-applet-config.json' with { type: 'json' };
+import {
+  CURRENT_APP_VERSION,
+  CURRENT_BUILD_NUMBER,
+  CURRENT_MIGRATION_VERSION,
+  CURRENT_RELEASE_ID,
+  CURRENT_SCHEMA_VERSION,
+  CURRENT_VERSION_NAME,
+  DEFAULT_RELEASE_MANIFEST,
+  compareReleases,
+  getPendingWhatsNewReleases,
+  getPublishedReleases,
+  isValidReleaseStatusTransition,
+  sortReleasesDescending,
+  validateReleaseReadiness,
+} from './services/versioning';
+import {
+  BACKUP_PROTECTED_KEYS,
+  BackupChunkDoc,
+  DEFAULT_BACKUP_RETENTION_LIMIT,
+  MIGRATION_REGISTRY,
+  createInitialSchemaState,
+  createRecoveryLogEntry,
+  createVerifiedBackupPackage,
+  deepClone,
+  isMarkedTestRecord,
+  runDatabaseIntegrityCheck,
+  runSequentialMigrations,
+  validateRestorePayload,
+  verifyAndDecodeBackupPackage,
+} from './services/preservation';
+import type {
+  BackupMetadata,
+  IntegrityReport,
+  RecoveryLogEntry,
+  ReleaseAcknowledgement,
+  ReleaseRecord,
+} from './types';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -113,6 +150,41 @@ function requireAdmin(req: express.Request, res: express.Response, next: express
   next();
 }
 
+function verifyDeveloperAccess(req: express.Request): boolean {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.substring(7).trim();
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET) as any;
+      if (decoded && decoded.role === 'DEVELOPER') {
+        return true;
+      }
+    } catch {
+      // Fall through to header/body/legacy query passphrase verification
+    }
+  }
+  const headerPass = req.headers['x-developer-password'];
+  if (typeof headerPass === 'string' && headerPass === DEVELOPER_PASSPHRASE) {
+    return true;
+  }
+  const bodyPass = (req.body as any)?.password;
+  if (typeof bodyPass === 'string' && bodyPass === DEVELOPER_PASSPHRASE) {
+    return true;
+  }
+  const queryPass = req.query?.password;
+  if (typeof queryPass === 'string' && queryPass === DEVELOPER_PASSPHRASE) {
+    return true;
+  }
+  return false;
+}
+
+function requireDeveloper(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!verifyDeveloperAccess(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized: Developer authorization required' });
+  }
+  next();
+}
+
 process.on('uncaughtException', (err) => {
   console.error('[Uncaught Exception]', err);
 });
@@ -179,45 +251,51 @@ function checkAndSyncFromDisk(): boolean {
   return false;
 }
 
-// --- ONE-TIME PASSWORD HASH MIGRATION & SEEDING ON SERVER START ---
-function runPasswordMigration() {
+// --- ONE-TIME PASSWORD HASH MIGRATION & NON-DESTRUCTIVE SEEDING ON SERVER START ---
+function runPasswordMigration(): boolean {
   let modified = false;
 
   const isBcrypt = (str: string) => /^\$2[aby]\$/.test(str);
 
-  // Migrate Admins
+  // Migrate Admins (preserve existing mustChangePassword flag when already boolean)
   const admins = store.keys['ota_admins'];
   if (admins) {
     const adminList = Array.isArray(admins) ? admins : Object.values(admins);
     adminList.forEach((admin: any) => {
-      admin.mustChangePassword = false;
-      if (admin) {
-        if (!admin.password && (admin.username === 'admin' || admin.id === 'admin1')) {
-          admin.password = bcrypt.hashSync('admin123', 10);
-          modified = true;
-        } else if (admin.password && !isBcrypt(admin.password)) {
-          admin.password = bcrypt.hashSync(admin.password, 10);
-          modified = true;
-        }
+      if (!admin) return;
+      if (typeof admin.mustChangePassword !== 'boolean') {
+        admin.mustChangePassword = false;
+        modified = true;
+      }
+      if (!admin.password && (admin.username === 'admin' || admin.id === 'admin1')) {
+        admin.password = bcrypt.hashSync('admin123', 10);
+        modified = true;
+      } else if (admin.password && !isBcrypt(admin.password)) {
+        admin.password = bcrypt.hashSync(admin.password, 10);
+        modified = true;
       }
     });
   }
 
-  // Migrate Teachers
+  // Migrate Teachers (preserve existing mustChangePassword flag when already boolean)
   const teachers = store.keys['ota_teachers_v3'];
   if (teachers) {
     const teacherList = Array.isArray(teachers) ? teachers : Object.values(teachers);
     teacherList.forEach((teacher: any) => {
-      teacher.mustChangePassword = false;
-      if (teacher && teacher.password && !isBcrypt(teacher.password)) {
+      if (!teacher) return;
+      if (typeof teacher.mustChangePassword !== 'boolean') {
+        teacher.mustChangePassword = false;
+        modified = true;
+      }
+      if (teacher.password && !isBcrypt(teacher.password)) {
         teacher.password = bcrypt.hashSync(teacher.password, 10);
         modified = true;
       }
     });
   }
 
-  // Ensure default Admin exists
-  if (!store.keys['ota_admins'] || Object.keys(store.keys['ota_admins']).length === 0) {
+  // Ensure default Admin exists only if zero admins are stored
+  if (!store.keys['ota_admins'] || (Array.isArray(store.keys['ota_admins']) && store.keys['ota_admins'].length === 0) || Object.keys(store.keys['ota_admins']).length === 0) {
     const defaultAdmin = {
       id: 'admin1',
       username: 'admin',
@@ -232,24 +310,13 @@ function runPasswordMigration() {
   }
 
   if (modified) {
-    console.log('[Auth Security] Migrated stored plain-text passwords & seeded default admin.');
-    saveStoreToDisk();
+    console.log('[Auth Security] Migrated stored plain-text passwords / credential defaults.');
   }
+  return modified;
 }
 
 function isSyntheticTestTeacher(record: any): boolean {
-  if (!record || typeof record !== 'object') return true;
-  const id = String(record.id || '').toLowerCase();
-  const uname = String(record.username || '').toLowerCase().trim();
-  const name = String(record.name || '').toLowerCase().trim();
-  const email = String(record.contactEmail || record.email || '').toLowerCase().trim();
-  if (id.startsWith('tch_demo_') || id === 't_1793095260406_a8f1a4' || id === 't_1793633708715_af1a80') return true;
-  if (uname === 'qq' || name === 'qq') return true;
-  if (uname === 'adalovelace' || name === 'ada lovelace') return true;
-  if (uname.startsWith('sync_') || name.includes('alan turing')) return true;
-  if (uname.startsWith('matrix_') || name.includes('matrix faculty')) return true;
-  if (email.includes('matrix_teach_') || email.includes('sync_teach_') || email.endsWith('@otaacademy.edu')) return true;
-  return false;
+  return isMarkedTestRecord(record);
 }
 
 function seedDefaultStoreData() {
@@ -275,16 +342,14 @@ function seedDefaultStoreData() {
     store.keys['ota_schools_v1'] = defaultSchools;
     modified = true;
   } else {
-    // Purge any dummy schools (e.g. st_gregory, apex, queens_hall), keeping only OTA Total Academy and user-manually added schools (sch_*)
     const rawSchools = Array.isArray(store.keys['ota_schools_v1']) ? store.keys['ota_schools_v1'] : Object.values(store.keys['ota_schools_v1']);
-    const cleanSchools = rawSchools.filter((s: any) => s && (s.id === 'ota_total_academy' || (typeof s.id === 'string' && s.id.startsWith('sch_'))));
-    
-    if (!cleanSchools.some((s: any) => s && s.id === 'ota_total_academy')) {
-      cleanSchools.unshift(defaultSchools[0]);
+    const validSchools = rawSchools.filter((s: any) => s && typeof s === 'object' && s.id && s.name);
+    if (!validSchools.some((s: any) => s && s.id === 'ota_total_academy')) {
+      validSchools.unshift(defaultSchools[0]);
+      modified = true;
     }
-
-    if (cleanSchools.length !== rawSchools.length) {
-      store.keys['ota_schools_v1'] = cleanSchools;
+    if (validSchools.length !== rawSchools.length || !Array.isArray(store.keys['ota_schools_v1'])) {
+      store.keys['ota_schools_v1'] = validSchools;
       modified = true;
     }
   }
@@ -399,75 +464,36 @@ function seedDefaultStoreData() {
     }
   }
 
-  // 6. Ensure Settings
-  if (!store.keys['ota_settings_v3'] || Object.keys(store.keys['ota_settings_v3']).length === 0) {
-    store.keys['ota_settings_v3'] = {
-      schoolName: 'OTA Total Academy',
-      currentSession: '2024/2025',
-      currentTerm: '1st Term',
-      schoolStartTime: '08:05',
-      periodDuration: 40,
-      breakDurationShort: 15,
-      breakDurationLong: 30,
-      maxConsecutiveTeacherPeriods: 4,
-      maxWeeklyPeriodsPerTeacher: 30,
-      defaultDistributionMode: 'CORE_MORNING',
-      defaultOptimizationGoal: 'BALANCED',
-      respectTeacherPreferences: true,
-      fridayRelaxation: true
-    };
+  // 6. Ensure Settings (non-destructive backfill of missing fields ONLY; never overwrite customized settings)
+  const defaultSettings = {
+    schoolName: 'OTA Total Academy',
+    currentSession: '2024/2025',
+    currentTerm: '1st Term',
+    schoolStartTime: '08:05',
+    periodDuration: 40,
+    breakDurationShort: 15,
+    breakDurationLong: 30,
+    maxConsecutiveTeacherPeriods: 4,
+    maxWeeklyPeriodsPerTeacher: 30,
+    defaultDistributionMode: 'CORE_MORNING',
+    defaultOptimizationGoal: 'BALANCED',
+    respectTeacherPreferences: true,
+    fridayRelaxation: true
+  };
+  if (!store.keys['ota_settings_v3'] || typeof store.keys['ota_settings_v3'] !== 'object' || Object.keys(store.keys['ota_settings_v3']).length === 0) {
+    store.keys['ota_settings_v3'] = defaultSettings;
     modified = true;
-  }
-
-  // 7. Sanitize existing Timetable grid if present (do not fabricate an empty {} when in Draft #0)
-  if (store.keys['ota_timetable_v2'] && typeof store.keys['ota_timetable_v2'] === 'object') {
-    // Sanitize any existing timetable grid:
-    // (a) Remove Yoruba and Economics from Senior Science "A" classes
-    // (b) Clear slots assigned to teachers that no longer exist
-    const activeTeacherList = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
-    const activeTeacherIds = new Set(activeTeacherList.map((t: any) => t?.id).filter(Boolean));
-    const timetable = store.keys['ota_timetable_v2'];
-    let timetableChanged = false;
-
-    for (const classId in timetable) {
-      const isScienceAClass = /SS\d+A\d*/i.test(classId);
-      const days = timetable[classId];
-      if (!days || typeof days !== 'object') continue;
-      for (const day in days) {
-        const periods = days[day];
-        if (!periods || typeof periods !== 'object') continue;
-        for (const period in periods) {
-          const cell = periods[period];
-          if (cell) {
-            // Check stream violation for Science "A" classes
-            if (isScienceAClass) {
-              const subId = (cell.subjectId || '').toLowerCase();
-              if (subId.includes('eco') || subId.includes('yor') || subId.includes('acc') || subId.includes('com') || subId.includes('gov') || subId.includes('lit') || subId.includes('str') || subId.includes('bk')) {
-                periods[period] = null;
-                timetableChanged = true;
-                continue;
-              }
-            }
-            // Check orphaned teacher
-            if (cell.teacherId && cell.teacherId !== 'SYSTEM' && !activeTeacherIds.has(cell.teacherId)) {
-              cell.teacherId = '';
-              timetableChanged = true;
-            }
-            if (Array.isArray(cell.teacherIds)) {
-              const cleanTids = cell.teacherIds.filter((tid: string) => tid === 'SYSTEM' || activeTeacherIds.has(tid));
-              if (cleanTids.length !== cell.teacherIds.length) {
-                cell.teacherIds = cleanTids;
-                timetableChanged = true;
-              }
-            }
-          }
-        }
+  } else {
+    for (const [sk, sv] of Object.entries(defaultSettings)) {
+      if (store.keys['ota_settings_v3'][sk] === undefined) {
+        store.keys['ota_settings_v3'][sk] = sv;
+        modified = true;
       }
     }
-    if (timetableChanged) {
-      modified = true;
-    }
   }
+
+  // 7. Preserve existing timetable slots completely untouched on startup.
+  // Any anomalies (orphaned teachers / stream mismatches) are reported safely by the Integrity Monitor.
 
   // 8. Ensure Timetable metadata exists
   if (!store.keys['ota_timetable_metadata_v1'] || typeof store.keys['ota_timetable_metadata_v1'] !== 'object') {
@@ -675,7 +701,7 @@ async function hydrateStoreFromFirestore() {
 
     snap.docs.forEach(docSnap => {
       const key = docSnap.id;
-      if (key === 'app_state' || key === 'ota_server_vault_v1') return;
+      if (key === 'app_state' || key === 'ota_server_vault_v1' || key.startsWith('ota_backup_chunk_')) return;
       const data = docSnap.data();
       if (!data || data.payload === undefined) return;
 
@@ -827,6 +853,36 @@ function sanitizeAdminRecord(admin: any) {
   return safeAdmin;
 }
 
+const INTERNAL_SERVER_ONLY_KEYS = new Set([
+  'app_state',
+  'ota_server_vault_v1',
+  'ota_backup_index_v1',
+  'ota_recovery_logs_v1',
+  'ota_schema_state_v1',
+  'ota_migration_history_v1',
+  'ota_releases_v1',
+  'ota_release_acks_v1',
+  'ota_integrity_reports_v1',
+  'ota_pending_verifications_v1',
+  'ota_pending_password_resets_v1',
+]);
+
+function isInternalPreservationOrBackupKey(key: string): boolean {
+  return INTERNAL_SERVER_ONLY_KEYS.has(key) || key.startsWith('ota_backup_');
+}
+
+const syncErrorsRing: Array<{ timestamp: number; operation: string; error: string }> = [];
+function recordSyncError(operation: string, err: any) {
+  syncErrorsRing.push({
+    timestamp: Date.now(),
+    operation,
+    error: err?.message || String(err || 'Unknown sync error'),
+  });
+  if (syncErrorsRing.length > 50) {
+    syncErrorsRing.splice(0, syncErrorsRing.length - 50);
+  }
+}
+
 const LIST_KEYS = [
   'ota_teachers_v3',
   'ota_history_v2',
@@ -881,6 +937,10 @@ function getSanitizedKeys(role?: string, userId?: string): Record<string, any> {
 
   const sanitized: Record<string, any> = {};
   for (const [k, val] of Object.entries(store.keys)) {
+    if (isInternalPreservationOrBackupKey(k)) {
+      continue;
+    }
+
     if (k === 'ota_admins') {
       if (role === 'ADMIN') {
         const admins = Array.isArray(val) ? val : Object.values(val || {});
@@ -937,12 +997,18 @@ function getSanitizedKeys(role?: string, userId?: string): Record<string, any> {
 function filterPayloadForRole(payload: any, role: string, userId?: string): any {
   if (role === 'ADMIN') {
     const copy = { ...payload };
+    if (copy.key && isInternalPreservationOrBackupKey(copy.key)) {
+      return null;
+    }
     if (copy.key === 'ota_teachers_v3' && copy.data) {
       copy.data = sanitizeTeacherRecord(copy.data, false);
     }
     if (copy.changedKeys) {
       const filtered: Record<string, any> = {};
       for (const [k, v] of Object.entries(copy.changedKeys)) {
+        if (isInternalPreservationOrBackupKey(k)) {
+          continue;
+        }
         if (k === 'ota_admins') {
           const list = Array.isArray(v) ? v : Object.values(v || {});
           filtered[k] = list.map(sanitizeAdminRecord);
@@ -953,6 +1019,7 @@ function filterPayloadForRole(payload: any, role: string, userId?: string): any 
           filtered[k] = v;
         }
       }
+      if (Object.keys(filtered).length === 0) return null;
       copy.changedKeys = filtered;
     }
     if (copy.keys) {
@@ -963,6 +1030,9 @@ function filterPayloadForRole(payload: any, role: string, userId?: string): any 
 
   const isTeacher = role === 'TEACHER';
   const copy = { ...payload };
+  if (copy.key && isInternalPreservationOrBackupKey(copy.key)) {
+    return null;
+  }
   if (copy.key === 'ota_teachers_v3' && copy.data) {
     copy.data = sanitizeTeacherRecord(copy.data, !isTeacher);
   }
@@ -972,7 +1042,7 @@ function filterPayloadForRole(payload: any, role: string, userId?: string): any 
   if (copy.changedKeys) {
     const filtered: Record<string, any> = {};
     for (const [k, v] of Object.entries(copy.changedKeys)) {
-      if (k === 'ota_admins' || k === 'ota_audit_logs_v1' || k === 'ota_timetable_draft_v1' || k === 'ota_history_v2') {
+      if (isInternalPreservationOrBackupKey(k) || k === 'ota_admins' || k === 'ota_audit_logs_v1' || k === 'ota_timetable_draft_v1' || k === 'ota_history_v2') {
         continue;
       }
       if (k === 'ota_teachers_v3') {
@@ -1676,7 +1746,7 @@ function setupServerFirestoreListeners() {
 
     snapshot.docChanges().forEach((change: any) => {
       const key = change.doc.id;
-      if (key === 'app_state') return;
+      if (key === 'app_state' || key.startsWith('ota_backup_chunk_')) return;
       if (isFirestoreKeyWriteActive(key)) return;
 
       if (change.type === 'removed') {
@@ -1688,7 +1758,8 @@ function setupServerFirestoreListeners() {
           pendingPasswordResets.clear();
           return;
         }
-        if (store.keys[key] !== undefined) {
+        // Only transient drafts may be deleted remotely via snapshot; never wipe authoritative collections transiently
+        if (key === 'ota_timetable_draft_v1' && store.keys[key] !== undefined) {
           delete store.keys[key];
           storeModified = true;
           changedBatch[key] = null;
@@ -3757,10 +3828,9 @@ app.post('/api/timetable/publish', requireAdmin, (req, res) => {
   });
 });
 
-// GET full store for Developer Backup (Admin or Developer Passphrase only)
+// GET full store for Developer Backup (Admin or Developer Passphrase/Token only)
 app.get('/api/sync/store', (req, res) => {
-  const pass = req.query.password || req.headers['x-developer-password'];
-  if (pass === DEVELOPER_PASSPHRASE) {
+  if (verifyDeveloperAccess(req)) {
     return res.json({ version: store.version, keys: getSanitizedKeys('ADMIN') });
   }
   const auth = authenticateUser(req);
@@ -3848,6 +3918,17 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
     return res.status(400).json({
       success: false,
       error: 'Direct writes to ota_timetable_v2 are disallowed. All timetable publications must use POST /api/timetable/publish'
+    });
+  }
+
+  // Internal release, schema, migration, backup, and server vault keys cannot be overwritten directly via /api/sync/update
+  if (
+    (key && isInternalPreservationOrBackupKey(key)) ||
+    (updates && Object.keys(updates).some(k => isInternalPreservationOrBackupKey(k.split('.')[0])))
+  ) {
+    return res.status(403).json({
+      success: false,
+      error: 'Forbidden: Internal preservation, schema, release, and backup keys can only be modified through dedicated lifecycle endpoints.'
     });
   }
 
@@ -4538,11 +4619,7 @@ app.post('/api/auth/reset-password-recovery', async (req, res) => {
 });
 
 // Developer Endpoints for Recovery Code Escrow (Protected by Developer Master Key)
-app.get('/api/developer/teachers', (req, res) => {
-  const pass = req.query.password || req.headers['x-developer-password'];
-  if (pass !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer access' });
-  }
+app.get('/api/developer/teachers', requireDeveloper, (req, res) => {
   const teachersObj = store.keys['ota_teachers_v3'] || [];
   const teacherList: any[] = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
   const devTeachers = teacherList
@@ -4599,11 +4676,8 @@ app.get('/api/developer/teachers', (req, res) => {
   });
 });
 
-app.post('/api/developer/regenerate-recovery-code', async (req, res) => {
-  const { password, teacherId, adminId } = req.body;
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer access' });
-  }
+app.post('/api/developer/regenerate-recovery-code', requireDeveloper, async (req, res) => {
+  const { teacherId, adminId } = req.body || {};
 
   if (adminId) {
     const adminsObj = store.keys['ota_admins'] || [];
@@ -4637,8 +4711,7 @@ app.post('/api/developer/regenerate-recovery-code', async (req, res) => {
 
 // Reset storage on server
 app.post('/api/sync/reset', (req, res, next) => {
-  const devPass = req.headers['x-developer-password'] || req.body?.password;
-  if (devPass === DEVELOPER_PASSPHRASE) {
+  if (verifyDeveloperAccess(req)) {
     return next();
   }
   return requireAuth(req, res, next);
@@ -4681,20 +4754,21 @@ app.post('/api/sync/reset', (req, res, next) => {
   res.json({ success: true, version: store.version, message: 'System cleanly reset to factory defaults.' });
 });
 
-// Developer API Endpoints (Protected by server-side DEVELOPER_PASSPHRASE env)
+// Developer API Endpoints (Protected by server-side DEVELOPER_PASSPHRASE env & signed Developer JWT)
 app.post('/api/developer/verify', (req, res) => {
-  const { password } = req.body;
+  const { password } = req.body || {};
   if (password === DEVELOPER_PASSPHRASE) {
-    return res.json({ success: true, authorized: true });
+    const developerToken = jwt.sign(
+      { role: 'DEVELOPER', email: DEVELOPER_EMAIL, issuedAt: Date.now() },
+      JWT_SECRET,
+      { expiresIn: '12h' }
+    );
+    return res.json({ success: true, authorized: true, developerToken });
   }
   return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
 });
 
-app.post('/api/developer/reset-all', async (req, res) => {
-  const { password } = req.body;
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/reset-all', requireDeveloper, async (req, res) => {
 
   Object.keys(serverVault).forEach(k => delete serverVault[k]);
   store = {
@@ -4734,11 +4808,8 @@ app.post('/api/developer/reset-all', async (req, res) => {
 });
 
 // 1-Click School Handover Setup: Draft 0, No Published Timetable Yet, 0 Inbox Mails/Communications
-app.post('/api/developer/prepare-school-ready', async (req, res) => {
-  const { password, clearTeachers } = req.body || {};
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/prepare-school-ready', requireDeveloper, async (req, res) => {
+  const { clearTeachers } = req.body || {};
 
   // Ensure core school configuration (classes, subjects, rooms, settings, schools, admins) is intact
   seedDefaultStoreData();
@@ -4826,11 +4897,8 @@ app.post('/api/developer/prepare-school-ready', async (req, res) => {
   });
 });
 
-app.post('/api/developer/selective-purge', async (req, res) => {
-  const { password, target } = req.body;
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/selective-purge', requireDeveloper, async (req, res) => {
+  const { target } = req.body || {};
 
   store.version = Date.now();
   const changedKeys: Record<string, any> = {};
@@ -4884,11 +4952,8 @@ app.post('/api/developer/selective-purge', async (req, res) => {
   res.json({ success: true, target });
 });
 
-app.post('/api/developer/force-sync', async (req, res) => {
-  const { password, direction } = req.body;
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/force-sync', requireDeveloper, async (req, res) => {
+  const { direction } = req.body || {};
 
   try {
     if (direction === 'pull') {
@@ -4905,11 +4970,7 @@ app.post('/api/developer/force-sync', async (req, res) => {
   }
 });
 
-app.post('/api/developer/fix-stream-violations', async (req, res) => {
-  const { password } = req.body;
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/fix-stream-violations', requireDeveloper, async (_req, res) => {
 
   let cleanedSlots = 0;
   const timetable = store.keys['ota_timetable_v2'];
@@ -4977,11 +5038,7 @@ app.post('/api/developer/fix-stream-violations', async (req, res) => {
   });
 });
 
-app.post('/api/developer/purge-orphaned-teachers', async (req, res) => {
-  const { password } = req.body;
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/purge-orphaned-teachers', requireDeveloper, async (_req, res) => {
 
   const teachersObj = store.keys['ota_teachers_v3'] || {};
   const teacherList: any[] = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
@@ -5030,32 +5087,81 @@ app.post('/api/developer/purge-orphaned-teachers', async (req, res) => {
   });
 });
 
-app.post('/api/developer/restore', (req, res) => {
-  const { password, keys } = req.body;
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
-
-  if (keys && typeof keys === 'object') {
-    store.keys = keys;
-    store.version = Date.now();
-    saveStoreToDisk();
-
-    const sanitized = getSanitizedKeys();
-    for (const [k, v] of Object.entries(sanitized)) {
-      syncOtaStoreDocToFirestore(k, v);
+app.post('/api/developer/restore', requireDeveloper, async (req, res) => {
+  const { keys, backupId } = req.body || {};
+  if (typeof backupId === 'string' && backupId.trim()) {
+    const restored = await restoreFromStoredBackup(backupId.trim(), 'Developer Console Restore');
+    if (!restored.success) {
+      return res.status(restored.statusCode || 400).json({ success: false, error: restored.error, errors: restored.errors });
     }
-    broadcastToClients('update', { version: store.version });
-    return res.json({ success: true });
+    return res.json(restored);
   }
-  res.status(400).json({ success: false, error: 'Invalid restore payload' });
+  if (!keys || typeof keys !== 'object') {
+    return res.status(400).json({ success: false, error: 'Invalid restore payload' });
+  }
+  const validation = validateRestorePayload(keys);
+  if (!validation.valid) {
+    return res.status(400).json({ success: false, error: validation.errors[0] || 'Restore payload validation failed', errors: validation.errors });
+  }
+  try {
+    const preRestoreBkp = await createAndPersistBackup({
+      createdBy: 'Developer Console',
+      reason: 'PRE_RESTORE',
+      note: 'Automatic verified checkpoint created before manual restore',
+    });
+    const restoredSnapshot = deepClone(keys);
+    const prevTeachers = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : [];
+    const prevAdmins = Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : [];
+    const mergedKeys: Record<string, any> = { ...restoredSnapshot };
+    for (const protectedMetaKey of ['ota_backup_index_v1', 'ota_recovery_logs_v1', 'ota_schema_state_v1', 'ota_migration_history_v1', 'ota_releases_v1', 'ota_release_acks_v1']) {
+      if (mergedKeys[protectedMetaKey] === undefined && store.keys[protectedMetaKey] !== undefined) {
+        mergedKeys[protectedMetaKey] = store.keys[protectedMetaKey];
+      }
+    }
+    if (Array.isArray(mergedKeys['ota_teachers_v3'])) {
+      mergedKeys['ota_teachers_v3'] = mergedKeys['ota_teachers_v3'].map((t: any) => rehydrateTeacherRecord(t, prevTeachers));
+    }
+    if (Array.isArray(mergedKeys['ota_admins'])) {
+      mergedKeys['ota_admins'] = mergedKeys['ota_admins'].map((a: any) => rehydrateAdminRecord(a, prevAdmins));
+    }
+    store.keys = mergedKeys;
+    ensureReleasesSeeded();
+    runPasswordMigration();
+    populateServerVaultFromMemory();
+    store.version = Date.now();
+
+    const sanitized = getSanitizedKeys('ADMIN');
+    await Promise.all([
+      ...Object.entries(sanitized).map(([k, v]) =>
+        k === 'ota_teachers_v3'
+          ? syncTeachersAndVaultToFirestore(v)
+          : syncOtaStoreDocToFirestore(k, v)
+      ),
+      syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault)),
+      ...(Array.isArray(store.keys['ota_schools_v1'])
+        ? store.keys['ota_schools_v1'].map((s: any) => syncSchoolDocToFirestore(s))
+        : []),
+    ]);
+
+    await appendRecoveryLog(createRecoveryLogEntry({
+      action: 'RESTORE_BACKUP',
+      actor: 'Developer Console',
+      backupId: preRestoreBkp?.backupId,
+      preActionBackupId: preRestoreBkp?.backupId,
+      targetVersion: store.keys['ota_schema_state_v1']?.appVersion || CURRENT_APP_VERSION,
+      details: `Applied manual state restore after pre-restore checkpoint ${preRestoreBkp?.backupId || 'none'}.`,
+      status: 'SUCCESS',
+    }));
+
+    broadcastToClients('reset', { version: store.version, keys: getSanitizedKeys('ADMIN') });
+    return res.json({ success: true, preRestoreBackupId: preRestoreBkp?.backupId, warnings: validation.warnings });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Restore failed' });
+  }
 });
 
-app.post('/api/developer/teacher-action', async (req, res) => {
-  const { password, teacherId, action, newPassword, reason } = req.body || {};
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/teacher-action', requireDeveloper, async (req, res) => {
+  const { teacherId, action, newPassword, reason } = req.body || {};
   const teachersObj = store.keys['ota_teachers_v3'] || [];
   let teacherList: any[] = Array.isArray(teachersObj) ? [...teachersObj] : Object.values(teachersObj);
   const idx = teacherList.findIndex((t: any) => t && t.id === teacherId);
@@ -5155,11 +5261,7 @@ app.post('/api/developer/teacher-action', async (req, res) => {
   return res.json({ success: true, message, autoBoundCount: autoBindRes.publishedBoundCount });
 });
 
-app.post('/api/developer/purge-fake-teachers', async (req, res) => {
-  const { password } = req.body || {};
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/purge-fake-teachers', requireDeveloper, async (_req, res) => {
   const teachersObj = store.keys['ota_teachers_v3'] || [];
   const teacherList: any[] = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
   const removed = teacherList.filter((t: any) => isSyntheticTestTeacher(t));
@@ -5226,11 +5328,7 @@ app.post('/api/developer/purge-fake-teachers', async (req, res) => {
   });
 });
 
-app.post('/api/developer/scan-integrity', (req, res) => {
-  const { password } = req.body || {};
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/scan-integrity', requireDeveloper, (_req, res) => {
   const teachers: any[] = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
   const classes: any[] = Array.isArray(store.keys['ota_classes']) ? store.keys['ota_classes'] : Object.values(store.keys['ota_classes'] || {});
   const timetable = store.keys['ota_timetable_v2'] || {};
@@ -5312,11 +5410,8 @@ app.post('/api/developer/scan-integrity', (req, res) => {
   });
 });
 
-app.post('/api/developer/test-email', async (req, res) => {
-  const { password, toEmail, reportTitle, subtitle, summaryBadge, kpis, sections, notes, portalUrl } = req.body || {};
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/test-email', requireDeveloper, async (req, res) => {
+  const { toEmail, reportTitle, subtitle, summaryBadge, kpis, sections, notes, portalUrl } = req.body || {};
   const targetEmail = String(toEmail || DEVELOPER_EMAIL).trim().toLowerCase();
   if (!targetEmail || !targetEmail.includes('@')) {
     return res.status(400).json({ success: false, error: 'Please enter a valid recipient email address.' });
@@ -5347,11 +5442,8 @@ app.post('/api/developer/test-email', async (req, res) => {
   });
 });
 
-app.post('/api/developer/delete-pending-verification', async (req, res) => {
-  const { password, email } = req.body || {};
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/delete-pending-verification', requireDeveloper, async (req, res) => {
+  const { email } = req.body || {};
   const clean = String(email || '').trim().toLowerCase();
   pendingEmailVerifications.delete(clean);
   const remaining = Array.from(pendingEmailVerifications.values());
@@ -5359,11 +5451,7 @@ app.post('/api/developer/delete-pending-verification', async (req, res) => {
   return res.json({ success: true, remainingCount: remaining.length });
 });
 
-app.get('/api/developer/store-keys', (req, res) => {
-  const pass = req.query.password || req.headers['x-developer-password'];
-  if (pass !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer access' });
-  }
+app.get('/api/developer/store-keys', requireDeveloper, (_req, res) => {
   const sanitized = getSanitizedKeys('ADMIN');
   const keys = Object.entries(sanitized).map(([key, value]) => {
     const raw = JSON.stringify(value ?? null);
@@ -5387,11 +5475,7 @@ app.get('/api/developer/store-keys', (req, res) => {
 const FIREBASE_ALLOWED_COLLECTIONS = ['ota_app_store', 'schools', 'ota_sync_diagnostics'] as const;
 type FirebaseCollectionName = typeof FIREBASE_ALLOWED_COLLECTIONS[number];
 
-app.get('/api/developer/firebase/explorer', async (req, res) => {
-  const pass = req.query.password || req.headers['x-developer-password'];
-  if (pass !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer access' });
-  }
+app.get('/api/developer/firebase/explorer', requireDeveloper, async (req, res) => {
 
   const targetCol = req.query.collection as string | undefined;
   const includeData = req.query.includeData === '1';
@@ -5492,11 +5576,7 @@ app.get('/api/developer/firebase/explorer', async (req, res) => {
   }
 });
 
-app.get('/api/developer/firebase/doc', async (req, res) => {
-  const pass = req.query.password || req.headers['x-developer-password'];
-  if (pass !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer access' });
-  }
+app.get('/api/developer/firebase/doc', requireDeveloper, async (req, res) => {
 
   const colName = String(req.query.collectionName || '').trim() as FirebaseCollectionName;
   const cleanId = String(req.query.docId || '').trim();
@@ -5562,11 +5642,8 @@ app.get('/api/developer/firebase/doc', async (req, res) => {
   }
 });
 
-app.post('/api/developer/firebase/set-doc', async (req, res) => {
-  const { password, collectionName, docId, data } = req.body || {};
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/firebase/set-doc', requireDeveloper, async (req, res) => {
+  const { collectionName, docId, data } = req.body || {};
   if (!(FIREBASE_ALLOWED_COLLECTIONS as readonly string[]).includes(collectionName)) {
     return res.status(400).json({ success: false, error: 'Invalid collection. Allowed: ota_app_store, schools, ota_sync_diagnostics.' });
   }
@@ -5689,11 +5766,8 @@ app.post('/api/developer/firebase/set-doc', async (req, res) => {
   }
 });
 
-app.post('/api/developer/firebase/delete-doc', async (req, res) => {
-  const { password, collectionName, docId } = req.body || {};
-  if (password !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
-  }
+app.post('/api/developer/firebase/delete-doc', requireDeveloper, async (req, res) => {
+  const { collectionName, docId } = req.body || {};
   if (!(FIREBASE_ALLOWED_COLLECTIONS as readonly string[]).includes(collectionName)) {
     return res.status(400).json({ success: false, error: 'Invalid collection.' });
   }
@@ -5742,11 +5816,7 @@ app.post('/api/developer/firebase/delete-doc', async (req, res) => {
   }
 });
 
-app.get('/api/developer/telemetry', (req, res) => {
-  const pass = req.query.password || req.headers['x-developer-password'];
-  if (pass !== DEVELOPER_PASSPHRASE) {
-    return res.status(401).json({ success: false, error: 'Unauthorized' });
-  }
+app.get('/api/developer/telemetry', requireDeveloper, (_req, res) => {
 
   const memory = process.memoryUsage();
   const uptimeSeconds = process.uptime();
@@ -5779,6 +5849,1171 @@ app.get('/api/developer/telemetry', (req, res) => {
     },
     projectId: 'ota-smart-timetable',
     databaseId: 'ai-studio-otasmarttimetabl-5b72f609-12f9-471e-8ea2-d4f3daede4d4'
+  });
+});
+
+// --- PERMANENT DATA PRESERVATION, VERSIONING, BACKUP & INTEGRITY SUBSYSTEM ---
+
+const backupChunkMemoryCache = new Map<string, BackupChunkDoc[]>();
+let preservationChain: Promise<any> = Promise.resolve();
+
+function enqueuePreservationOp<R>(fn: () => Promise<R>): Promise<R> {
+  const next = preservationChain.then(fn, fn);
+  preservationChain = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+function getStoredReleases(): ReleaseRecord[] {
+  const raw = store.keys['ota_releases_v1'];
+  return Array.isArray(raw) ? raw.filter((r: any) => r && r.id && r.version) : [];
+}
+
+function ensureReleasesSeeded(): boolean {
+  const current = getStoredReleases();
+  const byId = new Map(current.map((r) => [r.id, r]));
+  let added = false;
+  for (const rel of DEFAULT_RELEASE_MANIFEST) {
+    if (!byId.has(rel.id)) {
+      current.push(deepClone(rel));
+      added = true;
+    }
+  }
+  if (added || !Array.isArray(store.keys['ota_releases_v1'])) {
+    store.keys['ota_releases_v1'] = sortReleasesDescending(current);
+    return true;
+  }
+  return false;
+}
+
+function getBackupIndex(): BackupMetadata[] {
+  const raw = store.keys['ota_backup_index_v1'];
+  return Array.isArray(raw) ? raw.filter((b: any) => b && b.backupId) : [];
+}
+
+function getRecoveryLogs(): RecoveryLogEntry[] {
+  const raw = store.keys['ota_recovery_logs_v1'];
+  return Array.isArray(raw) ? raw : [];
+}
+
+async function appendRecoveryLog(entry: RecoveryLogEntry): Promise<void> {
+  const next = [entry, ...getRecoveryLogs()].slice(0, 100);
+  store.keys['ota_recovery_logs_v1'] = next;
+  await syncOtaStoreDocToFirestore('ota_recovery_logs_v1', next).catch((err) => {
+    recordSyncError('sync_recovery_logs', err);
+  });
+}
+
+async function deleteBackupArtifacts(bkp: BackupMetadata): Promise<void> {
+  backupChunkMemoryCache.delete(bkp.backupId);
+  if (hasAdminCredentials && adminDb) {
+    try {
+      const colRef = adminDb.collection('ota_backups').doc(bkp.backupId).collection('chunks');
+      const snap = await colRef.get();
+      await Promise.all(snap.docs.map((d) => d.ref.delete().catch(() => {})));
+      await adminDb.collection('ota_backups').doc(bkp.backupId).delete().catch(() => {});
+    } catch {}
+  }
+  const chunkCount = Math.max(1, Number(bkp.chunkCount || 1));
+  for (let i = 0; i < chunkCount; i++) {
+    await deleteOtaStoreDocFromFirestore(`ota_backup_chunk_${bkp.backupId}_${i}`).catch(() => {});
+  }
+}
+
+async function persistBackupChunks(metadata: BackupMetadata, chunks: BackupChunkDoc[]): Promise<void> {
+  backupChunkMemoryCache.set(metadata.backupId, chunks);
+
+  if (hasAdminCredentials && adminDb) {
+    try {
+      await adminDb.collection('ota_backups').doc(metadata.backupId).set(deepClone(metadata));
+      await Promise.all(
+        chunks.map((c) =>
+          adminDb
+            .collection('ota_backups')
+            .doc(metadata.backupId)
+            .collection('chunks')
+            .doc(String(c.chunkIndex))
+            .set(deepClone(c))
+        )
+      );
+    } catch (err) {
+      recordSyncError(`admin_backup_write_${metadata.backupId}`, err);
+    }
+  }
+
+  // Always persist AES-256-GCM encrypted chunks to ota_app_store so backups survive restarts on Starter Tier without Admin SDK keys
+  await Promise.all(
+    chunks.map((c) =>
+      syncOtaStoreDocToFirestore(`ota_backup_chunk_${metadata.backupId}_${c.chunkIndex}`, c).catch((err) => {
+        recordSyncError(`backup_chunk_write_${metadata.backupId}_${c.chunkIndex}`, err);
+        return false;
+      })
+    )
+  );
+}
+
+async function loadBackupChunks(metadata: BackupMetadata): Promise<BackupChunkDoc[]> {
+  const cached = backupChunkMemoryCache.get(metadata.backupId);
+  if (cached && cached.length === metadata.chunkCount) {
+    return cached;
+  }
+
+  if (hasAdminCredentials && adminDb) {
+    try {
+      const snap = await adminDb.collection('ota_backups').doc(metadata.backupId).collection('chunks').get();
+      if (!snap.empty) {
+        const docs = snap.docs
+          .map((d) => d.data() as BackupChunkDoc)
+          .sort((a, b) => a.chunkIndex - b.chunkIndex);
+        if (docs.length === metadata.chunkCount) {
+          backupChunkMemoryCache.set(metadata.backupId, docs);
+          return docs;
+        }
+      }
+    } catch (err) {
+      recordSyncError(`admin_backup_read_${metadata.backupId}`, err);
+    }
+  }
+
+  const loaded: BackupChunkDoc[] = [];
+  for (let i = 0; i < metadata.chunkCount; i++) {
+    const chunkDoc = await getOtaStoreDocFromFirestore(`ota_backup_chunk_${metadata.backupId}_${i}`);
+    if (chunkDoc && typeof chunkDoc === 'object' && typeof chunkDoc.data === 'string') {
+      loaded.push(chunkDoc as BackupChunkDoc);
+    }
+  }
+  if (loaded.length === metadata.chunkCount) {
+    backupChunkMemoryCache.set(metadata.backupId, loaded);
+  }
+  return loaded;
+}
+
+async function createAndPersistBackup(params: {
+  createdBy: string;
+  reason: BackupMetadata['reason'];
+  releaseId?: string;
+  note?: string;
+}): Promise<BackupMetadata | null> {
+  return enqueuePreservationOp(async () => {
+    const pkg = createVerifiedBackupPackage({
+      keys: store.keys,
+      vault: serverVault,
+      encryptionKey: CREDENTIAL_VAULT_KEY,
+      createdBy: params.createdBy,
+      reason: params.reason,
+      appVersion: store.keys['ota_schema_state_v1']?.appVersion || CURRENT_APP_VERSION,
+      schemaState: store.keys['ota_schema_state_v1'],
+      releaseId: params.releaseId,
+      note: params.note,
+    });
+
+    await persistBackupChunks(pkg.metadata, pkg.chunks);
+
+    const existing = getBackupIndex();
+    const combined = [pkg.metadata, ...existing].sort((a, b) => b.createdAt - a.createdAt);
+    const kept = combined.slice(0, DEFAULT_BACKUP_RETENTION_LIMIT);
+    const pruned = combined.slice(DEFAULT_BACKUP_RETENTION_LIMIT);
+
+    store.keys['ota_backup_index_v1'] = kept;
+    if (store.keys['ota_schema_state_v1'] && typeof store.keys['ota_schema_state_v1'] === 'object') {
+      store.keys['ota_schema_state_v1'].lastBackupId = pkg.metadata.backupId;
+      await syncOtaStoreDocToFirestore('ota_schema_state_v1', store.keys['ota_schema_state_v1']).catch(() => {});
+    }
+    await syncOtaStoreDocToFirestore('ota_backup_index_v1', kept).catch((err) => {
+      recordSyncError('sync_backup_index', err);
+    });
+
+    for (const oldBkp of pruned) {
+      await deleteBackupArtifacts(oldBkp).catch(() => {});
+    }
+
+    await appendRecoveryLog(
+      createRecoveryLogEntry({
+        action: 'CREATE_BACKUP',
+        actor: params.createdBy,
+        backupId: pkg.metadata.backupId,
+        targetVersion: pkg.metadata.appVersion,
+        details: `Created & verified AES-256-GCM encrypted backup (${pkg.metadata.reason}, ${pkg.metadata.chunkCount} chunk(s), ${pkg.metadata.totalBytes} bytes).`,
+        status: pkg.metadata.verified ? 'SUCCESS' : 'FAILED',
+      })
+    );
+
+    return pkg.metadata;
+  });
+}
+
+async function restoreFromStoredBackup(
+  backupId: string,
+  actor: string
+): Promise<{
+  success: boolean;
+  statusCode?: number;
+  error?: string;
+  errors?: string[];
+  restoredBackupId?: string;
+  preRestoreBackupId?: string;
+}> {
+  const index = getBackupIndex();
+  const targetMeta = index.find((b) => b.backupId === backupId);
+  if (!targetMeta) {
+    return { success: false, statusCode: 404, error: `Backup ${backupId} not found.` };
+  }
+
+  const chunks = await loadBackupChunks(targetMeta);
+  const verified = verifyAndDecodeBackupPackage(targetMeta, chunks, CREDENTIAL_VAULT_KEY);
+  if (!verified.valid || !verified.snapshot) {
+    await appendRecoveryLog(
+      createRecoveryLogEntry({
+        action: 'VERIFY_BACKUP',
+        actor,
+        backupId,
+        details: `Restore aborted: verification failed (${verified.errors.join('; ')})`,
+        status: 'FAILED',
+      })
+    );
+    return {
+      success: false,
+      statusCode: 400,
+      error: verified.errors[0] || 'Backup integrity verification failed; restore aborted safely.',
+      errors: verified.errors,
+    };
+  }
+
+  const payloadValidation = validateRestorePayload(verified.snapshot.keys);
+  if (!payloadValidation.valid) {
+    return {
+      success: false,
+      statusCode: 400,
+      error: payloadValidation.errors[0] || 'Backup payload validation failed.',
+      errors: payloadValidation.errors,
+    };
+  }
+
+  // Always create a verified PRE_RESTORE checkpoint before overwriting current runtime state
+  const preRestoreBkp = await createAndPersistBackup({
+    createdBy: actor,
+    reason: 'PRE_RESTORE',
+    note: `Automatic pre-restore checkpoint before restoring ${backupId}`,
+  });
+
+  return enqueuePreservationOp(async () => {
+    const snap = verified.snapshot!;
+    const preservedBackupIndex = getBackupIndex();
+    const preservedRecoveryLogs = getRecoveryLogs();
+    const preservedAcks = store.keys['ota_release_acks_v1'];
+
+    // Reset live store keys cleanly using snapshot while preserving operational audit/backup logs
+    const nextKeys: Record<string, any> = deepClone(snap.keys);
+    nextKeys['ota_backup_index_v1'] = preservedBackupIndex;
+    nextKeys['ota_recovery_logs_v1'] = preservedRecoveryLogs;
+    if (nextKeys['ota_release_acks_v1'] === undefined && preservedAcks !== undefined) {
+      nextKeys['ota_release_acks_v1'] = preservedAcks;
+    }
+
+    if (snap.vaultSnapshot && typeof snap.vaultSnapshot === 'object') {
+      for (const k of Object.keys(serverVault)) {
+        delete serverVault[k];
+      }
+      Object.assign(serverVault, deepClone(snap.vaultSnapshot));
+    }
+
+    store.keys = nextKeys;
+    ensureReleasesSeeded();
+    runPasswordMigration();
+    populateServerVaultFromMemory();
+    store.version = Date.now();
+
+    // Persist restored store safely to Firestore
+    const sanitized = getSanitizedKeys('ADMIN');
+    await Promise.all([
+      ...Object.entries(sanitized).map(([k, v]) =>
+        k === 'ota_teachers_v3'
+          ? syncTeachersAndVaultToFirestore(v)
+          : syncOtaStoreDocToFirestore(k, v)
+      ),
+      syncOtaStoreDocToFirestore('ota_releases_v1', store.keys['ota_releases_v1']),
+      syncOtaStoreDocToFirestore('ota_schema_state_v1', store.keys['ota_schema_state_v1'] || createInitialSchemaState()),
+      syncOtaStoreDocToFirestore('ota_migration_history_v1', store.keys['ota_migration_history_v1'] || []),
+      syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault)),
+      ...(Array.isArray(store.keys['ota_schools_v1'])
+        ? store.keys['ota_schools_v1'].map((s: any) => syncSchoolDocToFirestore(s))
+        : []),
+    ]);
+
+    await appendRecoveryLog(
+      createRecoveryLogEntry({
+        action: 'RESTORE_BACKUP',
+        actor,
+        backupId,
+        preActionBackupId: preRestoreBkp?.backupId,
+        targetVersion: snap.appVersion,
+        details: `Verified and restored backup ${backupId} (created ${new Date(snap.createdAt).toISOString()}). Pre-restore checkpoint: ${preRestoreBkp?.backupId || 'none'}.`,
+        status: 'SUCCESS',
+      })
+    );
+
+    broadcastToClients('reset', { version: store.version, keys: getSanitizedKeys('ADMIN') });
+    return {
+      success: true,
+      restoredBackupId: backupId,
+      preRestoreBackupId: preRestoreBkp?.backupId,
+    };
+  });
+}
+
+async function runStartupPreservationAndMigrations(firestoreHydrated: boolean): Promise<void> {
+  const hadSchemaState = Boolean(store.keys['ota_schema_state_v1']);
+  const releasesAdded = ensureReleasesSeeded();
+
+  const existingSchema = store.keys['ota_schema_state_v1'];
+  const applied = new Set(Array.isArray(existingSchema?.appliedMigrations) ? existingSchema.appliedMigrations : []);
+  const hasPending = MIGRATION_REGISTRY.some((m) => !applied.has(m.migrationId));
+
+  let preMigBackup: BackupMetadata | null = null;
+  if (hasPending && firestoreHydrated) {
+    preMigBackup = await createAndPersistBackup({
+      createdBy: 'System Startup',
+      reason: 'PRE_MIGRATION',
+      note: 'Automatic pre-migration checkpoint prior to startup schema upgrade',
+    }).catch(() => null);
+  }
+
+  const migResult = runSequentialMigrations({
+    keys: store.keys,
+    actor: 'System Startup',
+    createPreMigrationBackup: () => preMigBackup || undefined,
+  });
+
+  ensureReleasesSeeded();
+
+  if (firestoreHydrated && (migResult.executedEntries.length > 0 || !hadSchemaState || releasesAdded)) {
+    await Promise.all([
+      syncOtaStoreDocToFirestore('ota_schema_state_v1', store.keys['ota_schema_state_v1']),
+      syncOtaStoreDocToFirestore('ota_migration_history_v1', store.keys['ota_migration_history_v1'] || []),
+      syncOtaStoreDocToFirestore('ota_releases_v1', store.keys['ota_releases_v1'] || DEFAULT_RELEASE_MANIFEST),
+      syncOtaStoreDocToFirestore('ota_release_acks_v1', store.keys['ota_release_acks_v1'] || []),
+      syncOtaStoreDocToFirestore('ota_settings_v3', store.keys['ota_settings_v3']),
+    ]).catch((err) => recordSyncError('startup_preservation_sync', err));
+  }
+
+  const initialReport = runDatabaseIntegrityCheck({
+    keys: store.keys,
+    backups: getBackupIndex(),
+    recentSyncErrors: syncErrorsRing,
+    checkedBy: 'System Startup',
+  });
+  store.keys['ota_integrity_reports_v1'] = [initialReport];
+}
+
+// --- PUBLIC & AUTHENTICATED RELEASE / WHAT'S NEW / HEALTH ENDPOINTS ---
+
+app.get('/api/releases/history', (req, res) => {
+  ensureReleasesSeeded();
+  const isDev = verifyDeveloperAccess(req);
+  const all = getStoredReleases();
+  const releases = isDev ? sortReleasesDescending(all) : getPublishedReleases(all);
+  const schemaState = store.keys['ota_schema_state_v1'] || createInitialSchemaState();
+
+  return res.json({
+    success: true,
+    currentVersion: CURRENT_APP_VERSION,
+    currentVersionName: CURRENT_VERSION_NAME,
+    currentReleaseId: CURRENT_RELEASE_ID,
+    buildNumber: CURRENT_BUILD_NUMBER,
+    schemaVersion: schemaState.schemaVersion || CURRENT_SCHEMA_VERSION,
+    migrationVersion: schemaState.migrationVersion || CURRENT_MIGRATION_VERSION,
+    releases,
+  });
+});
+
+app.get('/api/releases/compare', (req, res) => {
+  ensureReleasesSeeded();
+  const isDev = verifyDeveloperAccess(req);
+  const pool = isDev ? sortReleasesDescending(getStoredReleases()) : getPublishedReleases(getStoredReleases());
+  const fromId = String(req.query.fromId || '').trim();
+  const toId = String(req.query.toId || '').trim();
+
+  const fromRel = pool.find((r) => r.id === fromId || r.version === fromId);
+  const toRel = pool.find((r) => r.id === toId || r.version === toId);
+  if (!fromRel || !toRel) {
+    return res.status(404).json({ success: false, error: 'Selected release(s) not found for comparison.' });
+  }
+  return res.json({
+    success: true,
+    comparison: compareReleases(fromRel, toRel, pool),
+  });
+});
+
+app.get('/api/releases/whats-new', requireAuth, (req, res) => {
+  ensureReleasesSeeded();
+  const user = (req as any).user;
+  const all = getStoredReleases();
+  const acks: ReleaseAcknowledgement[] = Array.isArray(store.keys['ota_release_acks_v1'])
+    ? store.keys['ota_release_acks_v1']
+    : [];
+  const pendingReleases = getPendingWhatsNewReleases(all, user.id, acks);
+  const published = getPublishedReleases(all).filter((r) => !r.isHistoricalIncomplete);
+
+  return res.json({
+    success: true,
+    currentVersion: CURRENT_APP_VERSION,
+    currentVersionName: CURRENT_VERSION_NAME,
+    currentReleaseId: CURRENT_RELEASE_ID,
+    pendingReleases,
+    latestPendingRelease: pendingReleases[0] || null,
+    latestRelease: published[0] || null,
+  });
+});
+
+app.post('/api/releases/acknowledge', requireAuth, async (req, res) => {
+  ensureReleasesSeeded();
+  const user = (req as any).user;
+  const { releaseId, action } = req.body || {};
+  const cleanId = String(releaseId || '').trim();
+  if (!cleanId) {
+    return res.status(400).json({ success: false, error: 'releaseId is required.' });
+  }
+  const targetRelease = getPublishedReleases(getStoredReleases()).find((r) => r.id === cleanId);
+  if (!targetRelease) {
+    return res.status(404).json({ success: false, error: 'Published release not found.' });
+  }
+
+  const ackAction: 'DISMISSED' | 'EXPLORED' = action === 'EXPLORED' ? 'EXPLORED' : 'DISMISSED';
+  const existing: ReleaseAcknowledgement[] = Array.isArray(store.keys['ota_release_acks_v1'])
+    ? [...store.keys['ota_release_acks_v1']]
+    : [];
+  const ackKey = `${cleanId}__${user.id}`;
+  const filtered = existing.filter((a) => a && a.id !== ackKey);
+  const entry: ReleaseAcknowledgement = {
+    id: ackKey,
+    releaseId: cleanId,
+    version: targetRelease.version,
+    userId: String(user.id),
+    userRole: user.role === 'ADMIN' ? 'ADMIN' : 'TEACHER',
+    acknowledgedAt: Date.now(),
+    action: ackAction,
+  };
+  const nextAcks = [entry, ...filtered].slice(0, 2000);
+  store.keys['ota_release_acks_v1'] = nextAcks;
+  await syncOtaStoreDocToFirestore('ota_release_acks_v1', nextAcks).catch((err) => {
+    recordSyncError('sync_release_acks', err);
+  });
+
+  return res.json({ success: true, acknowledgement: entry });
+});
+
+// Read-only System Health & Integrity Summary for Administrators
+app.get('/api/system/health', requireAdmin, (_req, res) => {
+  ensureReleasesSeeded();
+  const backups = getBackupIndex();
+  const report = runDatabaseIntegrityCheck({
+    keys: store.keys,
+    backups,
+    recentSyncErrors: syncErrorsRing,
+    checkedBy: 'Admin Health Check',
+  });
+  const schemaState = store.keys['ota_schema_state_v1'] || createInitialSchemaState();
+  const latestRelease = getPublishedReleases(getStoredReleases()).find((r) => !r.isHistoricalIncomplete) || null;
+
+  return res.json({
+    success: true,
+    health: {
+      status: report.status,
+      checkedAt: report.checkedAt,
+      appVersion: CURRENT_APP_VERSION,
+      versionName: CURRENT_VERSION_NAME,
+      buildNumber: CURRENT_BUILD_NUMBER,
+      schemaVersion: schemaState.schemaVersion || CURRENT_SCHEMA_VERSION,
+      migrationVersion: schemaState.migrationVersion || CURRENT_MIGRATION_VERSION,
+      lastMigratedAt: schemaState.lastMigratedAt || null,
+      lastBackupAt: report.lastBackupAt || null,
+      lastBackupVerified: report.lastBackupVerified ?? false,
+      verifiedBackupCount: backups.filter((b) => b.verified).length,
+      recordCounts: report.recordCounts,
+      timetableIntegrity: report.timetableIntegrity,
+      issues: report.issues,
+      latestRelease: latestRelease
+        ? {
+            id: latestRelease.id,
+            version: latestRelease.version,
+            versionName: latestRelease.versionName,
+            releaseDate: latestRelease.releaseDate,
+          }
+        : null,
+    },
+  });
+});
+
+// --- DEVELOPER-ONLY RELEASE LIFECYCLE, BACKUP/RECOVERY, MIGRATION & INTEGRITY ENDPOINTS ---
+
+app.get('/api/developer/releases', requireDeveloper, (_req, res) => {
+  ensureReleasesSeeded();
+  const releases = sortReleasesDescending(getStoredReleases());
+  const acks: ReleaseAcknowledgement[] = Array.isArray(store.keys['ota_release_acks_v1'])
+    ? store.keys['ota_release_acks_v1']
+    : [];
+  const ackStats: Record<string, { total: number; dismissed: number; explored: number }> = {};
+  for (const ack of acks) {
+    if (!ack || !ack.releaseId) continue;
+    if (!ackStats[ack.releaseId]) {
+      ackStats[ack.releaseId] = { total: 0, dismissed: 0, explored: 0 };
+    }
+    ackStats[ack.releaseId].total++;
+    if (ack.action === 'EXPLORED') ackStats[ack.releaseId].explored++;
+    else ackStats[ack.releaseId].dismissed++;
+  }
+
+  const backups = getBackupIndex();
+  const latestVerifiedBackup = backups.filter((b) => b.verified).sort((a, b) => b.createdAt - a.createdAt)[0] || null;
+  const latestIntegrity = runDatabaseIntegrityCheck({
+    keys: store.keys,
+    backups,
+    recentSyncErrors: syncErrorsRing,
+    checkedBy: 'Developer Release Check',
+  });
+
+  const validations: Record<string, ReturnType<typeof validateReleaseReadiness>> = {};
+  for (const rel of releases) {
+    validations[rel.id] = validateReleaseReadiness(rel, releases, latestIntegrity, latestVerifiedBackup);
+  }
+
+  return res.json({
+    success: true,
+    currentVersion: CURRENT_APP_VERSION,
+    currentVersionName: CURRENT_VERSION_NAME,
+    currentReleaseId: CURRENT_RELEASE_ID,
+    buildNumber: CURRENT_BUILD_NUMBER,
+    schemaState: store.keys['ota_schema_state_v1'] || createInitialSchemaState(),
+    releases,
+    ackStats,
+    validations,
+  });
+});
+
+app.post('/api/developer/releases', requireDeveloper, async (req, res) => {
+  ensureReleasesSeeded();
+  const payload = req.body?.release || req.body || {};
+  const id = String(payload.id || '').trim().toUpperCase();
+  const version = String(payload.version || '').trim();
+  const versionName = String(payload.versionName || '').trim();
+  const buildNumber = Number(payload.buildNumber);
+  const channel = payload.channel === 'Beta' || payload.channel === 'Hotfix' ? payload.channel : 'Stable';
+
+  if (!id || !/^[A-Z0-9_-]{4,40}$/.test(id)) {
+    return res.status(400).json({ success: false, error: 'Release ID must be 4–40 characters (letters, digits, dash, underscore).' });
+  }
+  if (!/^\d+\.\d+\.\d+$/.test(version)) {
+    return res.status(400).json({ success: false, error: 'Semantic version must match MAJOR.MINOR.PATCH (e.g. 3.2.0).' });
+  }
+  if (versionName.length < 2) {
+    return res.status(400).json({ success: false, error: 'Version name/codename is required.' });
+  }
+  if (!Number.isInteger(buildNumber) || buildNumber < 1) {
+    return res.status(400).json({ success: false, error: 'Build number must be a positive integer.' });
+  }
+
+  const all = getStoredReleases();
+  const existingIdx = all.findIndex((r) => r.id === id);
+  const existing = existingIdx >= 0 ? all[existingIdx] : null;
+  if (existing && (existing.isHistoricalIncomplete || existing.status === 'PUBLISHED')) {
+    return res.status(400).json({
+      success: false,
+      error: 'Published or historical baseline releases are immutable. Create a new patch/minor release instead.',
+    });
+  }
+
+  const cleanLines = (arr: any): string[] =>
+    Array.isArray(arr) ? arr.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  const now = Date.now();
+  const nextStatus = existing?.status && existing.status !== 'PUBLISHED' ? existing.status : 'DRAFT';
+
+  const record: ReleaseRecord = {
+    id,
+    version,
+    versionName,
+    buildNumber,
+    releaseDate: payload.releaseDate || existing?.releaseDate || null,
+    channel,
+    status: nextStatus,
+    description: String(payload.description || '').trim(),
+    newFeatures: cleanLines(payload.newFeatures),
+    improvements: cleanLines(payload.improvements),
+    bugFixes: cleanLines(payload.bugFixes),
+    securityUpdates: cleanLines(payload.securityUpdates),
+    performanceImprovements: cleanLines(payload.performanceImprovements),
+    knownIssues: cleanLines(payload.knownIssues),
+    whyNecessary: String(payload.whyNecessary || '').trim(),
+    whatChangedSummary: String(payload.whatChangedSummary || '').trim(),
+    whatRemainedUnchanged: cleanLines(payload.whatRemainedUnchanged).length > 0
+      ? cleanLines(payload.whatRemainedUnchanged)
+      : [
+          'Existing school configuration, bell schedule, subjects, and classes remain unchanged',
+          'Existing teacher accounts, published timetable, and drafts remain intact',
+        ],
+    userActionRequired: Boolean(payload.userActionRequired),
+    existingDataAffected: Boolean(payload.existingDataAffected),
+    dataImpactNote: String(
+      payload.dataImpactNote || 'No existing data will be deleted or overwritten; pre-update verified backup runs automatically.'
+    ).trim(),
+    compatibility: {
+      minClientVersion: String(payload.compatibility?.minClientVersion || '3.0.0'),
+      minSchemaVersion: Number(payload.compatibility?.minSchemaVersion || 1),
+      targetSchemaVersion: Number(payload.compatibility?.targetSchemaVersion || CURRENT_SCHEMA_VERSION),
+      targetMigrationVersion: Number(payload.compatibility?.targetMigrationVersion || CURRENT_MIGRATION_VERSION),
+      backwardCompatible: payload.compatibility?.backwardCompatible !== false,
+      upgradeNotes: payload.compatibility?.upgradeNotes ? String(payload.compatibility.upgradeNotes).trim() : undefined,
+    },
+    migrationIds: cleanLines(payload.migrationIds),
+    isHistoricalIncomplete: false,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+
+  if (existingIdx >= 0) {
+    all[existingIdx] = record;
+  } else {
+    all.push(record);
+  }
+  const sorted = sortReleasesDescending(all);
+  store.keys['ota_releases_v1'] = sorted;
+  await syncOtaStoreDocToFirestore('ota_releases_v1', sorted);
+
+  return res.json({ success: true, release: record, releases: sorted });
+});
+
+app.post('/api/developer/releases/:id/transition', requireDeveloper, async (req, res) => {
+  ensureReleasesSeeded();
+  const id = String(req.params.id || '').trim();
+  const { targetStatus, reason, restoreBackupId } = req.body || {};
+  const all = getStoredReleases();
+  const idx = all.findIndex((r) => r.id === id);
+  if (idx === -1) {
+    return res.status(404).json({ success: false, error: `Release ${id} not found.` });
+  }
+  const current = all[idx];
+  if (current.isHistoricalIncomplete) {
+    return res.status(400).json({ success: false, error: 'Baseline historical record cannot change lifecycle status.' });
+  }
+  if (!targetStatus || !isValidReleaseStatusTransition(current.status, targetStatus)) {
+    return res.status(400).json({
+      success: false,
+      error: `Invalid release status transition from ${current.status} to ${targetStatus}.`,
+    });
+  }
+
+  let rollbackResult: any = null;
+  if (targetStatus === 'ROLLED_BACK' && typeof restoreBackupId === 'string' && restoreBackupId.trim()) {
+    rollbackResult = await restoreFromStoredBackup(restoreBackupId.trim(), `Developer Release Rollback (${id})`);
+    if (!rollbackResult.success) {
+      return res.status(rollbackResult.statusCode || 400).json({
+        success: false,
+        error: rollbackResult.error || 'Rollback backup restore failed.',
+      });
+    }
+  }
+
+  const updatedAll = getStoredReleases();
+  const nextIdx = updatedAll.findIndex((r) => r.id === id);
+  if (nextIdx >= 0) {
+    updatedAll[nextIdx] = {
+      ...updatedAll[nextIdx],
+      status: targetStatus,
+      updatedAt: Date.now(),
+      ...(targetStatus === 'WITHDRAWN' ? { withdrawnAt: Date.now() } : {}),
+    };
+    store.keys['ota_releases_v1'] = sortReleasesDescending(updatedAll);
+    await syncOtaStoreDocToFirestore('ota_releases_v1', store.keys['ota_releases_v1']);
+  }
+
+  if (targetStatus === 'ROLLED_BACK' || targetStatus === 'WITHDRAWN') {
+    await appendRecoveryLog(
+      createRecoveryLogEntry({
+        action: targetStatus === 'ROLLED_BACK' ? 'ROLLBACK_MIGRATION' : 'WITHDRAW_RELEASE',
+        actor: 'Developer Console',
+        releaseId: id,
+        backupId: rollbackResult?.restoredBackupId,
+        targetVersion: current.version,
+        details: reason || `Release ${id} (${current.version}) transitioned to ${targetStatus}.`,
+        status: 'SUCCESS',
+      })
+    );
+  }
+
+  return res.json({
+    success: true,
+    release: store.keys['ota_releases_v1'].find((r: any) => r.id === id),
+    rollbackResult,
+  });
+});
+
+app.post('/api/developer/releases/:id/publish', requireDeveloper, async (req, res) => {
+  ensureReleasesSeeded();
+  const id = String(req.params.id || '').trim();
+  const all = getStoredReleases();
+  const idx = all.findIndex((r) => r.id === id);
+  if (idx === -1) {
+    return res.status(404).json({ success: false, error: `Release ${id} not found.` });
+  }
+  const target = all[idx];
+  if (target.isHistoricalIncomplete) {
+    return res.status(400).json({ success: false, error: 'Baseline historical entry cannot be re-published.' });
+  }
+
+  const backupsBefore = getBackupIndex();
+  const latestVerifiedBefore = backupsBefore.filter((b) => b.verified).sort((a, b) => b.createdAt - a.createdAt)[0] || null;
+  const preflightIntegrity = runDatabaseIntegrityCheck({
+    keys: store.keys,
+    backups: backupsBefore,
+    recentSyncErrors: syncErrorsRing,
+    checkedBy: `Pre-Publish Check (${id})`,
+  });
+
+  const validation = validateReleaseReadiness(target, all, preflightIntegrity, latestVerifiedBefore);
+  if (!validation.ready) {
+    return res.status(400).json({
+      success: false,
+      error: validation.errors[0] || 'Release failed readiness validation.',
+      errors: validation.errors,
+      warnings: validation.warnings,
+      integrityReport: preflightIntegrity,
+    });
+  }
+
+  // Step 1: Mandatory automatic verified PRE_UPDATE backup
+  const preUpdateBackup = await createAndPersistBackup({
+    createdBy: 'Release Update Lifecycle',
+    reason: 'PRE_UPDATE',
+    releaseId: id,
+    note: `Automatic pre-update verified checkpoint before publishing ${target.versionName} ${target.version}`,
+  });
+  if (!preUpdateBackup || !preUpdateBackup.verified) {
+    return res.status(500).json({
+      success: false,
+      error: 'Publish aborted: pre-update backup verification failed. Existing data remains untouched.',
+    });
+  }
+
+  // Step 2: Execute pending sequential migrations up to targetMigrationVersion (rollback-safe)
+  const migRes = runSequentialMigrations({
+    keys: store.keys,
+    actor: `Release ${id} (${target.version})`,
+    targetVersion: target.compatibility?.targetMigrationVersion,
+    createPreMigrationBackup: () => preUpdateBackup,
+  });
+
+  if (!migRes.success) {
+    await appendRecoveryLog(
+      createRecoveryLogEntry({
+        action: 'ROLLBACK_MIGRATION',
+        actor: 'Release Update Lifecycle',
+        backupId: preUpdateBackup.backupId,
+        releaseId: id,
+        targetVersion: target.version,
+        details: `Migration failure prevented publication and rolled back cleanly: ${migRes.error}`,
+        status: 'FAILED',
+      })
+    );
+    return res.status(500).json({
+      success: false,
+      error: `Migration error prevented update publish; system safely preserved pre-update state: ${migRes.error}`,
+      preUpdateBackupId: preUpdateBackup.backupId,
+    });
+  }
+
+  // Step 3: Publish release & persist schema/migration/release artifacts atomically
+  const now = Date.now();
+  const nextReleases = getStoredReleases().map((r) =>
+    r.id === id
+      ? {
+          ...r,
+          status: 'PUBLISHED' as const,
+          releaseDate: r.releaseDate || new Date(now).toISOString().slice(0, 10),
+          publishedAt: now,
+          publishedBy: 'Developer Console',
+          updatedAt: now,
+          preUpdateBackupId: preUpdateBackup.backupId,
+        }
+      : r
+  );
+  store.keys['ota_releases_v1'] = sortReleasesDescending(nextReleases);
+  if (store.keys['ota_schema_state_v1']) {
+    store.keys['ota_schema_state_v1'].appVersion = target.version;
+    store.keys['ota_schema_state_v1'].lastUpdatedBy = 'Release Publish';
+    store.keys['ota_schema_state_v1'].lastBackupId = preUpdateBackup.backupId;
+  }
+
+  await Promise.all([
+    syncOtaStoreDocToFirestore('ota_releases_v1', store.keys['ota_releases_v1']),
+    syncOtaStoreDocToFirestore('ota_schema_state_v1', store.keys['ota_schema_state_v1']),
+    syncOtaStoreDocToFirestore('ota_migration_history_v1', store.keys['ota_migration_history_v1'] || []),
+  ]);
+
+  // Step 4: Post-update integrity scan
+  const postIntegrity = runDatabaseIntegrityCheck({
+    keys: store.keys,
+    backups: getBackupIndex(),
+    recentSyncErrors: syncErrorsRing,
+    checkedBy: `Post-Publish Verification (${id})`,
+  });
+  store.keys['ota_integrity_reports_v1'] = [postIntegrity];
+
+  await appendRecoveryLog(
+    createRecoveryLogEntry({
+      action: 'PUBLISH_RELEASE',
+      actor: 'Developer Console',
+      backupId: preUpdateBackup.backupId,
+      releaseId: id,
+      targetVersion: target.version,
+      details: `Published release ${target.versionName} ${target.version} cleanly after verified checkpoint ${preUpdateBackup.backupId}. Migrations applied: ${migRes.executedEntries.length}.`,
+      status: 'SUCCESS',
+    })
+  );
+
+  store.version = now;
+  broadcastToClients('update', {
+    version: store.version,
+    changedKeys: { ota_settings_v3: store.keys['ota_settings_v3'] },
+  });
+
+  return res.json({
+    success: true,
+    release: store.keys['ota_releases_v1'].find((r: any) => r.id === id),
+    preUpdateBackup,
+    migrationsExecuted: migRes.executedEntries,
+    postIntegrity,
+  });
+});
+
+app.get('/api/developer/preservation/overview', requireDeveloper, (_req, res) => {
+  ensureReleasesSeeded();
+  const backups = getBackupIndex();
+  const latestIntegrity = runDatabaseIntegrityCheck({
+    keys: store.keys,
+    backups,
+    recentSyncErrors: syncErrorsRing,
+    checkedBy: 'Developer Console Overview',
+  });
+  store.keys['ota_integrity_reports_v1'] = [latestIntegrity];
+
+  return res.json({
+    success: true,
+    schemaState: store.keys['ota_schema_state_v1'] || createInitialSchemaState(),
+    migrationRegistry: MIGRATION_REGISTRY.map(({ up: _up, ...meta }) => ({
+      ...meta,
+      fromSchemaVersion: Math.max(0, meta.version - 1),
+      toSchemaVersion: meta.version,
+    })),
+    migrationHistory: Array.isArray(store.keys['ota_migration_history_v1']) ? store.keys['ota_migration_history_v1'] : [],
+    backups,
+    recoveryLogs: getRecoveryLogs(),
+    integrityReport: latestIntegrity,
+    protectedCollections: BACKUP_PROTECTED_KEYS,
+  });
+});
+
+app.post('/api/developer/backups/create', requireDeveloper, async (req, res) => {
+  const { reason, note } = req.body || {};
+  const validReasons: BackupMetadata['reason'][] = ['MANUAL', 'PRE_UPDATE', 'PRE_MIGRATION', 'PRE_RESTORE', 'SAFETY_CHECKPOINT'];
+  const backupReason = validReasons.includes(reason) ? reason : 'MANUAL';
+  try {
+    const metadata = await createAndPersistBackup({
+      createdBy: 'Developer Console',
+      reason: backupReason,
+      note: typeof note === 'string' && note.trim() ? note.trim() : undefined,
+    });
+    return res.json({ success: true, backup: metadata, backups: getBackupIndex() });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Backup creation failed.' });
+  }
+});
+
+app.post('/api/developer/backups/:backupId/verify', requireDeveloper, async (req, res) => {
+  const backupId = String(req.params.backupId || '').trim();
+  const index = getBackupIndex();
+  const idx = index.findIndex((b) => b.backupId === backupId);
+  if (idx === -1) {
+    return res.status(404).json({ success: false, error: `Backup ${backupId} not found.` });
+  }
+  const meta = index[idx];
+  const chunks = await loadBackupChunks(meta);
+  const result = verifyAndDecodeBackupPackage(meta, chunks, CREDENTIAL_VAULT_KEY);
+
+  index[idx] = {
+    ...meta,
+    verified: result.valid,
+    verifiedAt: result.valid ? Date.now() : meta.verifiedAt,
+  };
+  store.keys['ota_backup_index_v1'] = index;
+  await syncOtaStoreDocToFirestore('ota_backup_index_v1', index).catch(() => {});
+
+  await appendRecoveryLog(
+    createRecoveryLogEntry({
+      action: 'VERIFY_BACKUP',
+      actor: 'Developer Console',
+      backupId,
+      targetVersion: meta.appVersion,
+      details: result.valid
+        ? `Backup ${backupId} passed AES-256-GCM decryption and SHA-256 checksum verification.`
+        : `Backup ${backupId} verification failed: ${result.errors.join('; ')}`,
+      status: result.valid ? 'SUCCESS' : 'FAILED',
+    })
+  );
+
+  return res.json({
+    success: result.valid,
+    verified: result.valid,
+    errors: result.errors,
+    backup: index[idx],
+    collectionCounts: result.snapshot ? Object.keys(result.snapshot.keys).length : 0,
+  });
+});
+
+app.post('/api/developer/backups/:backupId/restore', requireDeveloper, async (req, res) => {
+  const backupId = String(req.params.backupId || '').trim();
+  if (!backupId) {
+    return res.status(400).json({ success: false, error: 'backupId is required.' });
+  }
+  const outcome = await restoreFromStoredBackup(backupId, 'Developer Console');
+  if (!outcome.success) {
+    return res.status(outcome.statusCode || 400).json({
+      success: false,
+      error: outcome.error,
+      errors: outcome.errors,
+    });
+  }
+  return res.json(outcome);
+});
+
+app.post('/api/developer/migrations/run', requireDeveloper, async (_req, res) => {
+  const backupsBefore = getBackupIndex();
+  const applied = new Set(store.keys['ota_schema_state_v1']?.appliedMigrations || []);
+  const pending = MIGRATION_REGISTRY.filter((m) => !applied.has(m.migrationId));
+
+  let preMigBackup: BackupMetadata | null = null;
+  if (pending.length > 0) {
+    preMigBackup = await createAndPersistBackup({
+      createdBy: 'Developer Migration Runner',
+      reason: 'PRE_MIGRATION',
+      note: `Pre-migration backup before running ${pending.map((m) => m.migrationId).join(', ')}`,
+    });
+    if (!preMigBackup || !preMigBackup.verified) {
+      return res.status(500).json({
+        success: false,
+        error: 'Migration aborted: could not create verified pre-migration backup.',
+      });
+    }
+  }
+
+  const migResult = runSequentialMigrations({
+    keys: store.keys,
+    actor: 'Developer Console',
+    createPreMigrationBackup: () => preMigBackup || backupsBefore[0],
+  });
+
+  if (!migResult.success) {
+    await syncOtaStoreDocToFirestore('ota_migration_history_v1', store.keys['ota_migration_history_v1'] || []).catch(() => {});
+    return res.status(500).json({
+      success: false,
+      error: migResult.error,
+      rolledBack: migResult.rolledBack,
+      history: migResult.history,
+    });
+  }
+
+  await Promise.all([
+    syncOtaStoreDocToFirestore('ota_schema_state_v1', migResult.schemaState),
+    syncOtaStoreDocToFirestore('ota_migration_history_v1', migResult.history),
+    syncOtaStoreDocToFirestore('ota_releases_v1', store.keys['ota_releases_v1'] || DEFAULT_RELEASE_MANIFEST),
+    syncOtaStoreDocToFirestore('ota_settings_v3', store.keys['ota_settings_v3']),
+  ]);
+
+  if (migResult.executedEntries.length > 0) {
+    await appendRecoveryLog(
+      createRecoveryLogEntry({
+        action: 'MIGRATE',
+        actor: 'Developer Console',
+        backupId: preMigBackup?.backupId,
+        targetVersion: migResult.schemaState.appVersion,
+        details: `Applied ${migResult.executedEntries.length} sequential migration(s): ${migResult.executedEntries.map((e) => e.migrationId).join(', ')}`,
+        status: 'SUCCESS',
+      })
+    );
+  }
+
+  return res.json({
+    success: true,
+    executedEntries: migResult.executedEntries,
+    schemaState: migResult.schemaState,
+    history: migResult.history,
+    preMigrationBackup: preMigBackup,
+  });
+});
+
+app.post('/api/developer/integrity/scan', requireDeveloper, (_req, res) => {
+  const report = runDatabaseIntegrityCheck({
+    keys: store.keys,
+    backups: getBackupIndex(),
+    recentSyncErrors: syncErrorsRing,
+    checkedBy: 'Developer Console Scan',
+  });
+  store.keys['ota_integrity_reports_v1'] = [report];
+  return res.json({ success: true, report });
+});
+
+app.post('/api/developer/integrity/repair', requireDeveloper, async (req, res) => {
+  const { action } = req.body || {};
+  const allowed = ['BACKFILL_SETTINGS', 'CLEAR_ORPHANED_TEACHERS', 'CLEAN_STREAM_VIOLATIONS', 'CLEAR_MARKED_TEST_RECORDS'];
+  if (!allowed.includes(action)) {
+    return res.status(400).json({ success: false, error: 'Unsupported integrity repair action.' });
+  }
+
+  // Create verified pre-repair backup before applying any cleanup
+  const preBackup = await createAndPersistBackup({
+    createdBy: 'Developer Integrity Repair',
+    reason: 'PRE_UPDATE',
+    note: `Pre-repair checkpoint before ${action}`,
+  });
+
+  let affectedCount = 0;
+  const changedKeys: Record<string, any> = {};
+
+  if (action === 'BACKFILL_SETTINGS') {
+    const defaultSettings = {
+      schoolName: 'OTA Total Academy',
+      currentSession: '2024/2025',
+      currentTerm: '1st Term',
+      schoolStartTime: '08:05',
+      periodDuration: 40,
+      breakDurationShort: 15,
+      breakDurationLong: 30,
+      maxConsecutiveTeacherPeriods: 4,
+      maxWeeklyPeriodsPerTeacher: 30,
+      defaultDistributionMode: 'CORE_MORNING',
+      defaultOptimizationGoal: 'BALANCED',
+      respectTeacherPreferences: true,
+      fridayRelaxation: true,
+    };
+    if (!store.keys['ota_settings_v3'] || typeof store.keys['ota_settings_v3'] !== 'object') {
+      store.keys['ota_settings_v3'] = defaultSettings;
+      affectedCount = Object.keys(defaultSettings).length;
+    } else {
+      for (const [sk, sv] of Object.entries(defaultSettings)) {
+        if (store.keys['ota_settings_v3'][sk] === undefined) {
+          store.keys['ota_settings_v3'][sk] = sv;
+          affectedCount++;
+        }
+      }
+    }
+    if (affectedCount > 0) {
+      await syncOtaStoreDocToFirestore('ota_settings_v3', store.keys['ota_settings_v3']);
+      changedKeys['ota_settings_v3'] = store.keys['ota_settings_v3'];
+    }
+  } else if (action === 'CLEAR_ORPHANED_TEACHERS') {
+    const teachers = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
+    const validIds = new Set(teachers.map((t: any) => t?.id).filter(Boolean));
+    for (const gridKey of ['ota_timetable_v2', 'ota_timetable_draft_v1'] as const) {
+      const grid = store.keys[gridKey];
+      if (!grid || typeof grid !== 'object') continue;
+      let gridDirty = false;
+      for (const cId of Object.keys(grid)) {
+        if (cId === '_revisionId') continue;
+        const days = grid[cId];
+        if (!days || typeof days !== 'object') continue;
+        for (const d of Object.keys(days)) {
+          const periods = days[d];
+          if (!periods || typeof periods !== 'object') continue;
+          for (const p of Object.keys(periods)) {
+            const cell = periods[p];
+            if (!cell) continue;
+            if (cell.teacherId && cell.teacherId !== 'SYSTEM' && !validIds.has(cell.teacherId)) {
+              cell.teacherId = '';
+              cell.teacherName = 'Unassigned';
+              affectedCount++;
+              gridDirty = true;
+            }
+            if (Array.isArray(cell.teacherIds)) {
+              const filtered = cell.teacherIds.filter((tid: string) => tid === 'SYSTEM' || validIds.has(tid));
+              if (filtered.length !== cell.teacherIds.length) {
+                cell.teacherIds = filtered;
+                affectedCount += cell.teacherIds.length - filtered.length;
+                gridDirty = true;
+              }
+            }
+          }
+        }
+      }
+      if (gridDirty) {
+        await syncOtaStoreDocToFirestore(gridKey, grid);
+        changedKeys[gridKey] = grid;
+      }
+    }
+  } else if (action === 'CLEAN_STREAM_VIOLATIONS') {
+    const tt = store.keys['ota_timetable_v2'];
+    if (tt && typeof tt === 'object') {
+      for (const cId of Object.keys(tt)) {
+        if (!/SS\d+A\d*/i.test(cId)) continue;
+        const days = tt[cId];
+        if (!days || typeof days !== 'object') continue;
+        for (const d of Object.keys(days)) {
+          const periods = days[d];
+          if (!periods || typeof periods !== 'object') continue;
+          for (const p of Object.keys(periods)) {
+            const cell = periods[p];
+            if (!cell) continue;
+            const sId = String(cell.subjectId || '').toLowerCase();
+            if (sId === 'eco_sci' || sId === 'yor_sci' || sId.endsWith('_bc')) {
+              periods[p] = null;
+              affectedCount++;
+            }
+          }
+        }
+      }
+      if (affectedCount > 0) {
+        await syncOtaStoreDocToFirestore('ota_timetable_v2', tt);
+        changedKeys['ota_timetable_v2'] = tt;
+      }
+    }
+  } else if (action === 'CLEAR_MARKED_TEST_RECORDS') {
+    const teachers = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
+    const removed = teachers.filter((t: any) => isMarkedTestRecord(t));
+    const kept = teachers.filter((t: any) => !isMarkedTestRecord(t));
+    if (removed.length > 0) {
+      affectedCount = removed.length;
+      removed.forEach((r: any) => { if (r?.id) delete serverVault[r.id]; });
+      store.keys['ota_teachers_v3'] = kept;
+      await syncTeachersAndVaultToFirestore(kept);
+      changedKeys['ota_teachers_v3'] = kept.map((t: any) => sanitizeTeacherRecord(t, false));
+    }
+  }
+
+  if (Object.keys(changedKeys).length > 0) {
+    store.version = Date.now();
+    broadcastToClients('update', { version: store.version, changedKeys });
+  }
+
+  const nextReport = runDatabaseIntegrityCheck({
+    keys: store.keys,
+    backups: getBackupIndex(),
+    recentSyncErrors: syncErrorsRing,
+    checkedBy: `Post-Repair (${action})`,
+  });
+  store.keys['ota_integrity_reports_v1'] = [nextReport];
+
+  await appendRecoveryLog(
+    createRecoveryLogEntry({
+      action: 'REPAIR_INTEGRITY',
+      actor: 'Developer Console',
+      preActionBackupId: preBackup?.backupId,
+      details: `Safe integrity repair ${action} modified ${affectedCount} item(s). Checkpoint: ${preBackup?.backupId || 'none'}.`,
+      status: 'SUCCESS',
+    })
+  );
+
+  return res.json({
+    success: true,
+    action,
+    affectedCount,
+    preRepairBackupId: preBackup?.backupId,
+    report: nextReport,
   });
 });
 
@@ -5856,10 +7091,11 @@ function startServer() {
 
   // Hydrate authoritative Firebase Firestore data and start listeners without blocking port binding
   (async () => {
+    let hydrated = false;
     try {
       let hydrationTimeoutId: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
-        hydrateStoreFromFirestore(),
+        hydrateStoreFromFirestore().then(() => { hydrated = true; }),
         new Promise<void>((resolve) => {
           hydrationTimeoutId = setTimeout(() => {
             console.warn('[Server Startup] Firestore initial hydration exceeded 8s timeout; proceeding with startup and background sync.');
@@ -5868,19 +7104,24 @@ function startServer() {
         })
       ]);
       if (hydrationTimeoutId) clearTimeout(hydrationTimeoutId);
-      runPasswordMigration();
+      const pwMigrated = runPasswordMigration();
       const preSeedTeachersCount = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'].length : 0;
       seedDefaultStoreData();
       const postSeedTeachersCount = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'].length : 0;
       populateServerVaultFromMemory();
-      if (postSeedTeachersCount !== preSeedTeachersCount) {
+      if (hydrated && (pwMigrated || postSeedTeachersCount !== preSeedTeachersCount)) {
         await syncTeachersAndVaultToFirestore().catch(() => {});
+        if (pwMigrated && store.keys['ota_admins']) {
+          await syncOtaStoreDocToFirestore('ota_admins', (Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins'])).map(sanitizeAdminRecord)).catch(() => {});
+        }
       }
+      await runStartupPreservationAndMigrations(hydrated);
       setupServerFirestoreListeners();
     } catch (err) {
       console.error('[Server Startup] Initialization notice:', err);
       seedDefaultStoreData();
       populateServerVaultFromMemory();
+      ensureReleasesSeeded();
     } finally {
       resolveStartupReady();
     }

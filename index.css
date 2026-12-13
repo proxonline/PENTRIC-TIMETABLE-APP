@@ -279,114 +279,32 @@ html.dark .studio-segmented {
   outline-offset: 2px;
 }
 
-/* OTA Total Academy — Ash Blue Typographic Entrance */
+/* OTA Total Academy — Simple Ash-Blue Entrance */
 .ota-splash-canvas {
-  background-color: #0b111b;
-  background-image:
-    radial-gradient(85% 62% at 50% 22%, rgba(148, 163, 184, 0.22) 0%, rgba(96, 165, 250, 0.13) 44%, transparent 76%),
-    radial-gradient(75% 55% at 50% 94%, rgba(51, 65, 85, 0.36) 0%, rgba(30, 58, 138, 0.18) 52%, transparent 80%),
-    linear-gradient(135deg, rgba(226, 232, 240, 0.05) 0%, rgba(15, 23, 42, 0.25) 48%, rgba(100, 116, 139, 0.12) 100%),
-    linear-gradient(180deg, #131c2b 0%, #0d1421 55%, #090e17 100%);
+  background: linear-gradient(160deg, #1b2638 0%, #111a28 54%, #0b111c 100%);
 }
 
-@keyframes ota-title-descend {
-  0% {
+@keyframes ota-splash-in {
+  from {
     opacity: 0;
-    transform: translateY(-72px) scale(0.97);
+    transform: translateY(6px);
   }
-  72% {
-    opacity: 1;
-    transform: translateY(2px) scale(1);
-  }
-  100% {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@keyframes ota-motto-descend {
-  0% {
-    opacity: 0;
-    transform: translateY(-42px);
-  }
-  75% {
-    opacity: 1;
-    transform: translateY(2px);
-  }
-  100% {
+  to {
     opacity: 1;
     transform: translateY(0);
   }
 }
 
-@keyframes ota-rule-expand {
-  0% {
-    opacity: 0;
-    transform: scaleX(0);
-  }
-  100% {
-    opacity: 1;
-    transform: scaleX(1);
-  }
+.ota-splash-content {
+  animation: ota-splash-in 380ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
-@keyframes ota-caption-in {
-  0% {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  100% {
-    opacity: 0.78;
-    transform: translateY(0);
-  }
-}
-
-.ota-title-word {
-  display: inline-block;
-  opacity: 0;
-  background: linear-gradient(180deg, #ffffff 0%, #e2e8f0 38%, #93c5fd 78%, #64748b 100%);
+.ota-splash-title {
+  background: linear-gradient(180deg, #ffffff 0%, #cbd5e1 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: ota-title-descend 640ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
-
-.ota-motto-word {
-  display: inline-block;
-  opacity: 0;
-  color: #cbd5e1;
-  animation: ota-motto-descend 540ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-
-.ota-motto-word-accent {
-  display: inline-block;
-  opacity: 0;
-  background: linear-gradient(180deg, #f8fafc 0%, #bfdbfe 52%, #60a5fa 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: ota-motto-descend 540ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-
-.ota-ash-rule {
-  opacity: 0;
-  transform-origin: center;
-  animation: ota-rule-expand 540ms cubic-bezier(0.16, 1, 0.3, 1) 460ms forwards;
-}
-
-.ota-ash-caption {
-  opacity: 0;
-  animation: ota-caption-in 520ms cubic-bezier(0.16, 1, 0.3, 1) 1180ms forwards;
-}
-
-.ota-delay-1 { animation-delay: 80ms; }
-.ota-delay-2 { animation-delay: 200ms; }
-.ota-delay-3 { animation-delay: 320ms; }
-.ota-delay-4 { animation-delay: 560ms; }
-.ota-delay-5 { animation-delay: 670ms; }
-.ota-delay-6 { animation-delay: 780ms; }
-.ota-delay-7 { animation-delay: 890ms; }
-.ota-delay-8 { animation-delay: 1000ms; }
 
 /* Respect reduced motion preferences */
 @media (prefers-reduced-motion: reduce) {

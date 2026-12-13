@@ -67,6 +67,15 @@ service cloud.firestore {
       allow delete: if isValidId(pingId);
     }
 
+    // Protected Encrypted Backups (Strictly inaccessible to public/unauthenticated clients; server-only)
+    match /ota_backups/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /ota_backup_chunks/{document=**} {
+      allow read, write: if false;
+    }
+
     // Default deny all unknown collections
     match /{document=**} {
       allow read, write: if false;

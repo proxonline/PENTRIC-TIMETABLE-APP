@@ -59,8 +59,19 @@ const INTERNAL_FIRESTORE_KEYS = new Set([
   'ota_server_vault_v1',
   'ota_pending_verifications_v1',
   'ota_pending_password_resets_v1',
+  'ota_backup_index_v1',
+  'ota_recovery_logs_v1',
+  'ota_schema_state_v1',
+  'ota_migration_history_v1',
+  'ota_releases_v1',
+  'ota_release_acks_v1',
+  'ota_integrity_reports_v1',
   'app_state'
 ]);
+
+function isInternalFirestoreKey(key: string): boolean {
+  return INTERNAL_FIRESTORE_KEYS.has(key) || key.startsWith('ota_backup_');
+}
 
 export const DEFAULT_SCHOOLS: School[] = [
   {
@@ -256,7 +267,7 @@ class CloudSync {
       const incomingKeys: Record<string, any> = {};
       appSnap.docs.forEach((docSnap) => {
         const key = docSnap.id;
-        if (INTERNAL_FIRESTORE_KEYS.has(key) || !SYNC_KEYS.includes(key)) return;
+        if (isInternalFirestoreKey(key) || !SYNC_KEYS.includes(key)) return;
         const data = docSnap.data();
         if (data && data.payload !== undefined) {
           incomingKeys[key] = data.payload;
@@ -314,7 +325,15 @@ class CloudSync {
       if (payload === undefined) return;
 
       if (payload === null) {
-        if (k === KEYS.TIMETABLE || k === KEYS.TIMETABLE_DRAFT || k === KEYS.HISTORY || k === KEYS.EXAMS || k === KEYS.ABSENCES || k === KEYS.AUDIT_LOGS || k === KEYS.CHAT) {
+        if (k === KEYS.TIMETABLE_DRAFT) {
+          if (memGet(k) !== null) {
+            memRemove(k);
+            changed = true;
+          }
+          return;
+        }
+        // Only honor explicit authoritative SSE clearance (never transient/incomplete Firestore null snapshots)
+        if (source === 'SSE' && (k === KEYS.TIMETABLE || k === KEYS.HISTORY || k === KEYS.EXAMS || k === KEYS.ABSENCES || k === KEYS.AUDIT_LOGS || k === KEYS.CHAT)) {
           if (memGet(k) !== null) {
             memRemove(k);
             changed = true;
@@ -424,16 +443,9 @@ class CloudSync {
           items = items
             .filter((it: any) => {
               if (!it || !it.id || deletedIds.includes(it.id)) return false;
+              if (it.isTestRecord === true || it.isSyntheticTest === true) return false;
               const id = String(it.id || '').toLowerCase();
-              const uname = (it.username || '').toLowerCase().trim();
-              const name = (it.name || '').toLowerCase().trim();
-              const email = (it.contactEmail || '').toLowerCase().trim();
               if (id.startsWith('tch_demo_') || id === 't_1793095260406_a8f1a4' || id === 't_1793633708715_af1a80') return false;
-              if (uname === 'qq' || name === 'qq') return false;
-              if (uname === 'adalovelace' || name === 'ada lovelace') return false;
-              if (uname.startsWith('sync_') || name.includes('alan turing')) return false;
-              if (uname.startsWith('matrix_') || name.includes('matrix faculty')) return false;
-              if (email.includes('matrix_teach_') || email.includes('sync_teach_') || email.endsWith('@otaacademy.edu')) return false;
               return true;
             })
             .map((it: any) => {
@@ -636,7 +648,7 @@ class CloudSync {
         const incomingBatch: Record<string, any> = {};
         snapshot.docChanges().forEach((change) => {
           const k = change.doc.id;
-          if (INTERNAL_FIRESTORE_KEYS.has(k) || !SYNC_KEYS.includes(k)) return;
+          if (isInternalFirestoreKey(k) || !SYNC_KEYS.includes(k)) return;
 
           if (change.type === 'removed') {
             incomingBatch[k] = null;
@@ -1070,24 +1082,11 @@ export const storage = {
     const isOta = !currentSchool || currentSchool.isOta || currentSchool.code === 'OTA' || currentSchool.id === 'ota_total_academy';
 
     if (rawSubjects.length > 0) {
-      let normalized = rawSubjects
+      // Read-time normalization without silently mutating persisted period counts
+      const normalized = rawSubjects
         .filter(s => s && (s.id || s.name))
         .filter(s => s.id !== 'eco_sci' && s.id !== 'yor_sci')
         .map(s => storage.normalizeSubject(s));
-
-      const sciSubs = normalized.filter(s => s.level === 'SENIOR' && (s.stream === 'SCIENCE' || s.id?.endsWith('_sci') || ['phy_sci', 'chem_sci', 'bio_sci'].includes(s.id)));
-      const sciTotal = sciSubs.reduce((sum, s) => sum + (s.defaultPeriodCount || s.periodsPerWeek || 0), 0);
-      if (sciTotal === 33) {
-        normalized = normalized.map(s => {
-          if (s.id === 'phy_sci') return { ...s, defaultPeriodCount: 5, periodsPerWeek: 5 };
-          if (s.id === 'chem_sci') return { ...s, defaultPeriodCount: 5, periodsPerWeek: 5 };
-          if (s.id === 'bio_sci') return { ...s, defaultPeriodCount: 5, periodsPerWeek: 5 };
-          if (s.id === 'td_sci') return { ...s, defaultPeriodCount: 4, periodsPerWeek: 4 };
-          if (s.id === 'dgt_sci') return { ...s, defaultPeriodCount: 3, periodsPerWeek: 3 };
-          return s;
-        });
-        memSet(KEYS.SUBJECTS, JSON.stringify(normalized));
-      }
 
       if (isOta) {
         return normalized.filter(s => {
@@ -1232,12 +1231,9 @@ export const storage = {
 
     teachers = teachers.filter(t => {
       if (!t || !t.id || deletedIds.includes(t.id)) return false;
-      const uname = (t.username || '').toLowerCase();
-      const name = (t.name || '').toLowerCase();
-      if (uname === 'qq' || name === 'qq') return false;
-      if (uname.startsWith('sync_') || name.includes('alan turing')) return false;
-      if (uname.startsWith('matrix_') || name.includes('matrix faculty')) return false;
-      if (t.id === 't_1793095260406_a8f1a4' || t.id === 't_1793633708715_af1a80') return false;
+      if (t.isTestRecord === true || t.isSyntheticTest === true) return false;
+      const id = String(t.id || '').toLowerCase();
+      if (id.startsWith('tch_demo_') || id === 't_1793095260406_a8f1a4' || id === 't_1793633708715_af1a80') return false;
       return true;
     });
 
@@ -1786,8 +1782,9 @@ export const storage = {
     memSet(KEYS.HISTORY, JSON.stringify(combined));
     cloud.pushItem(KEYS.HISTORY, entry.id, entry);
   },
-  restoreTimetable: (snapshot: TimetableGrid) => {
+  restoreTimetable: async (snapshot: TimetableGrid): Promise<boolean> => {
     const current = storage.getTimetable();
+    await storage.publishTimetable(snapshot, 'Admin (Restore)', undefined, true);
     if (current) {
       const newHistory: HistoryEntry = {
         id: crypto.randomUUID(),
@@ -1798,7 +1795,6 @@ export const storage = {
       };
       storage.addHistory(newHistory);
     }
-    storage.publishTimetable(snapshot, 'Admin (Restore)', undefined, true).catch(() => {});
 
     storage.addNotification({
       recipientId: 'ALL',
@@ -1808,6 +1804,7 @@ export const storage = {
       type: 'ALERT',
       category: 'TIMETABLE'
     });
+    return true;
   },
 
   // --- REQUESTS ---
@@ -2436,5 +2433,43 @@ export const storage = {
 
   cloudSync: cloud,
   getRecentErrors: () => cloud.getRecentErrors(),
-  fetchLatestFromApi: (forceFull?: boolean) => cloud.fetchLatestFromApi(forceFull)
+  fetchLatestFromApi: (forceFull?: boolean) => cloud.fetchLatestFromApi(forceFull),
+
+  // --- VERSIONING, WHAT'S NEW & SYSTEM HEALTH (Zero local storage; server-authoritative) ---
+  fetchReleaseHistory: async () => {
+    const headers: Record<string, string> = {};
+    const token = memGet(KEYS.AUTH_TOKEN);
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch('/api/releases/history', { headers });
+    if (!res.ok) throw new Error('Unable to load release history');
+    return res.json();
+  },
+  fetchWhatsNew: async () => {
+    const headers: Record<string, string> = {};
+    const token = memGet(KEYS.AUTH_TOKEN);
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch('/api/releases/whats-new', { headers });
+    if (!res.ok) throw new Error('Unable to load release announcements');
+    return res.json();
+  },
+  acknowledgeRelease: async (releaseId: string, action: 'DISMISSED' | 'EXPLORED' = 'DISMISSED') => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const token = memGet(KEYS.AUTH_TOKEN);
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch('/api/releases/acknowledge', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ releaseId, action })
+    });
+    if (!res.ok) throw new Error('Failed to acknowledge release');
+    return res.json();
+  },
+  fetchAdminSystemHealth: async () => {
+    const headers: Record<string, string> = {};
+    const token = memGet(KEYS.AUTH_TOKEN);
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch('/api/system/health', { headers });
+    if (!res.ok) throw new Error('Failed to inspect database health');
+    return res.json();
+  }
 };

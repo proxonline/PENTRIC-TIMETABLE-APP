@@ -1,9 +1,10 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { storage } from '../services/storage';
 import { Teacher, Availability } from '../types';
 import { User, Lock, Key, ArrowRight, CheckCircle, Copy, AlertCircle, LayoutGrid, Info, ArrowLeft, ShieldCheck, GraduationCap, ChevronRight, Eye, EyeOff, Clock, School, Loader2, Mail, RefreshCw, Sparkles, Check, Calendar, Users } from 'lucide-react';
 import { ThemeToggle } from './ThemeToggle';
+import { CURRENT_APP_VERSION, CURRENT_VERSION_NAME } from '../services/versioning';
 
 interface AuthProps {
   onLogin: (role: 'TEACHER' | 'ADMIN') => void;
@@ -43,6 +44,20 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
     name: 'OTA Total Academy',
     code: 'OTA',
     motto: 'Strictly for the Serious Minded Academics'
+  };
+
+  const devTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
+  const handleDevTap = () => {
+    const now = Date.now();
+    if (now - devTapRef.current.lastAt > 1500) {
+      devTapRef.current = { count: 1, lastAt: now };
+    } else {
+      devTapRef.current = { count: devTapRef.current.count + 1, lastAt: now };
+    }
+    if (devTapRef.current.count >= 5) {
+      devTapRef.current = { count: 0, lastAt: 0 };
+      window.dispatchEvent(new CustomEvent('open-developer-console'));
+    }
   };
 
   // Cooldown countdown for resending anti-bot verification code
@@ -561,10 +576,10 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
   // --- COMPONENT: Anti-Imposter Verification Pending State ---
   if (pendingVerification) {
     return (
-      <div className="min-h-screen text-slate-900 dark:text-slate-100 flex items-center justify-center p-6 pt-16 sm:pt-6 font-teacher-ui relative overflow-hidden">
+      <div className="min-h-screen text-slate-900 dark:text-slate-100 flex items-center justify-center p-4 pt-16 sm:p-6 font-teacher-ui relative overflow-hidden">
         {cleanBackdrop}
         <ThemeToggle className="fixed top-4 right-4 z-50" />
-        <div className="max-w-md w-full studio-bento rounded-3xl p-8 md:p-9 text-center relative z-10">
+        <div className="max-w-md w-full studio-bento rounded-3xl p-5 sm:p-8 md:p-9 text-center relative z-10">
           
           <div className="w-14 h-14 bg-gradient-to-br from-blue-600 to-indigo-600 text-white rounded-2xl flex items-center justify-center mx-auto mb-4 shadow-md shadow-blue-600/20 ring-1 ring-inset ring-white/20">
             <ShieldCheck size={28} />
@@ -664,10 +679,10 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
   // --- COMPONENT: Success State (Code hidden from teachers) ---
   if (recoveryCodeDisplay) {
       return (
-          <div className="min-h-screen flex items-center justify-center p-6 pt-16 sm:pt-6 font-teacher-ui relative overflow-hidden">
+          <div className="min-h-screen flex items-center justify-center p-4 pt-16 sm:p-6 font-teacher-ui relative overflow-hidden">
               {cleanBackdrop}
               <ThemeToggle className="fixed top-4 right-4 z-50" />
-              <div className="max-w-md w-full studio-bento rounded-3xl p-10 text-center relative z-10">
+              <div className="max-w-md w-full studio-bento rounded-3xl p-6 sm:p-10 text-center relative z-10">
                   <div className="w-14 h-14 bg-gradient-to-br from-emerald-500 to-teal-600 text-white rounded-2xl flex items-center justify-center mx-auto mb-5 shadow-md shadow-emerald-600/20">
                       <CheckCircle size={28} />
                   </div>
@@ -696,18 +711,21 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
 
   // --- COMPONENT: Main Auth Layout ---
   return (
-    <div className="min-h-screen flex items-center justify-center p-4 pt-16 sm:p-6 font-teacher-ui relative overflow-hidden">
+    <div className="min-h-screen flex items-center justify-center p-3.5 pt-16 sm:p-6 font-teacher-ui relative overflow-hidden">
       {cleanBackdrop}
       <ThemeToggle className="fixed top-4 right-4 z-50" />
 
-      <div className="studio-bento w-full max-w-[1040px] rounded-3xl flex overflow-hidden relative z-10">
+      <div className="studio-bento w-full max-w-[1040px] rounded-2xl sm:rounded-3xl flex overflow-hidden relative z-10">
           
           {/* LEFT: FORM PANE */}
-          <div className="w-full md:w-[47%] border-b md:border-b-0 md:border-r border-slate-200/75 dark:border-white/10 p-7 sm:p-9 md:p-10 flex flex-col justify-center relative">
+          <div className="w-full md:w-[47%] border-b md:border-b-0 md:border-r border-slate-200/75 dark:border-white/10 p-5 sm:p-9 md:p-10 flex flex-col justify-center relative">
               
-              {/* School Header Badge */}
+              {/* School Header Badge (5-tap opens Developer Console on mobile) */}
               <div className="flex items-center justify-between pb-4 mb-5 border-b border-slate-200/75 dark:border-white/10">
-                <div className="flex items-center gap-3 min-w-0">
+                <div
+                  onClick={handleDevTap}
+                  className="flex items-center gap-3 min-w-0 select-none"
+                >
                   <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600/12 to-indigo-600/15 dark:from-blue-500/20 dark:to-indigo-500/20 text-blue-600 dark:text-blue-400 border border-blue-200/70 dark:border-blue-500/25 flex items-center justify-center shrink-0">
                     <School size={16} />
                   </div>
@@ -780,7 +798,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
                            <div className="studio-inset p-4 rounded-2xl text-xs space-y-2">
                                <div className="flex justify-between">
                                    <span className="font-semibold text-slate-600 dark:text-slate-400">Release</span>
-                                   <span className="font-mono-num text-blue-600 dark:text-blue-400 font-bold">2.1.0 · Stable</span>
+                                   <span className="font-mono-num text-blue-600 dark:text-blue-400 font-bold">{CURRENT_VERSION_NAME} {CURRENT_APP_VERSION} · Stable</span>
                                </div>
                                <div className="flex justify-between">
                                    <span className="font-semibold text-slate-600 dark:text-slate-400">Workspace</span>
@@ -912,7 +930,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
                                      autoFocus
                                      maxLength={6}
                                      placeholder="000000"
-                                     className="w-full studio-input rounded-2xl py-3.5 text-center font-mono-num font-black text-2xl sm:text-3xl tracking-[0.4em]"
+                                     className="w-full studio-input rounded-2xl py-3.5 text-center font-mono-num font-black text-2xl sm:text-3xl tracking-[0.25em] sm:tracking-[0.4em]"
                                      value={verificationCode}
                                      onChange={e => {
                                          const val = e.target.value.replace(/[^0-9A-Za-z]/g, '').slice(0, 6);
@@ -922,7 +940,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
                                  />
                              </div>
 
-                             <div className="flex items-center justify-between text-xs pt-1 px-1">
+                             <div className="flex items-center justify-between gap-2 flex-wrap text-xs pt-1 px-1">
                                  <span className="text-slate-500 dark:text-slate-400 font-medium">Didn&apos;t receive the code?</span>
                                  <button
                                      type="button"
@@ -938,10 +956,10 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
                              <button 
                                  type="submit"
                                  disabled={isLoading || verificationCode.trim().length !== 6}
-                                 className="studio-btn-primary w-full mt-2 py-3.5 rounded-xl text-sm flex items-center justify-between px-5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                                 className="studio-btn-primary w-full mt-2 py-3.5 rounded-xl text-sm flex items-center justify-between gap-3 text-left px-4 sm:px-5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                              >
                                  <span>{isLoading ? 'Verifying & Creating Account...' : 'Verify Code & Complete Registration'}</span>
-                                 <div className="w-7 h-7 bg-white/15 rounded-lg flex items-center justify-center">
+                                 <div className="w-7 h-7 bg-white/15 rounded-lg flex items-center justify-center shrink-0">
                                      {isLoading ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
                                  </div>
                              </button>
@@ -993,7 +1011,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
                                      autoFocus
                                      maxLength={6}
                                      placeholder="000000"
-                                     className="w-full studio-input rounded-2xl py-3.5 text-center font-mono-num font-black text-2xl sm:text-3xl tracking-[0.4em]"
+                                     className="w-full studio-input rounded-2xl py-3.5 text-center font-mono-num font-black text-2xl sm:text-3xl tracking-[0.25em] sm:tracking-[0.4em]"
                                      value={formData.recoveryCode}
                                      onChange={e => {
                                          const val = e.target.value.replace(/\D/g, '').slice(0, 6);
@@ -1003,7 +1021,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
                                  />
                              </div>
 
-                             <div className="flex items-center justify-between text-xs pt-1 px-1">
+                             <div className="flex items-center justify-between gap-2 flex-wrap text-xs pt-1 px-1">
                                  <span className="text-slate-500 dark:text-slate-400 font-medium">Didn&apos;t receive the reset code?</span>
                                  <button
                                      type="button"
@@ -1019,10 +1037,10 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
                              <button
                                  type="submit"
                                  disabled={isLoading || formData.recoveryCode.trim().length !== 6}
-                                 className="studio-btn-primary w-full mt-2 py-3.5 rounded-xl text-sm flex items-center justify-between px-5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                                 className="studio-btn-primary w-full mt-2 py-3.5 rounded-xl text-sm flex items-center justify-between gap-3 text-left px-4 sm:px-5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                              >
                                  <span>{isLoading ? 'Verifying Reset Code...' : 'Verify Reset Code'}</span>
-                                 <div className="w-7 h-7 bg-white/15 rounded-lg flex items-center justify-center">
+                                 <div className="w-7 h-7 bg-white/15 rounded-lg flex items-center justify-center shrink-0">
                                      {isLoading ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
                                  </div>
                              </button>
@@ -1182,7 +1200,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
                              <button 
                                  type="submit"
                                  disabled={isLoading || isSendingCode}
-                                 className="studio-btn-primary w-full mt-5 py-3.5 rounded-xl text-sm flex items-center justify-between px-5 disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer"
+                                 className="studio-btn-primary w-full mt-5 py-3.5 rounded-xl text-sm flex items-center justify-between gap-3 text-left px-4 sm:px-5 disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer"
                              >
                                  <span>
                                      {isSendingCode
@@ -1197,7 +1215,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
                                                  ? (recoveryMode === 'EMAIL_CODE' ? 'Send 6-Digit Reset Code' : 'Verify Recovery Key')
                                                  : 'Update Password')}
                                  </span>
-                                 <div className="w-7 h-7 bg-white/15 rounded-lg flex items-center justify-center">
+                                 <div className="w-7 h-7 bg-white/15 rounded-lg flex items-center justify-center shrink-0">
                                      {(isLoading || isSendingCode) ? <Loader2 size={15} className="animate-spin" /> : <ChevronRight size={16} />}
                                  </div>
                              </button>

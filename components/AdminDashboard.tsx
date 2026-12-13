@@ -6,15 +6,19 @@ import { getEligibleSubjectsForClass, isSubjectEligibleForClass, getSubjectStrea
 import { checkTeacherBusyAtSlot, findTimetableClashes, validateAutomatedSwap } from '../services/clashDetection';
 import { evaluateManualPlacement } from '../services/manualPlacement';
 import { ALL_CLASSES, ALL_SUBJECTS, DAYS, TIMETABLE_CONFIG } from '../constants';
-import { LogEntry, TimetableGrid as GridType, Teacher, SwapRequest, AdminUser, AdminTier, AppNotification, Class, Subject, AppSettings, ChatMessage, Conflict, Availability, OptimizationGoal, DistributionMode, ReasoningReport, Room, TeacherAbsence, AuditLogEntry, AcademicLevel, SlotBudgetInfo, AIFixSuggestion, TimetableMetadata, ClassCompletionStatus, ClassAuditReport, ClassSubjectAudit } from '../types';
+import { LogEntry, TimetableGrid as GridType, Teacher, SwapRequest, AdminUser, AdminTier, AppNotification, Class, Subject, AppSettings, ChatMessage, Conflict, Availability, OptimizationGoal, DistributionMode, ReasoningReport, Room, TeacherAbsence, AuditLogEntry, AcademicLevel, SlotBudgetInfo, AIFixSuggestion, TimetableMetadata, ClassCompletionStatus, ClassAuditReport, ClassSubjectAudit, ReleaseRecord } from '../types';
 import { buildBellSchedule } from '../services/bellSchedule';
 import { buildPersonalTeacherTimetable } from '../services/teacherDashboardUtils';
+import { SENTINEL_RELEASE } from '../services/versioning';
 import { auditTimetableSchedule, suggestConflictFix, analyzeTimetableLightningFast } from '../services/ai';
 import { TimetableGrid } from './TimetableGrid';
 import { ManualTimetableBuilder } from './ManualTimetableBuilder';
 import { UserGuide } from './UserGuide';
 import { LogViewer } from './LogViewer';
 import { AboutUsModal } from './AboutUsModal';
+import { WhatsNewModal } from './WhatsNewModal';
+import { VersionHistoryModal } from './VersionHistoryModal';
+import { SystemHealthPanel } from './SystemHealthPanel';
 import { ConflictAnalyticsView } from './ConflictAnalyticsView';
 import { ThemeToggle } from './ThemeToggle';
 import { useThemeMode } from '../services/themeMode';
@@ -139,6 +143,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   const [activeView, setActiveView] = useState('DASHBOARD');
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const [showAboutUsModal, setShowAboutUsModal] = useState(false);
+  const [pendingWhatsNewRelease, setPendingWhatsNewRelease] = useState<ReleaseRecord | null>(null);
+  const [whatsNewPreviewRelease, setWhatsNewPreviewRelease] = useState<ReleaseRecord | null>(null);
+  const [showVersionHistoryModal, setShowVersionHistoryModal] = useState(false);
 
   const toggleSection = (sectionId: string) => {
     setCollapsedSections(prev => ({
@@ -167,6 +174,19 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   const [auditSearch, setAuditSearch] = useState('');
   
   const currentSchool = storage.getCurrentSchool() || { id: 'ota_total_academy', name: 'OTA Total Academy', code: 'OTA' };
+  const devTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
+  const handleDevTap = () => {
+    const now = Date.now();
+    if (now - devTapRef.current.lastAt > 1500) {
+      devTapRef.current = { count: 1, lastAt: now };
+    } else {
+      devTapRef.current = { count: devTapRef.current.count + 1, lastAt: now };
+    }
+    if (devTapRef.current.count >= 5) {
+      devTapRef.current = { count: 0, lastAt: 0 };
+      window.dispatchEvent(new CustomEvent('open-developer-console'));
+    }
+  };
 
   const pendingTeachers = teachers.filter(t => t.isApproved === false || t.approvalStatus === 'PENDING');
 
@@ -372,7 +392,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
   // UI State
   const [selectedClassId, setSelectedClassId] = useState<string>('');
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
   const [isGenerating, setIsGenerating] = useState(false);
   const [generationProgress, setGenerationProgress] = useState(0);
   const [generationStatus, setGenerationStatus] = useState('');
@@ -579,6 +601,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
     const unsubConn = storage.subscribeConnectionStatus((connected) => {
       setIsFirebaseConnected(connected);
     });
+    storage
+      .fetchWhatsNew()
+      .then((res) => {
+        if (res?.latestPendingRelease) {
+          setPendingWhatsNewRelease(res.latestPendingRelease);
+        }
+      })
+      .catch(() => {});
     return () => { unsubStorage(); unsubConn(); };
   }, []);
 
@@ -1510,13 +1540,23 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
         )}
 
         {/* SIDEBAR */}
-        <aside className={`fixed md:relative z-50 h-full ${isSidebarOpen ? 'translate-x-0 w-72' : '-translate-x-full w-72 md:w-0 md:translate-x-0'} ${theme.sidebarBg} border-r border-slate-800/40 transition-all duration-300 flex flex-col shrink-0 overflow-hidden`}>
-            <div className="h-20 flex items-center px-6 font-bold text-xl tracking-tight text-white border-b border-white/10">
-                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 text-white flex items-center justify-center mr-3 shadow-sm shadow-blue-600/30"><Activity size={20}/></div>
-                <div>
-                  <div className="leading-none text-lg font-display">Pentric</div>
-                  <div className="text-[10px] font-semibold text-slate-400 mt-1 uppercase tracking-wider">Administration</div>
+        <aside className={`fixed md:relative z-50 h-full ${isSidebarOpen ? 'translate-x-0 w-72 max-w-[85vw] pointer-events-auto visible' : '-translate-x-full w-72 max-w-[85vw] invisible pointer-events-none md:visible md:pointer-events-auto md:w-0 md:translate-x-0'} ${theme.sidebarBg} border-r border-slate-800/40 transition-all duration-300 flex flex-col shrink-0 overflow-hidden`}>
+            <div className="h-20 flex items-center justify-between px-5 sm:px-6 font-bold text-xl tracking-tight text-white border-b border-white/10 shrink-0">
+                <div onClick={handleDevTap} className="flex items-center min-w-0 select-none">
+                  <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 text-white flex items-center justify-center mr-3 shadow-sm shadow-blue-600/30 shrink-0"><Activity size={20}/></div>
+                  <div className="min-w-0">
+                    <div className="leading-none text-lg font-display truncate">Pentric</div>
+                    <div className="text-[10px] font-semibold text-slate-400 mt-1 uppercase tracking-wider truncate">Administration</div>
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setIsSidebarOpen(false)}
+                  aria-label="Close navigation menu"
+                  className="md:hidden p-2 rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition shrink-0"
+                >
+                  <X size={18} />
+                </button>
             </div>
             
             <nav className="flex-1 py-5 px-3 space-y-3 overflow-y-auto custom-scrollbar">
@@ -1575,6 +1615,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             onClick={() => {
                                                 if (item.id === 'ABOUT') {
                                                     setShowAboutUsModal(true);
+                                                    if (window.innerWidth < 768) setIsSidebarOpen(false);
                                                     return;
                                                 }
                                                 setActiveView(item.id);
@@ -1660,7 +1701,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 </div>
             </header>
 
-            <main className="flex-1 overflow-y-auto p-4 md:p-8 custom-scrollbar bg-studio-grid">
+            <main className="flex-1 overflow-y-auto p-3.5 sm:p-5 md:p-8 custom-scrollbar bg-studio-grid">
                 
                 {/* --- CLEAN EXECUTIVE ADMIN DASHBOARD --- */}
                 {activeView === 'DASHBOARD' && (() => {
@@ -1699,7 +1740,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         <div className="max-w-6xl mx-auto space-y-6 animate-in fade-in duration-300 pb-16">
                             
                             {/* 1. Signature Executive Header */}
-                            <div className="relative overflow-hidden bg-gradient-to-br from-[#0b132b] via-[#172554] to-[#1e1b4b] rounded-2xl p-6 md:p-8 text-white shadow-md flex flex-col md:flex-row md:items-center justify-between gap-6">
+                            <div className="relative overflow-hidden bg-gradient-to-br from-[#0b132b] via-[#172554] to-[#1e1b4b] rounded-2xl p-5 sm:p-6 md:p-8 text-white shadow-md flex flex-col md:flex-row md:items-center justify-between gap-5 sm:gap-6">
                                 <div className="pointer-events-none absolute -top-20 -right-16 w-64 h-64 rounded-full bg-cyan-400/15 blur-2xl" />
                                 <div className="relative z-10">
                                     <div className="flex items-center gap-2 mb-2.5 flex-wrap">
@@ -1710,18 +1751,18 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             {isPublishedLive ? `Timetable Published • Rev #${timetableMetadata.revisionId}` : hasDraft ? 'Draft Ready for Review' : 'Draft Mode'}
                                         </span>
                                     </div>
-                                    <h1 className="text-2xl md:text-3xl font-black text-white tracking-tight">
+                                    <h1 className="text-xl sm:text-2xl md:text-3xl font-black text-white tracking-tight">
                                         Admin Dashboard
                                     </h1>
-                                    <p className="text-blue-100/80 text-sm mt-1">
+                                    <p onClick={handleDevTap} className="text-blue-100/80 text-xs sm:text-sm mt-1 select-none w-fit">
                                         {settings.schoolName || currentSchool.name}
                                     </p>
                                 </div>
 
-                                <div className="relative z-10 flex items-center gap-3 shrink-0 flex-wrap">
+                                <div className="relative z-10 flex items-center gap-2.5 sm:gap-3 shrink-0 flex-wrap">
                                     <button
                                         onClick={() => setActiveView('TIMETABLE')}
-                                        className="px-5 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-cyan-500 to-blue-500 hover:from-cyan-400 hover:to-blue-400 text-white shadow-sm shadow-cyan-500/20 transition flex items-center gap-2 cursor-pointer"
+                                        className="px-4 sm:px-5 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-cyan-500 to-blue-500 hover:from-cyan-400 hover:to-blue-400 text-white shadow-sm shadow-cyan-500/20 transition flex items-center gap-2 cursor-pointer"
                                     >
                                         <Calendar size={15} />
                                         View Master Timetable
@@ -1738,13 +1779,13 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
                             {/* Pending Teacher Anti-Imposter Verification Banner */}
                             {pendingTeachers.length > 0 && (
-                                <div className="bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-sm">
-                                    <div className="flex items-center gap-3.5">
-                                        <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shrink-0">
+                                <div className="bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-sm">
+                                    <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+                                        <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shrink-0">
                                             <ShieldCheck size={22} />
                                         </div>
-                                        <div>
-                                            <div className="flex items-center gap-2">
+                                        <div className="min-w-0">
+                                            <div className="flex items-center gap-2 flex-wrap">
                                                 <h3 className="font-black text-slate-900 dark:text-white text-sm md:text-base">
                                                     {pendingTeachers.length} Staff Verification {pendingTeachers.length === 1 ? 'Request' : 'Requests'} Waiting
                                                 </h3>
@@ -1752,14 +1793,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                     Action Needed
                                                 </span>
                                             </div>
-                                            <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                                            <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 break-words">
                                                 {pendingTeachers.map(t => `${t.name} (@${t.username})`).slice(0, 3).join(', ')}{pendingTeachers.length > 3 ? ` +${pendingTeachers.length - 3} more` : ''} — Review and approve or deny imposter.
                                             </p>
                                         </div>
                                     </div>
                                     <button
                                         onClick={() => setActiveView('TEACHERS')}
-                                        className="px-4 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-bold rounded-xl transition shadow-sm shrink-0 flex items-center gap-1.5 cursor-pointer"
+                                        className="w-full md:w-auto px-4 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-bold rounded-xl transition shadow-sm shrink-0 flex items-center justify-center gap-1.5 cursor-pointer"
                                     >
                                         <ShieldCheck size={15} />
                                         Review Faculty Requests
@@ -1768,81 +1809,81 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                             )}
 
                             {/* 2. Four Core Metric Cards (Elevated with gradient icon wells) */}
-                            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
                                 <div 
                                     onClick={() => setActiveView('TEACHERS')}
-                                    className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md hover:-translate-y-0.5 hover:border-blue-400 dark:hover:border-blue-600 transition-all cursor-pointer group"
+                                    className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md hover:-translate-y-0.5 hover:border-blue-400 dark:hover:border-blue-600 transition-all cursor-pointer group min-w-0"
                                 >
-                                    <div className="flex items-center justify-between mb-3">
-                                        <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Teachers</span>
-                                        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 text-white flex items-center justify-center shadow-xs">
+                                    <div className="flex items-center justify-between gap-2 mb-2.5 sm:mb-3">
+                                        <span className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">Teachers</span>
+                                        <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
                                             <Users size={15} />
                                         </div>
                                     </div>
-                                    <div className="text-3xl font-black font-mono-num text-slate-900 dark:text-white">{teachers.length}</div>
-                                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-1.5">
-                                        <span className={`w-2 h-2 rounded-full ${onlineTeachers > 0 ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
-                                        <span className="font-mono-num">{onlineTeachers} active now</span>
+                                    <div className="text-2xl sm:text-3xl font-black font-mono-num text-slate-900 dark:text-white">{teachers.length}</div>
+                                    <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-1.5 truncate">
+                                        <span className={`w-2 h-2 rounded-full shrink-0 ${onlineTeachers > 0 ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
+                                        <span className="font-mono-num truncate">{onlineTeachers} active now</span>
                                     </div>
                                 </div>
 
                                 <div 
                                     onClick={() => setActiveView('CLASSES')}
-                                    className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md hover:-translate-y-0.5 hover:border-indigo-400 dark:hover:border-indigo-600 transition-all cursor-pointer group"
+                                    className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md hover:-translate-y-0.5 hover:border-indigo-400 dark:hover:border-indigo-600 transition-all cursor-pointer group min-w-0"
                                 >
-                                    <div className="flex items-center justify-between mb-3">
-                                        <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Classes</span>
-                                        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-white flex items-center justify-center shadow-xs">
+                                    <div className="flex items-center justify-between gap-2 mb-2.5 sm:mb-3">
+                                        <span className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">Classes</span>
+                                        <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-white flex items-center justify-center shadow-xs shrink-0">
                                             <Grid size={15} />
                                         </div>
                                     </div>
-                                    <div className="text-3xl font-black font-mono-num text-slate-900 dark:text-white">{classes.length}</div>
-                                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">Junior & Senior cohorts</div>
+                                    <div className="text-2xl sm:text-3xl font-black font-mono-num text-slate-900 dark:text-white">{classes.length}</div>
+                                    <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-1 truncate">Junior & Senior cohorts</div>
                                 </div>
 
                                 <div 
                                     onClick={() => setActiveView('SUBJECTS')}
-                                    className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md hover:-translate-y-0.5 hover:border-violet-400 dark:hover:border-violet-600 transition-all cursor-pointer group"
+                                    className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md hover:-translate-y-0.5 hover:border-violet-400 dark:hover:border-violet-600 transition-all cursor-pointer group min-w-0"
                                 >
-                                    <div className="flex items-center justify-between mb-3">
-                                        <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Subjects</span>
-                                        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-violet-500 to-fuchsia-600 text-white flex items-center justify-center shadow-xs">
+                                    <div className="flex items-center justify-between gap-2 mb-2.5 sm:mb-3">
+                                        <span className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">Subjects</span>
+                                        <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-violet-500 to-fuchsia-600 text-white flex items-center justify-center shadow-xs shrink-0">
                                             <BookOpen size={15} />
                                         </div>
                                     </div>
-                                    <div className="text-3xl font-black font-mono-num text-slate-900 dark:text-white">{subjects.length}</div>
-                                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">Curriculum courses</div>
+                                    <div className="text-2xl sm:text-3xl font-black font-mono-num text-slate-900 dark:text-white">{subjects.length}</div>
+                                    <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-1 truncate">Curriculum courses</div>
                                 </div>
 
                                 <div 
                                     onClick={() => setActiveView('TIMETABLE')}
-                                    className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md hover:-translate-y-0.5 hover:border-emerald-400 dark:hover:border-emerald-600 transition-all cursor-pointer group"
+                                    className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md hover:-translate-y-0.5 hover:border-emerald-400 dark:hover:border-emerald-600 transition-all cursor-pointer group min-w-0"
                                 >
-                                    <div className="flex items-center justify-between mb-3">
-                                        <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Lessons</span>
-                                        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-xs">
+                                    <div className="flex items-center justify-between gap-2 mb-2.5 sm:mb-3">
+                                        <span className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">Lessons</span>
+                                        <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-xs shrink-0">
                                             <CalendarClock size={15} />
                                         </div>
                                     </div>
-                                    <div className="text-3xl font-black font-mono-num text-slate-900 dark:text-white">{totalSlotsScheduled}</div>
-                                    <div className={`text-xs font-semibold mt-1 flex items-center gap-1 ${
+                                    <div className="text-2xl sm:text-3xl font-black font-mono-num text-slate-900 dark:text-white">{totalSlotsScheduled}</div>
+                                    <div className={`text-[11px] sm:text-xs font-semibold mt-1 flex items-center gap-1 truncate ${
                                         isPublishedLive
                                             ? completionPct === 100
                                                 ? 'text-emerald-600 dark:text-emerald-400'
                                                 : 'text-amber-600 dark:text-amber-400'
                                             : 'text-slate-400 dark:text-slate-500'
                                     }`}>
-                                        <CheckCircle2 size={13} />
-                                        <span>{isPublishedLive ? `${completionPct}% Scheduled` : 'Not Published'}</span>
+                                        <CheckCircle2 size={13} className="shrink-0" />
+                                        <span className="truncate">{isPublishedLive ? `${completionPct}% Scheduled` : 'Not Published'}</span>
                                     </div>
                                 </div>
                             </div>
 
                             {/* 3. Two Spacious Operational Cards */}
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
                                 
                                 {/* Timetable Health & Allocation */}
-                                <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-4">
+                                <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 sm:p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-4">
                                     <div className="flex items-center justify-between">
                                         <h2 className="font-bold text-slate-900 dark:text-white text-base flex items-center gap-2">
                                             <Calendar size={18} className="text-blue-600 dark:text-blue-400" />
@@ -1908,7 +1949,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </div>
 
                                 {/* Recent Activity & Pending Actions */}
-                                <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-4">
+                                <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 sm:p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-4">
                                     <div className="flex items-center justify-between">
                                         <h2 className="font-bold text-slate-900 dark:text-white text-base flex items-center gap-2">
                                             <ClipboardList size={18} className="text-indigo-600 dark:text-indigo-400" />
@@ -1979,26 +2020,26 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                             )}
                         </div>
 
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 sm:gap-8">
                             {/* School Identity */}
-                            <section className="bg-white dark:bg-slate-900 rounded-2xl p-8 shadow-sm border border-slate-200 dark:border-slate-800">
+                            <section className="bg-white dark:bg-slate-900 rounded-2xl p-5 sm:p-8 shadow-sm border border-slate-200 dark:border-slate-800">
                                 <div className="flex items-center gap-3 mb-6">
-                                    <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center"><School size={20}/></div>
+                                    <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0"><School size={20}/></div>
                                     <h2 className="text-xl font-bold text-slate-800 dark:text-slate-100">School Identity</h2>
                                 </div>
                                 <div className="space-y-5">
                                     <div>
                                         <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Institution Name</label>
-                                        <input type="text" value={settings.schoolName} onChange={(e) => handleSettingChange('schoolName', e.target.value)} className="w-full p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"/>
+                                        <input type="text" value={settings.schoolName} onChange={(e) => handleSettingChange('schoolName', e.target.value)} className="w-full p-3.5 sm:p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"/>
                                     </div>
-                                    <div className="grid grid-cols-2 gap-4">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                         <div>
                                             <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Academic Session</label>
-                                            <input type="text" value={settings.currentSession} onChange={(e) => handleSettingChange('currentSession', e.target.value)} className="w-full p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"/>
+                                            <input type="text" value={settings.currentSession} onChange={(e) => handleSettingChange('currentSession', e.target.value)} className="w-full p-3.5 sm:p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition"/>
                                         </div>
                                         <div>
                                             <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Current Term</label>
-                                            <select value={settings.currentTerm} onChange={(e) => handleSettingChange('currentTerm', e.target.value)} className="w-full p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition">
+                                            <select value={settings.currentTerm} onChange={(e) => handleSettingChange('currentTerm', e.target.value)} className="w-full p-3.5 sm:p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-100 outline-none focus:border-blue-500 transition">
                                                 <option value="1st Term">1st Term</option>
                                                 <option value="2nd Term">2nd Term</option>
                                                 <option value="3rd Term">3rd Term</option>
@@ -2009,16 +2050,16 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                             </section>
 
                             {/* Real Bell Schedule Configurator */}
-                            <section className="bg-white dark:bg-slate-900 rounded-2xl p-8 shadow-sm border border-slate-200 dark:border-slate-800">
+                            <section className="bg-white dark:bg-slate-900 rounded-2xl p-5 sm:p-8 shadow-sm border border-slate-200 dark:border-slate-800">
                                 <div className="flex items-center gap-3 mb-6">
-                                    <div className="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center"><CalendarClock size={20}/></div>
+                                    <div className="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0"><CalendarClock size={20}/></div>
                                     <div>
                                         <h2 className="text-xl font-bold text-slate-800 dark:text-slate-100">Bell Schedule</h2>
                                         <p className="text-xs text-slate-500 dark:text-slate-400">Applies live to grids, PDFs, Excel exports & teacher calendars</p>
                                     </div>
                                 </div>
                                 <div className="space-y-4">
-                                    <div className="grid grid-cols-2 gap-4">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                         <div>
                                             <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">First Bell Start Time</label>
                                             <input
@@ -2083,9 +2124,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                             </section>
 
                             {/* Real Solver & Faculty Defaults */}
-                            <section className="bg-white dark:bg-slate-900 rounded-2xl p-8 shadow-sm border border-slate-200 dark:border-slate-800">
+                            <section className="bg-white dark:bg-slate-900 rounded-2xl p-5 sm:p-8 shadow-sm border border-slate-200 dark:border-slate-800">
                                 <div className="flex items-center gap-3 mb-6">
-                                    <div className="w-10 h-10 rounded-xl bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400 flex items-center justify-center"><Sliders size={20}/></div>
+                                    <div className="w-10 h-10 rounded-xl bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400 flex items-center justify-center shrink-0"><Sliders size={20}/></div>
                                     <div>
                                         <h2 className="text-xl font-bold text-slate-800 dark:text-slate-100">Solver & Faculty Constraints</h2>
                                         <p className="text-xs text-slate-500 dark:text-slate-400">Enforced during automated timetable generation & fatigue checks</p>
@@ -2120,7 +2161,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <span className="w-12 h-12 flex items-center justify-center bg-slate-100 dark:bg-slate-800 rounded-xl font-bold text-slate-700 dark:text-slate-100">{settings.maxWeeklyPeriodsPerTeacher || 30}</span>
                                         </div>
                                     </div>
-                                    <div className="grid grid-cols-2 gap-4">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                         <div>
                                             <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Default Brain Mode</label>
                                             <select
@@ -2168,8 +2209,21 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </div>
                             </section>
 
+                            {/* Read-only System Health & Permanent Data Protection Summary */}
+                            <SystemHealthPanel
+                                onOpenVersionHistory={() => setShowVersionHistoryModal(true)}
+                                onOpenWhatsNew={async () => {
+                                    try {
+                                        const res = await storage.fetchWhatsNew();
+                                        setWhatsNewPreviewRelease(res?.latestRelease || res?.latestPendingRelease || SENTINEL_RELEASE);
+                                    } catch {
+                                        setWhatsNewPreviewRelease(SENTINEL_RELEASE);
+                                    }
+                                }}
+                            />
+
                             {/* Danger Zone */}
-                            <section className="bg-red-50/50 dark:bg-red-950/25 rounded-2xl p-8 shadow-sm border border-red-100 dark:border-red-900/50">
+                            <section className="bg-red-50/50 dark:bg-red-950/25 rounded-2xl p-5 sm:p-8 shadow-sm border border-red-100 dark:border-red-900/50">
                                 <div className="flex items-center gap-3 mb-6">
                                     <div className="w-10 h-10 rounded-xl bg-red-100 dark:bg-red-900/50 text-red-600 dark:text-red-400 flex items-center justify-center"><AlertOctagon size={20}/></div>
                                     <h2 className="text-xl font-bold text-red-900 dark:text-red-200">Danger Zone</h2>
@@ -2213,15 +2267,15 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 
                 {/* --- INBOX VIEW --- */}
                 {activeView === 'INBOX' && (
-                    <div className="h-[calc(100vh-140px)] flex flex-col bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden animate-in fade-in">
-                        <div className="p-6 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center bg-slate-50/50 dark:bg-slate-900/80">
+                    <div className="min-h-[460px] md:h-[calc(100vh-140px)] flex flex-col bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden animate-in fade-in">
+                        <div className="p-4 sm:p-6 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 bg-slate-50/50 dark:bg-slate-900/80">
                             <div>
                                 <h2 className="text-xl font-bold text-slate-800 dark:text-slate-100">Inbox</h2>
                                 <p className="text-sm text-slate-500 dark:text-slate-400">Notifications & System Alerts</p>
                             </div>
                             <div className="flex gap-2 items-center flex-wrap">
                                 {notifications.some(n => !n.isRead) && (
-                                    <button onClick={handleMarkAllRead} className="mr-2 px-3 py-2 bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300 rounded-xl text-xs font-bold hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors flex items-center gap-2">
+                                    <button onClick={handleMarkAllRead} className="mr-1 px-3 py-2 bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300 rounded-xl text-xs font-bold hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors flex items-center gap-2">
                                         <CheckCheck size={14}/> Mark All Read
                                     </button>
                                 )}
@@ -2229,14 +2283,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     <button 
                                         key={f}
                                         onClick={() => setInboxFilter(f as any)}
-                                        className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${inboxFilter === f ? 'bg-slate-900 dark:bg-blue-600 text-white shadow-sm' : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'}`}
+                                        className={`px-3.5 sm:px-4 py-2 rounded-xl text-xs font-bold transition-all ${inboxFilter === f ? 'bg-slate-900 dark:bg-blue-600 text-white shadow-sm' : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'}`}
                                     >
                                         {f}
                                     </button>
                                 ))}
                             </div>
                         </div>
-                        <div className="flex-1 overflow-y-auto p-6 space-y-4 bg-slate-50/30 dark:bg-slate-950/40 custom-scrollbar">
+                        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 bg-slate-50/30 dark:bg-slate-950/40 custom-scrollbar">
                             {filteredNotifications.length === 0 && (
                                 <div className="flex flex-col items-center justify-center h-full text-slate-400 opacity-60">
                                     <Inbox size={48} className="mb-4"/>
@@ -2335,7 +2389,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         </div>
 
                         {/* CONTENT AREA */}
-                        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm min-h-[500px] p-8">
+                        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm min-h-[420px] p-4 sm:p-8">
                             {reportTab === 'ALL' ? (
                                 <LogViewer logs={generationLogs} />
                             ) : (
@@ -2363,24 +2417,24 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     return (
                                         <div className="space-y-4">
                                             {filteredConflicts.map((conflict) => (
-                                                <div key={conflict.id} className={`p-6 rounded-2xl border flex flex-col gap-4 ${
+                                                <div key={conflict.id} className={`p-4 sm:p-6 rounded-2xl border flex flex-col gap-4 ${
                                                     conflict.category === 'INTER_CLASH' ? 'bg-red-50/60 dark:bg-red-950/30 border-red-100 dark:border-red-900/60' :
                                                     conflict.category === 'EXTRA_CLASH' ? 'bg-orange-50/60 dark:bg-orange-950/30 border-orange-100 dark:border-orange-900/60' :
                                                     conflict.category === 'ROOM_CLASH' ? 'bg-purple-50/60 dark:bg-purple-950/30 border-purple-100 dark:border-purple-900/60' :
                                                     'bg-slate-50 dark:bg-slate-800/70 border-slate-100 dark:border-slate-700'
                                                 }`}>
-                                                    <div className="flex items-start gap-4">
-                                                        <div className={`p-3 rounded-xl shrink-0 ${
+                                                    <div className="flex items-start gap-3 sm:gap-4">
+                                                        <div className={`p-2.5 sm:p-3 rounded-xl shrink-0 ${
                                                             conflict.category === 'INTER_CLASH' ? 'bg-red-100 dark:bg-red-900/50 text-red-600 dark:text-red-300' :
                                                             conflict.category === 'EXTRA_CLASH' ? 'bg-orange-100 dark:bg-orange-900/50 text-orange-600 dark:text-orange-300' :
                                                             conflict.category === 'ROOM_CLASH' ? 'bg-purple-100 dark:bg-purple-900/50 text-purple-600 dark:text-purple-300' :
                                                             'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
                                                         }`}>
-                                                            <AlertTriangle size={24}/>
+                                                            <AlertTriangle size={22}/>
                                                         </div>
-                                                        <div className="flex-1">
-                                                            <div className="flex items-center justify-between gap-3 mb-1">
-                                                                <div className="flex items-center gap-2">
+                                                        <div className="flex-1 min-w-0">
+                                                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3 mb-1.5">
+                                                                <div className="flex items-center gap-2 flex-wrap">
                                                                     <h4 className={`font-bold text-base ${
                                                                         conflict.category === 'INTER_CLASH' ? 'text-red-900 dark:text-red-200' :
                                                                         conflict.category === 'EXTRA_CLASH' ? 'text-orange-900 dark:text-orange-200' :
@@ -2398,7 +2452,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                                 <button
                                                                     onClick={() => handleGetConflictFix(conflict)}
                                                                     disabled={loadingFixId === conflict.id}
-                                                                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs hover:bg-slate-50 dark:hover:bg-slate-700 transition-all shadow-2xs"
+                                                                    className="self-start sm:self-auto flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs hover:bg-slate-50 dark:hover:bg-slate-700 transition-all shadow-2xs shrink-0"
                                                                 >
                                                                     {loadingFixId === conflict.id ? (
                                                                         <Loader2 size={14} className="animate-spin text-indigo-600 dark:text-indigo-400" />
@@ -2517,7 +2571,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                             <div className="flex items-center gap-2 w-full md:w-auto flex-wrap">
                                 {hasDraft && (
                                     <>
-                                        <div className="bg-amber-100/80 dark:bg-slate-900/70 p-1 rounded-xl flex items-center border border-amber-200 dark:border-amber-800/60">
+                                        <div className="bg-amber-100/80 dark:bg-slate-900/70 p-1 rounded-xl flex flex-wrap items-center border border-amber-200 dark:border-amber-800/60">
                                             <button
                                                 onClick={() => setActiveScheduleTab('PUBLISHED')}
                                                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
@@ -2773,7 +2827,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     </button>
 
                                     {showExportMenu && (
-                                        <div className="absolute right-0 mt-2 w-80 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-200 dark:border-slate-700 py-3 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
+                                        <div className="absolute left-0 sm:left-auto right-0 mt-2 w-full sm:w-80 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-200 dark:border-slate-700 py-3 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
                                             <div className="px-4 py-2 border-b border-slate-100 dark:border-slate-800">
                                                 <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">Complete School Export (All Classes)</div>
                                             </div>
@@ -3038,13 +3092,13 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                             return (
                                 <>
                                     {/* Header & Controls */}
-                                    <div className="flex flex-col md:flex-row md:justify-between md:items-center gap-4 bg-white dark:bg-slate-900 p-6 md:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
+                                    <div className="flex flex-col md:flex-row md:justify-between md:items-center gap-4 bg-white dark:bg-slate-900 p-4 sm:p-6 md:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
                                         <div>
                                             <div className="flex items-center gap-3 mb-1">
-                                                <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold">
+                                                <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold shrink-0">
                                                     <GraduationCap size={22} />
                                                 </div>
-                                                <h2 className="text-2xl font-black text-slate-900 dark:text-white">Academic Classes</h2>
+                                                <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white">Academic Classes</h2>
                                             </div>
                                             <p className="text-slate-500 dark:text-slate-400 text-sm">
                                                 Create and manage Junior and Senior class streams separately. Each inherits its tier curriculum automatically.
@@ -3057,7 +3111,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                     setModalType('CLASS'); 
                                                     setEntityForm({ level: 'JUNIOR' }); 
                                                 }} 
-                                                className="px-5 py-3 bg-blue-600 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm hover:bg-blue-700 transition-all text-sm"
+                                                className="px-4 sm:px-5 py-2.5 sm:py-3 bg-blue-600 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm hover:bg-blue-700 transition-all text-xs sm:text-sm"
                                             >
                                                 <Plus size={16}/> Add Junior Class
                                             </button>
@@ -3066,7 +3120,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                     setModalType('CLASS'); 
                                                     setEntityForm({ level: 'SENIOR' }); 
                                                 }} 
-                                                className="px-5 py-3 bg-purple-600 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm hover:bg-purple-700 transition-all text-sm"
+                                                className="px-4 sm:px-5 py-2.5 sm:py-3 bg-purple-600 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm hover:bg-purple-700 transition-all text-xs sm:text-sm"
                                             >
                                                 <Plus size={16}/> Add Senior Class
                                             </button>
@@ -3074,10 +3128,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     </div>
 
                                     {/* Filter Tabs */}
-                                    <div className="flex items-center gap-2 bg-slate-100 dark:bg-slate-900 p-1.5 rounded-2xl w-fit border border-transparent dark:border-slate-800">
+                                    <div className="flex flex-wrap items-center gap-2 bg-slate-100 dark:bg-slate-900 p-1.5 rounded-2xl w-full sm:w-fit border border-transparent dark:border-slate-800">
                                         <button 
                                             onClick={() => setClassFilterTab('ALL')}
-                                            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${
+                                            className={`px-3.5 sm:px-4 py-2 rounded-xl text-xs font-bold transition-all ${
                                                 classFilterTab === 'ALL' ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs' : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                                             }`}
                                         >
@@ -3085,7 +3139,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         </button>
                                         <button 
                                             onClick={() => setClassFilterTab('JUNIOR')}
-                                            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
+                                            className={`px-3.5 sm:px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
                                                 classFilterTab === 'JUNIOR' ? 'bg-blue-600 text-white shadow-xs' : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                                             }`}
                                         >
@@ -3094,7 +3148,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         </button>
                                         <button 
                                             onClick={() => setClassFilterTab('SENIOR')}
-                                            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
+                                            className={`px-3.5 sm:px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
                                                 classFilterTab === 'SENIOR' ? 'bg-purple-600 text-white shadow-xs' : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                                             }`}
                                         >
@@ -3104,7 +3158,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     </div>
 
                                     {/* Grid of Classes */}
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-5">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-5">
                                         {displayedClasses.map(c => {
                                             const isJunior = (c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === 'JUNIOR';
                                             const tierSubjects = isJunior ? juniorSubjects : seniorSubjects;
@@ -3114,14 +3168,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             return (
                                                 <div 
                                                     key={c.id} 
-                                                    className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md transition-all group flex flex-col justify-between"
+                                                    className="bg-white dark:bg-slate-900 p-5 sm:p-6 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md transition-all group flex flex-col justify-between"
                                                 >
                                                     <div>
                                                         <div className="flex justify-between items-start mb-3">
                                                             <div className={`p-3 rounded-xl ${isJunior ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400' : 'bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400'}`}>
                                                                 <GraduationCap size={20} />
                                                             </div>
-                                                            <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity bg-white dark:bg-slate-800 rounded-lg p-1 border border-slate-100 dark:border-slate-700">
+                                                            <div className="flex gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity bg-white dark:bg-slate-800 rounded-lg p-1 border border-slate-100 dark:border-slate-700">
                                                                 <button onClick={() => openEditModal('CLASS', c)} className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"><Pencil size={14}/></button>
                                                                 <button onClick={() => requestDelete('CLASS', c.id, c.name)} className="p-1.5 hover:bg-red-50 dark:hover:bg-red-950/60 rounded-lg text-slate-400 hover:text-red-500 transition-colors"><Trash size={14}/></button>
                                                             </div>
@@ -3210,24 +3264,24 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                             return (
                                 <>
                                     {/* Header & Action Controls */}
-                                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6 bg-white dark:bg-slate-900 p-6 md:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
+                                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 sm:gap-6 bg-white dark:bg-slate-900 p-4 sm:p-6 md:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
                                         <div>
                                             <div className="flex items-center gap-3 mb-1">
-                                                <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold">
+                                                <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold shrink-0">
                                                     <BookOpen size={22} />
                                                 </div>
-                                                <h2 className="text-2xl font-black text-slate-900 dark:text-white">Curriculum & Subject Timetable Slots</h2>
+                                                <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white">Curriculum & Subject Timetable Slots</h2>
                                             </div>
                                             <p className="text-slate-500 dark:text-slate-400 text-sm">
                                                 Configure subjects and weekly period allocations. Senior school classes are automatically segmented into pure Science and Commercial streams to prevent subject contamination.
                                             </p>
                                         </div>
 
-                                        <div className="flex items-center gap-3 flex-wrap">
+                                        <div className="flex items-center gap-2.5 sm:gap-3 flex-wrap">
                                             <button 
                                                 onClick={() => runLightningAIAnalysis(curriculumLevelTab)} 
                                                 disabled={isAiAnalyzingTier}
-                                                className="px-5 py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm transition-all text-sm"
+                                                className="px-4 sm:px-5 py-2.5 sm:py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm transition-all text-xs sm:text-sm"
                                             >
                                                 {isAiAnalyzingTier ? <Loader2 size={16} className="animate-spin" /> : <Zap size={16} className="fill-white" />}
                                                 <span>⚡ Analyze with AI</span>
@@ -3244,7 +3298,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                         isCore: 'true' 
                                                     }); 
                                                 }} 
-                                                className="px-5 py-3 bg-blue-600 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm hover:bg-blue-700 transition-all text-sm"
+                                                className="px-4 sm:px-5 py-2.5 sm:py-3 bg-blue-600 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm hover:bg-blue-700 transition-all text-xs sm:text-sm"
                                             >
                                                 <Plus size={16}/> Add {curriculumLevelTab === 'JUNIOR' ? 'Junior' : curriculumSeniorStreamTab === 'SCIENCE' ? 'Science' : curriculumSeniorStreamTab === 'BC' ? 'Commercial' : 'Senior'} Subject
                                             </button>
@@ -3253,10 +3307,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
                                     {/* Tier Switcher Tabs */}
                                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                                        <div className="flex items-center gap-2 bg-slate-100 dark:bg-slate-900 p-1.5 rounded-2xl w-fit flex-wrap border border-transparent dark:border-slate-800">
+                                        <div className="flex items-center gap-2 bg-slate-100 dark:bg-slate-900 p-1.5 rounded-2xl w-full sm:w-fit flex-wrap border border-transparent dark:border-slate-800">
                                             <button 
                                                 onClick={() => setCurriculumLevelTab('JUNIOR')}
-                                                className={`px-5 py-2.5 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 ${
+                                                className={`px-4 sm:px-5 py-2.5 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 ${
                                                     curriculumLevelTab === 'JUNIOR' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                                                 }`}
                                             >
@@ -3268,7 +3322,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
                                             <button 
                                                 onClick={() => setCurriculumLevelTab('SENIOR')}
-                                                className={`px-5 py-2.5 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 ${
+                                                className={`px-4 sm:px-5 py-2.5 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 ${
                                                     curriculumLevelTab === 'SENIOR' ? 'bg-purple-600 text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                                                 }`}
                                             >
@@ -3286,10 +3340,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
                                     {/* Senior School Stream Sub-Tabs */}
                                     {curriculumLevelTab === 'SENIOR' && (
-                                        <div className="flex items-center gap-2 bg-purple-50/70 dark:bg-purple-950/30 border border-purple-100 dark:border-purple-800/60 p-1.5 rounded-2xl w-fit flex-wrap">
+                                        <div className="flex items-center gap-2 bg-purple-50/70 dark:bg-purple-950/30 border border-purple-100 dark:border-purple-800/60 p-1.5 rounded-2xl w-full sm:w-fit flex-wrap">
                                             <button 
                                                 onClick={() => setCurriculumSeniorStreamTab('SCIENCE')}
-                                                className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 ${
+                                                className={`px-3.5 sm:px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex flex-wrap items-center gap-2 text-left ${
                                                     curriculumSeniorStreamTab === 'SCIENCE' ? 'bg-purple-700 text-white shadow-xs' : 'text-purple-700 dark:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-900/40'
                                                 }`}
                                             >
@@ -3301,7 +3355,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
                                             <button 
                                                 onClick={() => setCurriculumSeniorStreamTab('BC')}
-                                                className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 ${
+                                                className={`px-3.5 sm:px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex flex-wrap items-center gap-2 text-left ${
                                                     curriculumSeniorStreamTab === 'BC' ? 'bg-purple-700 text-white shadow-xs' : 'text-purple-700 dark:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-900/40'
                                                 }`}
                                             >
@@ -3323,7 +3377,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     )}
 
                                     {/* TIMETABLE SLOT BUDGET & REMAINING SPACES METER (User Required) */}
-                                    <div className={`p-6 rounded-2xl border transition-all ${
+                                    <div className={`p-4 sm:p-6 rounded-2xl border transition-all ${
                                         isOverallocated 
                                             ? 'bg-rose-50/70 dark:bg-rose-950/35 border-rose-200 dark:border-rose-800/70 ring-2 ring-rose-200/50 dark:ring-rose-900/50' 
                                             : isBalanced 
@@ -3333,7 +3387,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-4">
                                             <div>
                                                 <div className="flex items-center gap-2 mb-1 flex-wrap">
-                                                    <h3 className="font-black text-slate-900 dark:text-white text-lg">
+                                                    <h3 className="font-black text-slate-900 dark:text-white text-base sm:text-lg">
                                                         {curriculumLevelTab === 'JUNIOR' ? 'Junior School' : curriculumSeniorStreamTab === 'SCIENCE' ? 'Senior Science Stream' : curriculumSeniorStreamTab === 'BC' ? 'Senior Commercial / BC Stream' : 'Senior School Combined'} Timetable Slot Budget
                                                     </h3>
                                                     {isOverallocated ? (
@@ -3356,19 +3410,19 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 </p>
                                             </div>
 
-                                            <div className="flex items-center gap-4 bg-white dark:bg-slate-900 px-5 py-3 rounded-xl border border-slate-200 dark:border-slate-700 shrink-0">
+                                            <div className="flex flex-wrap items-center justify-around sm:justify-start gap-3 sm:gap-4 bg-white dark:bg-slate-900 px-3.5 sm:px-5 py-3 rounded-xl border border-slate-200 dark:border-slate-700 w-full md:w-auto shrink-0">
                                                 <div className="text-center">
                                                     <div className="text-[10px] font-bold text-slate-400 uppercase">Teaching Slots</div>
                                                     <div className="font-black text-slate-800 dark:text-slate-100 text-lg">{teachingCapacity}</div>
                                                 </div>
-                                                <div className="w-px h-8 bg-slate-200 dark:bg-slate-700" />
+                                                <div className="hidden sm:block w-px h-8 bg-slate-200 dark:bg-slate-700" />
                                                 <div className="text-center">
                                                     <div className="text-[10px] font-bold text-slate-400 uppercase">Assigned Slots</div>
                                                     <div className={`font-black text-lg ${isOverallocated ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}`}>
                                                         {assignedSlots}
                                                     </div>
                                                 </div>
-                                                <div className="w-px h-8 bg-slate-200 dark:bg-slate-700" />
+                                                <div className="hidden sm:block w-px h-8 bg-slate-200 dark:bg-slate-700" />
                                                 <div className="text-center">
                                                     <div className="text-[10px] font-bold text-slate-400 uppercase">Spaces Left</div>
                                                     <div className={`font-black text-lg ${isOverallocated ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
@@ -3392,7 +3446,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                     style={{ width: `${Math.min(100, (assignedSlots / teachingCapacity) * 100)}%` }} 
                                                 />
                                             </div>
-                                            <div className="flex justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                                            <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 text-[11px] font-bold text-slate-500 dark:text-slate-400">
                                                 <span>0 periods</span>
                                                 <span>
                                                     {isOverallocated 
@@ -3433,10 +3487,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             return (
                                                 <div 
                                                     key={s.id} 
-                                                    className="p-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md transition-all group flex flex-col justify-between h-full"
+                                                    className="p-4 sm:p-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md transition-all group flex flex-col justify-between h-full"
                                                 >
                                                     <div>
-                                                        <div className="flex justify-between items-start mb-3">
+                                                        <div className="flex justify-between items-start gap-2 mb-3">
                                                             <div className="flex items-center gap-1.5 flex-wrap">
                                                                 <span className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider ${
                                                                     s.isCore ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/70' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
@@ -3449,7 +3503,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                                     </span>
                                                                 )}
                                                             </div>
-                                                            <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity bg-white dark:bg-slate-800 rounded-lg p-1 border border-slate-100 dark:border-slate-700">
+                                                            <div className="flex gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity bg-white dark:bg-slate-800 rounded-lg p-1 border border-slate-100 dark:border-slate-700 shrink-0">
                                                                 <button onClick={() => openEditModal('SUBJECT', s)} className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"><Pencil size={14}/></button>
                                                                 <button onClick={() => requestDelete('SUBJECT', s.id, s.name)} className="p-1.5 hover:bg-red-50 dark:hover:bg-red-950/60 rounded-lg text-slate-400 hover:text-red-500 transition-colors"><Trash size={14}/></button>
                                                             </div>
@@ -3604,7 +3658,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 <div className="absolute bottom-0 right-0 w-4 h-4 bg-emerald-500 border-2 border-white dark:border-slate-800 rounded-full shadow-sm" title="Online now"></div>
                                             )}
                                         </div>
-                                        <div className="flex-1 min-w-0">
+                                        <div className="flex-1 min-w-0 pr-16 sm:pr-0">
                                             <h3 className="font-bold text-lg text-slate-800 dark:text-slate-100 truncate group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">{t.name}</h3>
                                             <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mb-3">@{t.username}</p>
                                             <div className="flex flex-wrap gap-2">
@@ -3618,7 +3672,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         </div>
                                      </div>
 
-                                     <div className="absolute top-4 right-4 opacity-0 group-hover:opacity-100 transition-opacity flex gap-1 z-20">
+                                     <div className="absolute top-4 right-4 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity flex gap-1 z-20">
                                         <button onClick={(e) => { e.stopPropagation(); openEditModal('TEACHER', t); }} className="p-2 bg-white dark:bg-slate-800 text-blue-500 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-lg transition-colors shadow-sm border border-slate-100 dark:border-slate-700" title="Edit"><Pencil size={16}/></button>
                                         <button onClick={(e) => { e.stopPropagation(); requestDelete('TEACHER', t.id, t.name); }} className="p-2 bg-white dark:bg-slate-800 text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 rounded-lg transition-colors shadow-sm border border-slate-100 dark:border-slate-700" title="Delete"><Trash size={16}/></button>
                                      </div>
@@ -3640,22 +3694,22 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 {/* REQUESTS */}
                 {activeView === 'REQUESTS' && (
                     <div className="space-y-6">
-                         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 min-h-[400px]">
+                         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-6 min-h-[400px]">
                             {requests.length === 0 ? <div className="text-center text-slate-400 py-10">No pending requests</div> : (
                                 <div className="space-y-4">
                                     {requests.map(r => (
-                                        <div key={r.id} className="p-4 border border-slate-200 dark:border-slate-800 rounded-xl flex justify-between items-center bg-slate-50 dark:bg-slate-800/70">
-                                            <div>
+                                        <div key={r.id} className="p-4 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 bg-slate-50 dark:bg-slate-800/70">
+                                            <div className="min-w-0">
                                                 <div className="font-bold text-slate-900 dark:text-white">{r.teacherName}</div>
-                                                <div className="text-sm text-slate-500 dark:text-slate-400">{r.type}: {r.details}</div>
+                                                <div className="text-sm text-slate-500 dark:text-slate-400 break-words">{r.type}: {r.details}</div>
                                             </div>
                                             {r.status === 'PENDING' ? (
-                                                <div className="flex gap-2">
-                                                    <button onClick={() => handleRequestAction(r, 'APPROVED')} className="px-3 py-1 bg-emerald-600 text-white rounded-lg text-xs font-bold">Approve</button>
-                                                    <button onClick={() => handleRequestAction(r, 'REJECTED')} className="px-3 py-1 bg-red-500 text-white rounded-lg text-xs font-bold">Reject</button>
+                                                <div className="flex gap-2 shrink-0">
+                                                    <button onClick={() => handleRequestAction(r, 'APPROVED')} className="px-3 py-1.5 bg-emerald-600 text-white rounded-lg text-xs font-bold">Approve</button>
+                                                    <button onClick={() => handleRequestAction(r, 'REJECTED')} className="px-3 py-1.5 bg-red-500 text-white rounded-lg text-xs font-bold">Reject</button>
                                                 </div>
                                             ) : (
-                                                <span className={`text-xs font-bold px-3 py-1 rounded-full ${r.status==='APPROVED'?'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300':'bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-300'}`}>{r.status}</span>
+                                                <span className={`self-start sm:self-auto text-xs font-bold px-3 py-1 rounded-full shrink-0 ${r.status==='APPROVED'?'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300':'bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-300'}`}>{r.status}</span>
                                             )}
                                         </div>
                                     ))}
@@ -3668,8 +3722,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 {/* ABSENCES & SUBSTITUTES VIEW */}
                 {activeView === 'ABSENCES' && (
                     <div className="space-y-8 animate-in fade-in duration-300">
-                        <div className="bg-white dark:bg-slate-900 p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
-                            <h2 className="text-2xl font-black text-slate-900 dark:text-white mb-1">Teacher Absences & Substitutes</h2>
+                        <div className="bg-white dark:bg-slate-900 p-4 sm:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
+                            <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white mb-1">Teacher Absences & Substitutes</h2>
                             <p className="text-slate-500 dark:text-slate-400 text-sm mb-6">Review absence requests and assign substitutes.</p>
 
                             <div className="space-y-4">
@@ -3679,7 +3733,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     </div>
                                 ) : (
                                     absences.map(abs => (
-                                        <div key={abs.id} className="p-6 bg-slate-50 dark:bg-slate-800/70 rounded-xl border border-slate-200 dark:border-slate-700 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                                        <div key={abs.id} className="p-4 sm:p-6 bg-slate-50 dark:bg-slate-800/70 rounded-xl border border-slate-200 dark:border-slate-700 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
                                             <div>
                                                 <div className="flex items-center gap-3 mb-1">
                                                     <h3 className="font-extrabold text-base text-slate-900 dark:text-white">{abs.teacherName}</h3>
@@ -3726,20 +3780,20 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 {/* AUDIT TRAIL VIEW */}
                 {activeView === 'AUDIT' && (
                     <div className="space-y-8 animate-in fade-in duration-300">
-                        <div className="bg-white dark:bg-slate-900 p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
+                        <div className="bg-white dark:bg-slate-900 p-4 sm:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
                             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
                                 <div>
-                                    <h2 className="text-2xl font-black text-slate-900 dark:text-white mb-1">System Audit Trail</h2>
+                                    <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white mb-1">System Audit Trail</h2>
                                     <p className="text-slate-500 dark:text-slate-400 text-sm">Security log of all system and schedule modifications.</p>
                                 </div>
-                                <div className="relative">
+                                <div className="relative w-full md:w-64">
                                     <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                                     <input
                                         type="text"
                                         placeholder="Search logs..."
                                         value={auditSearch}
                                         onChange={e => setAuditSearch(e.target.value)}
-                                        className="pl-10 pr-4 py-2 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-blue-500"
+                                        className="w-full pl-10 pr-4 py-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-blue-500"
                                     />
                                 </div>
                             </div>
@@ -3754,17 +3808,17 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         .filter(l => !auditSearch || (l.actorName || '').toLowerCase().includes(auditSearch.toLowerCase()) || (l.details || '').toLowerCase().includes(auditSearch.toLowerCase()))
                                         .slice(0, 50)
                                         .map(log => (
-                                            <div key={log.id} className="p-4 bg-slate-50 dark:bg-slate-800/70 rounded-2xl border border-slate-200/80 dark:border-slate-700 flex items-center justify-between text-xs gap-3">
-                                                <div className="flex items-center gap-3">
+                                            <div key={log.id} className="p-3.5 sm:p-4 bg-slate-50 dark:bg-slate-800/70 rounded-2xl border border-slate-200/80 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between text-xs gap-2 sm:gap-3">
+                                                <div className="flex items-start sm:items-center gap-3 min-w-0">
                                                     <div className="p-2 bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl font-bold text-[10px] uppercase shrink-0">
                                                         {log.actorRole}
                                                     </div>
-                                                    <div>
+                                                    <div className="min-w-0 break-words">
                                                         <span className="font-bold text-slate-900 dark:text-white">{log.actorName}:</span>{' '}
                                                         <span className="text-slate-600 dark:text-slate-300">{log.details}</span>
                                                     </div>
                                                 </div>
-                                                <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                                                <span className="font-mono text-[11px] text-slate-400 shrink-0 self-end sm:self-auto">
                                                     {new Date(log.timestamp).toLocaleTimeString()}
                                                 </span>
                                             </div>
@@ -3779,7 +3833,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 {activeView === 'ADMINS' && (
                     <div className="space-y-8 animate-in fade-in duration-300">
                         {/* Header Banner */}
-                        <div className="bg-slate-900 text-white rounded-2xl p-6 md:p-8 shadow-sm border border-slate-800">
+                        <div className="bg-slate-900 text-white rounded-2xl p-5 sm:p-6 md:p-8 shadow-sm border border-slate-800">
                             <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
                                 <div className="space-y-2">
                                     <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-slate-800 text-blue-300 border border-slate-700">
@@ -3970,11 +4024,11 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     </div>
 
                                     <div className="space-y-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
-                                        <div className="flex items-center justify-between py-1.5 text-slate-600 dark:text-slate-400">
+                                        <div className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-slate-600 dark:text-slate-400">
                                             <span>Account Tier</span>
                                             <span className="font-bold text-slate-900 dark:text-slate-100">{currentUser?.tier || 'SUPER_ADMIN'}</span>
                                         </div>
-                                        <div className="flex items-center justify-between py-1.5 text-slate-600 dark:text-slate-400">
+                                        <div className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-slate-600 dark:text-slate-400">
                                             <span>Password Security</span>
                                             <span className={`font-bold ${
                                                 !currentUser?.mustChangePassword && currentUser?.password !== 'admin123'
@@ -3986,11 +4040,11 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                     : 'Default Password Needs Change'}
                                             </span>
                                         </div>
-                                        <div className="flex items-center justify-between py-1.5 text-slate-600 dark:text-slate-400">
+                                        <div className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-slate-600 dark:text-slate-400">
                                             <span>Active Institution</span>
                                             <span className="font-bold text-slate-900 dark:text-slate-100">{currentSchool.name}</span>
                                         </div>
-                                        <div className="flex items-center justify-between py-1.5 text-slate-600 dark:text-slate-400">
+                                        <div className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-slate-600 dark:text-slate-400">
                                             <span>Cloud Sync</span>
                                             <span className="font-bold text-blue-600 dark:text-blue-400">Firestore & Real-Time SSE</span>
                                         </div>
@@ -4022,7 +4076,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
         {/* DELETE MODAL */}
         {deleteModal && (
             <div className="fixed inset-0 z-[100] bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-4 animate-in fade-in duration-200">
-                <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-lg p-8 max-w-md w-full animate-in zoom-in-95 duration-200 border border-slate-200 dark:border-slate-800">
+                <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-lg p-5 sm:p-8 max-w-md w-full animate-in zoom-in-95 duration-200 border border-slate-200 dark:border-slate-800">
                     <div className="w-16 h-16 bg-red-50 dark:bg-red-950/50 text-red-500 dark:text-red-400 rounded-2xl flex items-center justify-center mb-6 mx-auto">
                         <Trash2 size={32}/>
                     </div>
@@ -4075,8 +4129,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
             const hasBlockingClash = selectedTeacherBusy.busy || slotEval.criticalIssues.some(i => i.code === 'ROOM_CLASH' || i.code === 'INELIGIBLE_SUBJECT' || i.code === 'TEACHER_UNAVAILABLE');
 
             return (
-            <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center animate-in fade-in p-4">
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 rounded-2xl shadow-lg w-full max-w-md animate-in zoom-in-95 max-h-[90vh] overflow-y-auto custom-scrollbar">
+            <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center animate-in fade-in p-3 sm:p-4">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-8 rounded-2xl shadow-lg w-full max-w-md animate-in zoom-in-95 max-h-[90vh] overflow-y-auto custom-scrollbar">
                     <h3 className="font-bold text-xl mb-6 text-slate-800 dark:text-slate-100">Edit Slot</h3>
                     
                     <div className="space-y-4 mb-6">
@@ -4203,8 +4257,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
         {/* MODAL: Add/Edit Entity */}
         {modalType && (
-            <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-4">
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 rounded-2xl shadow-lg w-full max-w-md animate-in zoom-in-95 max-h-[90vh] overflow-y-auto custom-scrollbar">
+            <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-3 sm:p-4">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-8 rounded-2xl shadow-lg w-full max-w-md animate-in zoom-in-95 max-h-[90vh] overflow-y-auto custom-scrollbar">
                     <h3 className="font-bold text-xl mb-6 text-slate-900 dark:text-slate-100">Add {modalType}</h3>
                     <div className="space-y-4">
                         <input className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-xl border outline-none" placeholder="Name" value={entityForm.name||''} onChange={e=>setEntityForm({...entityForm, name: e.target.value})} />
@@ -4359,7 +4413,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     )}
 
                                     {/* Subject Code & Core/Elective */}
-                                    <div className="grid grid-cols-2 gap-3">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                         <div>
                                             <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase mb-1 block">Subject Code</label>
                                             <input 
@@ -4372,7 +4426,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         <div>
                                             <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase mb-1 block">Subject Type</label>
                                             <select 
-                                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl border text-sm font-bold outline-none"
+                                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl border text-sm font-bold outline-none" 
                                                 value={entityForm.isCore} 
                                                 onChange={e => setEntityForm({ ...entityForm, isCore: e.target.value })}
                                             >
@@ -4383,7 +4437,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     </div>
 
                                     {/* Times per Week & Times in a Day */}
-                                    <div className="grid grid-cols-2 gap-3">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                         <div>
                                             <label className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase mb-1 block">
                                                 Times / Week
@@ -4484,20 +4538,20 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
         {/* MODAL: Teacher Details */}
         {viewTeacher && (
-            <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-4 animate-in fade-in duration-200">
-                <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-lg w-full max-w-4xl animate-in zoom-in-95 duration-200 border border-slate-200 dark:border-slate-800 max-h-[90vh] flex flex-col overflow-hidden">
-                    <div className="p-8 border-b border-slate-100 dark:border-slate-800 flex justify-between items-start bg-slate-50 dark:bg-slate-900">
-                        <div className="flex gap-6">
-                            <div className="w-24 h-24 rounded-full border-4 border-white dark:border-slate-800 shadow-sm overflow-hidden bg-slate-200 dark:bg-slate-800 flex items-center justify-center shrink-0">
+            <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-2.5 sm:p-4 animate-in fade-in duration-200">
+                <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-lg w-full max-w-4xl animate-in zoom-in-95 duration-200 border border-slate-200 dark:border-slate-800 max-h-[92vh] flex flex-col overflow-hidden">
+                    <div className="p-4 sm:p-8 border-b border-slate-100 dark:border-slate-800 flex justify-between items-start gap-3 bg-slate-50 dark:bg-slate-900">
+                        <div className="flex flex-col sm:flex-row gap-4 sm:gap-6 min-w-0">
+                            <div className="w-16 h-16 sm:w-24 sm:h-24 rounded-full border-4 border-white dark:border-slate-800 shadow-sm overflow-hidden bg-slate-200 dark:bg-slate-800 flex items-center justify-center shrink-0">
                                 {(viewTeacher.profilePicture || storage.getTeacherProfilePicture(viewTeacher.id)) ? (
                                     <img src={viewTeacher.profilePicture || storage.getTeacherProfilePicture(viewTeacher.id)} className="w-full h-full object-cover" />
                                 ) : (
-                                    <span className="text-3xl font-bold text-slate-400">{viewTeacher.name.charAt(0)}</span>
+                                    <span className="text-2xl sm:text-3xl font-bold text-slate-400">{viewTeacher.name.charAt(0)}</span>
                                 )}
                             </div>
-                            <div>
-                                <h2 className="text-3xl font-black text-slate-900 dark:text-slate-100 mb-1">{viewTeacher.name}</h2>
-                                <div className="flex items-center gap-3 text-slate-500 dark:text-slate-400 font-medium mb-4 flex-wrap">
+                            <div className="min-w-0">
+                                <h2 className="text-xl sm:text-3xl font-black text-slate-900 dark:text-slate-100 mb-1 break-words">{viewTeacher.name}</h2>
+                                <div className="flex items-center gap-2 sm:gap-3 text-slate-500 dark:text-slate-400 font-medium mb-3 sm:mb-4 flex-wrap">
                                     <span className="bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider">Teacher</span>
                                     {viewTeacher.lastActive && Date.now() - viewTeacher.lastActive < 120000 ? (
                                         <span className="bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider flex items-center gap-1">
@@ -4509,28 +4563,28 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             Offline
                                         </span>
                                     )}
-                                    <span>@{viewTeacher.username}</span>
+                                    <span className="text-xs sm:text-sm">@{viewTeacher.username}</span>
                                 </div>
-                                <div className="flex gap-6 text-sm flex-wrap">
+                                <div className="flex gap-3 sm:gap-6 text-xs sm:text-sm flex-wrap">
                                     {viewTeacher.contactEmail && (
-                                        <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
-                                            <Mail size={16} className="text-slate-400"/> {viewTeacher.contactEmail}
+                                        <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300 break-all">
+                                            <Mail size={15} className="text-slate-400 shrink-0"/> {viewTeacher.contactEmail}
                                         </div>
                                     )}
                                     {viewTeacher.contactPhone && (
                                         <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
-                                            <Phone size={16} className="text-slate-400"/> {viewTeacher.contactPhone}
+                                            <Phone size={15} className="text-slate-400 shrink-0"/> {viewTeacher.contactPhone}
                                         </div>
                                     )}
                                 </div>
                             </div>
                         </div>
-                        <button onClick={() => setViewTeacher(null)} className="p-2 hover:bg-slate-200 dark:hover:bg-slate-800 rounded-full transition-colors relative z-10">
-                            <X size={24} className="text-slate-400"/>
+                        <button onClick={() => setViewTeacher(null)} className="p-2 hover:bg-slate-200 dark:hover:bg-slate-800 rounded-full transition-colors relative z-10 shrink-0">
+                            <X size={22} className="text-slate-400"/>
                         </button>
                     </div>
 
-                    <div className="flex-1 overflow-y-auto p-8 custom-scrollbar bg-slate-50/30 dark:bg-slate-950/40">
+                    <div className="flex-1 overflow-y-auto p-4 sm:p-8 custom-scrollbar bg-slate-50/30 dark:bg-slate-950/40">
                         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
                             {/* Left Column: Stats & Bio */}
                             <div className="space-y-6">
@@ -4708,14 +4762,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         </div>
                     </div>
                     
-                    <div className="p-6 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/90 flex justify-end gap-3">
+                    <div className="p-4 sm:p-6 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/90 flex flex-wrap justify-end gap-3">
                         <button onClick={() => {
                             openEditModal('TEACHER', viewTeacher);
                             setViewTeacher(null);
-                        }} className="px-6 py-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl font-bold hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors shadow-sm flex items-center gap-2">
-                            <Settings size={18}/> Edit Profile
+                        }} className="px-4 sm:px-6 py-2.5 sm:py-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl font-bold hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors shadow-sm flex items-center gap-2 text-xs sm:text-sm">
+                            <Settings size={16}/> Edit Profile
                         </button>
-                        <button onClick={() => setViewTeacher(null)} className="px-6 py-3 bg-slate-900 dark:bg-blue-600 text-white rounded-xl font-bold shadow-lg hover:bg-slate-800 dark:hover:bg-blue-700 transition-colors">
+                        <button onClick={() => setViewTeacher(null)} className="px-5 sm:px-6 py-2.5 sm:py-3 bg-slate-900 dark:bg-blue-600 text-white rounded-xl font-bold shadow-lg hover:bg-slate-800 dark:hover:bg-blue-700 transition-colors text-xs sm:text-sm">
                             Close
                         </button>
                     </div>
@@ -4725,28 +4779,33 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
         {/* MODAL: Class Timetable Audit & Generation Report */}
         {showGenReport && (
-            <div className="fixed inset-0 z-[100] bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-4 animate-in fade-in duration-200">
+            <div className="fixed inset-0 z-[100] bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-2.5 sm:p-4 animate-in fade-in duration-200">
                 <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-lg w-full max-w-5xl animate-in zoom-in-95 duration-200 border border-slate-200 dark:border-slate-800 max-h-[92vh] flex flex-col overflow-hidden">
                     {/* Header */}
-                    <div className="p-6 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-50/80 dark:bg-slate-900/90">
-                        <div className="flex items-center gap-3">
-                            <div className="w-11 h-11 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shadow-md shadow-indigo-600/20 font-black">
-                                <ShieldCheck size={22} />
+                    <div className="p-4 sm:p-6 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-50/80 dark:bg-slate-900/90">
+                        <div className="flex items-start sm:items-center justify-between gap-3 w-full sm:w-auto">
+                            <div className="flex items-center gap-3 min-w-0">
+                                <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shadow-md shadow-indigo-600/20 font-black shrink-0">
+                                    <ShieldCheck size={22} />
+                                </div>
+                                <div className="min-w-0">
+                                    <h3 className="text-lg sm:text-xl font-black text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
+                                        Class Timetable Completion Audit
+                                        <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                                            {computedClassAudits.filter(a => a.status === 'COMPLETE').length}/{computedClassAudits.length} Complete
+                                        </span>
+                                    </h3>
+                                    <p className="text-xs text-slate-500 dark:text-slate-400">Exhaustive per-class curriculum frequency verification and constraint compliance.</p>
+                                </div>
                             </div>
-                            <div>
-                                <h3 className="text-xl font-black text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
-                                    Class Timetable Completion Audit
-                                    <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                                        {computedClassAudits.filter(a => a.status === 'COMPLETE').length}/{computedClassAudits.length} Complete
-                                    </span>
-                                </h3>
-                                <p className="text-xs text-slate-500 dark:text-slate-400">Exhaustive per-class curriculum frequency verification and constraint compliance.</p>
-                            </div>
+                            <button onClick={() => setShowGenReport(false)} className="sm:hidden p-2 hover:bg-slate-200 dark:hover:bg-slate-800 rounded-full transition-colors shrink-0">
+                                <X size={20} className="text-slate-400"/>
+                            </button>
                         </div>
 
                         {/* Tabs */}
-                        <div className="flex items-center gap-2">
-                            <div className="flex bg-slate-200/80 dark:bg-slate-800 p-1 rounded-xl text-xs font-bold">
+                        <div className="flex items-center gap-2 w-full sm:w-auto">
+                            <div className="flex flex-wrap bg-slate-200/80 dark:bg-slate-800 p-1 rounded-xl text-xs font-bold w-full sm:w-auto">
                                 <button
                                     onClick={() => setGenReportTab('AUDIT')}
                                     className={`px-3 py-1.5 rounded-lg transition-all ${genReportTab === 'AUDIT' ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'}`}
@@ -4766,14 +4825,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     Solver Logs ({generationLogs.length})
                                 </button>
                             </div>
-                            <button onClick={() => setShowGenReport(false)} className="p-2 hover:bg-slate-200 dark:hover:bg-slate-800 rounded-full transition-colors">
+                            <button onClick={() => setShowGenReport(false)} className="hidden sm:inline-flex p-2 hover:bg-slate-200 dark:hover:bg-slate-800 rounded-full transition-colors shrink-0">
                                 <X size={20} className="text-slate-400"/>
                             </button>
                         </div>
                     </div>
 
                     {/* Body */}
-                    <div className="flex-1 overflow-y-auto p-6 space-y-6 custom-scrollbar">
+                    <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6 custom-scrollbar">
                         {genReportTab === 'AUDIT' && (
                             <div className="space-y-5">
                                 {/* Summary KPIs */}
@@ -4969,14 +5028,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
             <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-4 animate-in fade-in duration-200">
                 <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-lg w-full max-w-2xl border border-slate-200 dark:border-slate-800 max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
                     {/* Header */}
-                    <div className="p-6 md:p-8 bg-slate-900 text-white flex items-start justify-between">
-                        <div className="flex items-center gap-4">
-                            <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
-                                <Zap size={24} className="fill-amber-400" />
+                    <div className="p-4 sm:p-6 md:p-8 bg-slate-900 text-white flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+                            <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
+                                <Zap size={22} className="fill-amber-400" />
                             </div>
-                            <div>
+                            <div className="min-w-0">
                                 <div className="flex items-center gap-2 mb-1 flex-wrap">
-                                    <h3 className="font-black text-xl text-white">⚡ Lightning AI Diagnostic & Fix</h3>
+                                    <h3 className="font-black text-lg sm:text-xl text-white">⚡ Lightning AI Diagnostic & Fix</h3>
                                     <span className="text-[10px] font-extrabold uppercase px-2.5 py-0.5 rounded-full bg-indigo-500/30 border border-indigo-400/30 text-indigo-200">
                                         {aiAnalysisResult.slotBudget.level} STREAM
                                     </span>
@@ -4988,16 +5047,16 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         </div>
                         <button 
                             onClick={() => setShowAiAnalysisModal(false)}
-                            className="p-2 text-slate-400 hover:text-white hover:bg-white/10 rounded-full transition relative z-10"
+                            className="p-2 text-slate-400 hover:text-white hover:bg-white/10 rounded-full transition relative z-10 shrink-0"
                         >
                             <X size={20} />
                         </button>
                     </div>
 
                     {/* Body */}
-                    <div className="flex-1 overflow-y-auto p-6 md:p-8 space-y-6 custom-scrollbar bg-slate-50/50 dark:bg-slate-950/40">
+                    <div className="flex-1 overflow-y-auto p-4 sm:p-6 md:p-8 space-y-6 custom-scrollbar bg-slate-50/50 dark:bg-slate-950/40">
                         {/* Slot Budget Summary Cards */}
-                        <div className="grid grid-cols-3 gap-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                             <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 text-center shadow-xs">
                                 <div className="text-[10px] font-black uppercase text-slate-400">Total Spaces</div>
                                 <div className="text-xl font-black text-slate-800 dark:text-slate-100 mt-0.5">
@@ -5102,7 +5161,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             </div>
                                         )}
 
-                                        <div className="pt-2 flex items-center justify-between gap-3 border-t border-slate-100 dark:border-slate-800">
+                                        <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-slate-100 dark:border-slate-800">
                                             <span className="text-[11px] text-slate-500 dark:text-slate-400 italic">
                                                 💡 {sug.recommendedAction}
                                             </span>
@@ -5110,7 +5169,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 <button
                                                     onClick={() => handleApplyAIFix(sug)}
                                                     disabled={applyingAiFix}
-                                                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs shadow-sm flex items-center gap-1.5 shrink-0 transition"
+                                                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs shadow-sm flex items-center justify-center gap-1.5 shrink-0 transition"
                                                 >
                                                     {applyingAiFix ? (
                                                         <>
@@ -5130,7 +5189,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 ))
                             ) : (
                                 <div className="p-6 bg-emerald-50 dark:bg-emerald-950/40 rounded-2xl border border-emerald-200 dark:border-emerald-800 text-center text-xs text-emerald-800 dark:text-emerald-300 font-bold flex items-center justify-center gap-2">
-                                    <CheckCircle2 size={18} className="text-emerald-600 dark:text-emerald-400" />
+                                    <CheckCircle2 size={18} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
                                     <span>Everything looks optimal! No scheduling conflicts or budget deficits detected.</span>
                                 </div>
                             )}
@@ -5138,7 +5197,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                     </div>
 
                     {/* Footer */}
-                    <div className="p-5 bg-white dark:bg-slate-900 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                    <div className="p-4 sm:p-5 bg-white dark:bg-slate-900 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
                         <span className="text-xs text-slate-400 font-medium">
                             ⚡ Changes apply to all {(aiAnalysisResult.slotBudget.level || 'junior').toLowerCase()} classes simultaneously
                         </span>
@@ -5321,13 +5380,56 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
         )}
 
         {toast && (
-            <div className="fixed bottom-6 right-6 z-[100] animate-in slide-in-from-right-10 fade-in duration-300 px-6 py-4 rounded-xl shadow-lg bg-slate-900 dark:bg-slate-800 dark:border dark:border-slate-700 text-white font-bold">
+            <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:bottom-6 sm:right-6 sm:max-w-sm z-[100] animate-in slide-in-from-right-10 fade-in duration-300 px-4 sm:px-6 py-3.5 sm:py-4 rounded-xl shadow-lg bg-slate-900 dark:bg-slate-800 dark:border dark:border-slate-700 text-white font-bold text-xs sm:text-sm text-center sm:text-left">
                 {toast.message}
             </div>
         )}
 
         {/* About Pentric Modal */}
-        {showAboutUsModal && <AboutUsModal onClose={() => setShowAboutUsModal(false)} />}
+        {showAboutUsModal && (
+            <AboutUsModal
+                onClose={() => setShowAboutUsModal(false)}
+                onOpenVersionHistory={() => setShowVersionHistoryModal(true)}
+                onOpenWhatsNew={async () => {
+                    try {
+                        const res = await storage.fetchWhatsNew();
+                        setWhatsNewPreviewRelease(res?.latestRelease || res?.latestPendingRelease || SENTINEL_RELEASE);
+                    } catch {
+                        setWhatsNewPreviewRelease(SENTINEL_RELEASE);
+                    }
+                }}
+            />
+        )}
+
+        {/* What's New Modal (non-blocking, deferred if mandatory password hardening is active) */}
+        {!showMandatoryPasswordModal && (whatsNewPreviewRelease || pendingWhatsNewRelease) && (
+            <WhatsNewModal
+                release={(whatsNewPreviewRelease || pendingWhatsNewRelease)!}
+                readOnlyPreview={Boolean(whatsNewPreviewRelease)}
+                onDismiss={async (releaseId) => {
+                    if (whatsNewPreviewRelease) {
+                        setWhatsNewPreviewRelease(null);
+                        return;
+                    }
+                    setPendingWhatsNewRelease(null);
+                    await storage.acknowledgeRelease(releaseId, 'DISMISSED').catch(() => {});
+                }}
+                onExploreHistory={async (releaseId) => {
+                    const isPreview = Boolean(whatsNewPreviewRelease);
+                    setWhatsNewPreviewRelease(null);
+                    setPendingWhatsNewRelease(null);
+                    setShowVersionHistoryModal(true);
+                    if (!isPreview) {
+                        await storage.acknowledgeRelease(releaseId, 'EXPLORED').catch(() => {});
+                    }
+                }}
+            />
+        )}
+
+        {/* Complete Version History & Release Comparison Modal */}
+        {showVersionHistoryModal && (
+            <VersionHistoryModal onClose={() => setShowVersionHistoryModal(false)} />
+        )}
     </div>
   );
 };

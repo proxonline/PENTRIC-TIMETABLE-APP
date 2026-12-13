@@ -99,11 +99,11 @@ const App = () => {
 
     const fadeTimer = setTimeout(() => {
       setIsSplashFading(true);
-    }, 2350);
+    }, 1000);
     const hideTimer = setTimeout(() => {
       setShowOtaSplash(false);
       setIsSplashFading(false);
-    }, 2900);
+    }, 1350);
     splashTimersRef.current = [fadeTimer, hideTimer];
 
     const onReadyCallback = () => {
@@ -207,7 +207,7 @@ const App = () => {
     const quickHide = setTimeout(() => {
       setShowOtaSplash(false);
       setIsSplashFading(false);
-    }, 420);
+    }, 260);
     splashTimersRef.current = [quickHide];
   };
 
@@ -246,8 +246,8 @@ const App = () => {
       <>
         {/* Offline Banner Indicator */}
         {!isOnline && (
-          <div className="fixed top-3 left-1/2 -translate-x-1/2 w-[calc(100%-1.5rem)] max-w-4xl z-[9999] bg-slate-900/95 dark:bg-slate-950/95 backdrop-blur-xl text-white px-4 py-2.5 rounded-2xl text-xs font-medium flex items-center justify-between gap-3 border border-amber-400/25 shadow-xl">
-            <div className="flex items-center gap-2.5 min-w-0">
+          <div className="fixed top-3 left-1/2 -translate-x-1/2 w-[calc(100%-1.5rem)] max-w-4xl z-[9999] bg-slate-900/95 dark:bg-slate-950/95 backdrop-blur-xl text-white px-3.5 sm:px-4 py-2.5 rounded-2xl text-xs font-medium flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 sm:gap-3 border border-amber-400/25 shadow-xl">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
               <div className="w-7 h-7 rounded-xl bg-amber-500/15 border border-amber-400/25 flex items-center justify-center shrink-0">
                 <WifiOff size={14} className="text-amber-300" />
               </div>
@@ -265,39 +265,20 @@ const App = () => {
           </div>
         )}
 
-        {/* OTA Total Academy Entrance Showcase */}
+        {/* OTA Total Academy Entrance */}
         {showOtaSplash && (
             <div
                 onClick={handleDismissSplash}
-                className={`fixed inset-0 z-[10000] ota-splash-canvas flex flex-col items-center justify-center overflow-hidden cursor-pointer transition-opacity duration-500 ${isSplashFading ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
+                className={`fixed inset-0 z-[10000] ota-splash-canvas flex flex-col items-center justify-center overflow-hidden cursor-pointer transition-opacity duration-300 px-5 ${isSplashFading ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
             >
-                {/* Soft Atmospheric Ash-Blue Glow */}
-                <div className="pointer-events-none absolute top-1/3 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[44rem] h-[44rem] rounded-full bg-gradient-to-b from-slate-400/15 via-blue-400/10 to-transparent blur-3xl" />
-
-                <div className="relative flex flex-col items-center text-center px-6 sm:px-10 max-w-6xl w-full">
-                    {/* Huge Monumental School Title */}
-                    <h1 className="text-5xl sm:text-7xl md:text-8xl lg:text-[7.25rem] font-extrabold leading-[0.95] tracking-[-0.03em] uppercase font-display flex flex-wrap items-center justify-center gap-x-4 sm:gap-x-6 gap-y-2 mb-7 text-balance">
-                        <span className="ota-title-word ota-delay-1">OTA</span>
-                        <span className="ota-title-word ota-delay-2">Total</span>
-                        <span className="ota-title-word ota-delay-3">Academy</span>
+                <div className="ota-splash-content flex flex-col items-center text-center max-w-4xl w-full">
+                    <h1 className="ota-splash-title text-4xl sm:text-6xl md:text-7xl lg:text-8xl font-extrabold leading-[1.02] tracking-tight uppercase font-display mb-4">
+                        OTA Total Academy
                     </h1>
-
-                    {/* Minimal Ash-Blue Gradient Divider */}
-                    <div className="ota-ash-rule w-56 sm:w-80 h-px bg-gradient-to-r from-transparent via-slate-300/45 to-transparent mb-7" />
-
-                    {/* Large Motto Descending Sequentially */}
-                    <p className="text-xl sm:text-3xl md:text-4xl font-semibold tracking-[-0.01em] flex flex-wrap items-center justify-center gap-x-2.5 sm:gap-x-3 gap-y-1 mb-8">
-                        <span className="ota-motto-word ota-delay-4">Strictly</span>
-                        <span className="ota-motto-word ota-delay-5">for</span>
-                        <span className="ota-motto-word ota-delay-6">the</span>
-                        <span className="ota-motto-word-accent ota-delay-7 font-extrabold">Serious</span>
-                        <span className="ota-motto-word-accent ota-delay-8 font-extrabold">Minded</span>
+                    <div className="w-24 sm:w-36 h-0.5 rounded-full bg-gradient-to-r from-slate-400/30 via-sky-300/70 to-slate-400/30 mb-4" />
+                    <p className="text-sm sm:text-xl md:text-2xl font-medium tracking-wide text-slate-300">
+                        Strictly for the Serious Minded
                     </p>
-
-                    {/* Quiet School Descriptor */}
-                    <span className="ota-ash-caption text-xs sm:text-sm font-medium uppercase tracking-[0.28em] text-slate-300/75">
-                        Junior &amp; Senior Secondary Academy
-                    </span>
                 </div>
             </div>
         )}
@@ -313,16 +294,16 @@ const App = () => {
         
         {/* Persistent UI Elements */}
         
-        {/* Cloud Sync Status (Bottom Left to keep top-right clean for controls) */}
+        {/* Cloud Sync Status (Bottom-right when signed in so it never overlaps sidebar Sign Out) */}
         {!showOtaSplash && (
-            <div className={`fixed bottom-5 left-5 z-[9000] transition-all duration-300 pointer-events-none ${isSyncing ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-2'}`}>
+            <div className={`fixed bottom-4 ${role ? 'right-4' : 'left-4 sm:bottom-5 sm:left-5'} z-[9000] transition-all duration-300 pointer-events-none ${isSyncing ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-2'}`}>
                 <div className="studio-popover px-3.5 py-2 rounded-2xl flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
                     <RefreshCw size={12} className="animate-spin"/> Syncing changes
                 </div>
             </div>
         )}
 
-        {/* Floating About Us Button (Only on Public / Auth Views, and cleanly hidden on mobile when logged in) */}
+        {/* Floating About Us Button (Only on Public / Auth Views, hidden on small screens) */}
         {!showOtaSplash && !showAbout && !role && (
             <button 
                 onClick={() => setShowAbout(true)}

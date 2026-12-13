@@ -66,8 +66,8 @@ export const TutorialOverlay: React.FC<Props> = ({ onComplete }) => {
     ];
 
     return (
-        <div className="fixed inset-0 z-[99999] bg-slate-950/60 dark:bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-6 animate-in fade-in duration-300">
-            <div className="studio-popover max-w-md w-full rounded-3xl p-8 sm:p-9 text-center relative overflow-hidden animate-in zoom-in-95 duration-200">
+        <div className="fixed inset-0 z-[99999] bg-slate-950/60 dark:bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 animate-in fade-in duration-300">
+            <div className="studio-popover max-w-md w-full rounded-2xl sm:rounded-3xl p-5 sm:p-9 text-center relative overflow-hidden max-h-[92dvh] overflow-y-auto animate-in zoom-in-95 duration-200">
                 <div className="absolute top-0 left-0 w-full h-1 bg-slate-200/70 dark:bg-white/10">
                     <div className="h-full bg-gradient-to-r from-blue-600 to-indigo-600 transition-all duration-500" style={{ width: `${((step + 1) / 4) * 100}%` }}></div>
                 </div>

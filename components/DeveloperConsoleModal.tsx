@@ -35,10 +35,32 @@ import {
   HardDrive,
   Code2,
   FolderOpen,
+  History,
+  GitBranch,
+  Layers,
+  Shield,
 } from 'lucide-react';
 import { storage } from '../services/storage';
 import { SyncDiagnostics } from './SyncDiagnostics';
-import { Teacher } from '../types';
+import {
+  BackupMetadata,
+  IntegrityReport,
+  MigrationHistoryEntry,
+  RecoveryLogEntry,
+  ReleaseChannel,
+  ReleaseRecord,
+  ReleaseStatus,
+  SchemaState,
+  Teacher,
+} from '../types';
+import {
+  CURRENT_APP_VERSION,
+  CURRENT_BUILD_NUMBER,
+  CURRENT_MIGRATION_VERSION,
+  CURRENT_SCHEMA_VERSION,
+  CURRENT_VERSION_NAME,
+  formatReleaseDate,
+} from '../services/versioning';
 
 interface DeveloperConsoleModalProps {
   isOpen: boolean;
@@ -112,7 +134,24 @@ interface FirebaseExplorerDoc {
 
 const LARGE_DOC_BYTES_THRESHOLD = 184320; // 180 KB threshold to avoid <textarea> DOM freeze
 
-type DevTab = 'FIREBASE' | 'ACTIONS' | 'FACULTY' | 'EMAIL' | 'DIAGNOSTICS' | 'TELEMETRY';
+type DevTab = 'FIREBASE' | 'ACTIONS' | 'RELEASES' | 'PRESERVATION' | 'FACULTY' | 'EMAIL' | 'DIAGNOSTICS' | 'TELEMETRY';
+
+interface PreservationOverviewState {
+  schemaState: SchemaState;
+  migrationRegistry: Array<{
+    migrationId: string;
+    name: string;
+    description: string;
+    fromSchemaVersion: number;
+    toSchemaVersion: number;
+    reversible: boolean;
+  }>;
+  migrationHistory: MigrationHistoryEntry[];
+  backups: BackupMetadata[];
+  recoveryLogs: RecoveryLogEntry[];
+  integrityReport: IntegrityReport;
+  protectedCollections: string[];
+}
 
 export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
   isOpen,
@@ -121,6 +160,7 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
 }) => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [devPasscode, setDevPasscode] = useState('');
+  const [devToken, setDevToken] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -193,6 +233,54 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
   const docAbortRef = useRef<AbortController | null>(null);
   const jsonValidationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // Release Lifecycle Management State
+  const [releasesList, setReleasesList] = useState<ReleaseRecord[]>([]);
+  const [releaseAckStats, setReleaseAckStats] = useState<Record<string, { total: number; dismissed: number; explored: number }>>({});
+  const [releaseValidations, setReleaseValidations] = useState<Record<string, { ready: boolean; errors: string[]; warnings: string[] }>>({});
+  const [releasesLoading, setReleasesLoading] = useState(false);
+  const [releaseFormOpen, setReleaseFormOpen] = useState(false);
+  const [confirmPublishReleaseId, setConfirmPublishReleaseId] = useState<string | null>(null);
+  const [confirmRollbackReleaseId, setConfirmRollbackReleaseId] = useState<string | null>(null);
+  const [rollbackBackupSelection, setRollbackBackupSelection] = useState('');
+  const [releaseForm, setReleaseForm] = useState({
+    id: '',
+    version: '',
+    versionName: '',
+    buildNumber: String(CURRENT_BUILD_NUMBER + 1),
+    channel: 'Stable' as ReleaseChannel,
+    description: '',
+    whyNecessary: '',
+    whatChangedSummary: '',
+    dataImpactNote: 'No existing data will be deleted or overwritten; verified pre-update backup runs automatically.',
+    newFeaturesText: '',
+    improvementsText: '',
+    bugFixesText: '',
+    securityUpdatesText: '',
+    performanceText: '',
+    knownIssuesText: '',
+    targetSchemaVersion: String(CURRENT_SCHEMA_VERSION),
+    targetMigrationVersion: String(CURRENT_MIGRATION_VERSION),
+    userActionRequired: false,
+    existingDataAffected: false,
+  });
+
+  // Preservation, Backups, Migrations & Integrity State
+  const [preservationData, setPreservationData] = useState<PreservationOverviewState | null>(null);
+  const [preservationLoading, setPreservationLoading] = useState(false);
+  const [newBackupNote, setNewBackupNote] = useState('');
+  const [confirmRestoreBackupId, setConfirmRestoreBackupId] = useState<string | null>(null);
+  const [backupVerifyMap, setBackupVerifyMap] = useState<Record<string, { valid: boolean; errors: string[] }>>({});
+
+  const devHeaders = (includeJson = true, override?: { token?: string; pass?: string }): Record<string, string> => {
+    const token = override?.token ?? devToken;
+    const pass = override?.pass ?? devPasscode;
+    return {
+      ...(includeJson ? { 'Content-Type': 'application/json' } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(pass ? { 'x-developer-password': pass } : {}),
+    };
+  };
+
   useEffect(() => {
     if (!isOpen) {
       docAbortRef.current?.abort();
@@ -200,6 +288,7 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
       firebaseDocCacheRef.current.clear();
       setPassword('');
       setDevPasscode('');
+      setDevToken('');
       setErrorMsg('');
       setSuccessMsg('');
       setConfirmWipe(false);
@@ -230,6 +319,15 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
       setIsNewDocMode(false);
       setNewDocId('');
       setConfirmDeleteDocKey(null);
+      setReleasesList([]);
+      setReleaseAckStats({});
+      setReleaseValidations({});
+      setReleaseFormOpen(false);
+      setConfirmPublishReleaseId(null);
+      setConfirmRollbackReleaseId(null);
+      setPreservationData(null);
+      setConfirmRestoreBackupId(null);
+      setBackupVerifyMap({});
     } else {
       setTeachersList(storage.getTeachers());
     }
@@ -243,10 +341,11 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     }
   };
 
-  const loadTeachers = async (passOverride?: string) => {
-    const pass = passOverride ?? devPasscode;
+  const loadTeachers = async (passOverride?: string, tokenOverride?: string) => {
     try {
-      const res = await fetch(`/api/developer/teachers?password=${encodeURIComponent(pass)}`);
+      const res = await fetch('/api/developer/teachers', {
+        headers: devHeaders(false, { pass: passOverride, token: tokenOverride }),
+      });
       if (res.ok) {
         const data = await res.json();
         if (typeof data.developerEmail === 'string' && data.developerEmail.includes('@')) {
@@ -262,10 +361,11 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     setTeachersList(storage.getTeachers());
   };
 
-  const fetchTelemetry = async (passOverride?: string) => {
-    const pass = passOverride ?? devPasscode;
+  const fetchTelemetry = async (passOverride?: string, tokenOverride?: string) => {
     try {
-      const res = await fetch(`/api/developer/telemetry?password=${encodeURIComponent(pass)}`);
+      const res = await fetch('/api/developer/telemetry', {
+        headers: devHeaders(false, { pass: passOverride, token: tokenOverride }),
+      });
       if (res.ok) {
         const data = await res.json();
         setTelemetry(data);
@@ -275,7 +375,9 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
 
   const loadStoreKeys = async () => {
     try {
-      const res = await fetch(`/api/developer/store-keys?password=${encodeURIComponent(devPasscode)}`);
+      const res = await fetch('/api/developer/store-keys', {
+        headers: devHeaders(false),
+      });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.keys)) {
@@ -320,10 +422,10 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     setFirebaseDocLoading(true);
 
     try {
-      const url = `/api/developer/firebase/doc?password=${encodeURIComponent(devPasscode)}&collectionName=${encodeURIComponent(
+      const url = `/api/developer/firebase/doc?collectionName=${encodeURIComponent(
         docItem.collection
       )}&docId=${encodeURIComponent(docItem.id)}`;
-      const res = await fetch(url, { signal: controller.signal });
+      const res = await fetch(url, { signal: controller.signal, headers: devHeaders(false) });
       const payload = await res.json();
       if (!res.ok || !payload.success) {
         throw new Error(payload.error || `Failed to load ${key}`);
@@ -348,7 +450,9 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
       firebaseDocCacheRef.current.clear();
     }
     try {
-      const res = await fetch(`/api/developer/firebase/explorer?password=${encodeURIComponent(devPasscode)}`);
+      const res = await fetch('/api/developer/firebase/explorer', {
+        headers: devHeaders(false),
+      });
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Failed to read Cloud Firestore');
@@ -454,9 +558,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/firebase/set-doc', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: devHeaders(true),
         body: JSON.stringify({
-          password: devPasscode,
           collectionName,
           docId,
           data: parsed,
@@ -487,9 +590,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/firebase/delete-doc', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: devHeaders(true),
         body: JSON.stringify({
-          password: devPasscode,
           collectionName,
           docId,
         }),
@@ -530,11 +632,14 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
         body: JSON.stringify({ password: candidate })
       });
       if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const token = typeof data.developerToken === 'string' ? data.developerToken : '';
         setDevPasscode(candidate);
+        setDevToken(token);
         setPassword('');
         setIsAuthenticated(true);
-        fetchTelemetry(candidate);
-        loadTeachers(candidate);
+        fetchTelemetry(candidate, token);
+        loadTeachers(candidate, token);
       } else {
         setErrorMsg('Incorrect developer password.');
       }
@@ -545,6 +650,330 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     }
   };
 
+  // Releases & Preservation Loaders + Handlers
+  const loadDeveloperReleases = async () => {
+    setReleasesLoading(true);
+    try {
+      const res = await fetch('/api/developer/releases', { headers: devHeaders(false) });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load releases');
+      setReleasesList(Array.isArray(data.releases) ? data.releases : []);
+      setReleaseAckStats(data.ackStats || {});
+      setReleaseValidations(data.validations || {});
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not load developer release ledger.');
+    } finally {
+      setReleasesLoading(false);
+    }
+  };
+
+  const loadPreservationOverview = async () => {
+    setPreservationLoading(true);
+    try {
+      const res = await fetch('/api/developer/preservation/overview', { headers: devHeaders(false) });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load preservation state');
+      setPreservationData({
+        schemaState: data.schemaState,
+        migrationRegistry: Array.isArray(data.migrationRegistry) ? data.migrationRegistry : [],
+        migrationHistory: Array.isArray(data.migrationHistory) ? data.migrationHistory : [],
+        backups: Array.isArray(data.backups) ? data.backups : [],
+        recoveryLogs: Array.isArray(data.recoveryLogs) ? data.recoveryLogs : [],
+        integrityReport: data.integrityReport,
+        protectedCollections: Array.isArray(data.protectedCollections) ? data.protectedCollections : [],
+      });
+      const firstVerified = (data.backups || []).find((b: BackupMetadata) => b.verified);
+      if (firstVerified && !rollbackBackupSelection) {
+        setRollbackBackupSelection(firstVerified.backupId);
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not load preservation & backup console.');
+    } finally {
+      setPreservationLoading(false);
+    }
+  };
+
+  const splitLines = (txt: string) =>
+    txt
+      .split('\n')
+      .map(s => s.trim())
+      .filter(Boolean);
+
+  const handleSaveReleaseDraft = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setReleasesLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/developer/releases', {
+        method: 'POST',
+        headers: devHeaders(true),
+        body: JSON.stringify({
+          release: {
+            id: releaseForm.id.trim().toUpperCase(),
+            version: releaseForm.version.trim(),
+            versionName: releaseForm.versionName.trim(),
+            buildNumber: parseInt(releaseForm.buildNumber, 10) || CURRENT_BUILD_NUMBER + 1,
+            channel: releaseForm.channel,
+            description: releaseForm.description.trim(),
+            whyNecessary: releaseForm.whyNecessary.trim(),
+            whatChangedSummary: releaseForm.whatChangedSummary.trim(),
+            dataImpactNote: releaseForm.dataImpactNote.trim(),
+            newFeatures: splitLines(releaseForm.newFeaturesText),
+            improvements: splitLines(releaseForm.improvementsText),
+            bugFixes: splitLines(releaseForm.bugFixesText),
+            securityUpdates: splitLines(releaseForm.securityUpdatesText),
+            performanceImprovements: splitLines(releaseForm.performanceText),
+            knownIssues: splitLines(releaseForm.knownIssuesText),
+            userActionRequired: releaseForm.userActionRequired,
+            existingDataAffected: releaseForm.existingDataAffected,
+            compatibility: {
+              minClientVersion: '3.0.0',
+              minSchemaVersion: 1,
+              targetSchemaVersion: parseInt(releaseForm.targetSchemaVersion, 10) || CURRENT_SCHEMA_VERSION,
+              targetMigrationVersion: parseInt(releaseForm.targetMigrationVersion, 10) || CURRENT_MIGRATION_VERSION,
+              backwardCompatible: true,
+            },
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Could not save release draft');
+      setReleaseFormOpen(false);
+      await loadDeveloperReleases();
+      showSuccess(`Saved release ${data.release?.id || ''} to release registry.`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to save release draft.');
+    } finally {
+      setReleasesLoading(false);
+    }
+  };
+
+  const handleStartEditRelease = (rel: ReleaseRecord) => {
+    setReleaseForm({
+      id: rel.id,
+      version: rel.version,
+      versionName: rel.versionName,
+      buildNumber: String(rel.buildNumber),
+      channel: rel.channel,
+      description: rel.description || '',
+      whyNecessary: rel.whyNecessary || '',
+      whatChangedSummary: rel.whatChangedSummary || '',
+      dataImpactNote: rel.dataImpactNote || '',
+      newFeaturesText: (rel.newFeatures || []).join('\n'),
+      improvementsText: (rel.improvements || []).join('\n'),
+      bugFixesText: (rel.bugFixes || []).join('\n'),
+      securityUpdatesText: (rel.securityUpdates || []).join('\n'),
+      performanceText: (rel.performanceImprovements || []).join('\n'),
+      knownIssuesText: (rel.knownIssues || []).join('\n'),
+      targetSchemaVersion: String(rel.compatibility?.targetSchemaVersion ?? CURRENT_SCHEMA_VERSION),
+      targetMigrationVersion: String(rel.compatibility?.targetMigrationVersion ?? CURRENT_MIGRATION_VERSION),
+      userActionRequired: Boolean(rel.userActionRequired),
+      existingDataAffected: Boolean(rel.existingDataAffected),
+    });
+    setReleaseFormOpen(true);
+  };
+
+  const handleReleaseTransition = async (
+    releaseId: string,
+    targetStatus: ReleaseStatus,
+    restoreBackupId?: string
+  ) => {
+    setReleasesLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(`/api/developer/releases/${encodeURIComponent(releaseId)}/transition`, {
+        method: 'POST',
+        headers: devHeaders(true),
+        body: JSON.stringify({ targetStatus, restoreBackupId: restoreBackupId || undefined }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to transition release');
+      setConfirmRollbackReleaseId(null);
+      await Promise.all([loadDeveloperReleases(), loadPreservationOverview()]);
+      if (restoreBackupId) {
+        await storage.fetchLatestFromApi(true);
+      }
+      showSuccess(`Release ${releaseId} moved to ${targetStatus}.`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Release status transition failed.');
+    } finally {
+      setReleasesLoading(false);
+    }
+  };
+
+  const handlePublishRelease = async (releaseId: string) => {
+    setReleasesLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(`/api/developer/releases/${encodeURIComponent(releaseId)}/publish`, {
+        method: 'POST',
+        headers: devHeaders(true),
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Release publication aborted');
+      setConfirmPublishReleaseId(null);
+      await Promise.all([loadDeveloperReleases(), loadPreservationOverview()]);
+      showSuccess(
+        `Published ${data.release?.versionName || ''} ${data.release?.version || ''} after verified checkpoint ${data.preUpdateBackup?.backupId || ''}.`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not publish release.');
+    } finally {
+      setReleasesLoading(false);
+    }
+  };
+
+  const handleCreateVerifiedBackup = async () => {
+    setPreservationLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/developer/backups/create', {
+        method: 'POST',
+        headers: devHeaders(true),
+        body: JSON.stringify({
+          reason: 'MANUAL',
+          note: newBackupNote.trim() || 'Manual Developer Vault Checkpoint',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Backup creation failed');
+      setNewBackupNote('');
+      await loadPreservationOverview();
+      showSuccess(`Encrypted & SHA-256 verified backup created: ${data.backup?.backupId}`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to create encrypted backup.');
+    } finally {
+      setPreservationLoading(false);
+    }
+  };
+
+  const handleVerifyBackup = async (backupId: string) => {
+    setPreservationLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(`/api/developer/backups/${encodeURIComponent(backupId)}/verify`, {
+        method: 'POST',
+        headers: devHeaders(true),
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      setBackupVerifyMap(prev => ({
+        ...prev,
+        [backupId]: { valid: Boolean(data.verified), errors: Array.isArray(data.errors) ? data.errors : [] },
+      }));
+      await loadPreservationOverview();
+      if (data.verified) {
+        showSuccess(`Backup ${backupId} verified cleanly (AES-256-GCM + SHA-256).`);
+      } else {
+        setErrorMsg(`Backup ${backupId} failed verification: ${(data.errors || []).join(', ')}`);
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to verify backup.');
+    } finally {
+      setPreservationLoading(false);
+    }
+  };
+
+  const handleRestoreStoredBackup = async (backupId: string) => {
+    setPreservationLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(`/api/developer/backups/${encodeURIComponent(backupId)}/restore`, {
+        method: 'POST',
+        headers: devHeaders(true),
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Restore aborted');
+      setConfirmRestoreBackupId(null);
+      await storage.fetchLatestFromApi(true);
+      await Promise.all([loadPreservationOverview(), loadTeachers(), fetchTelemetry()]);
+      showSuccess(
+        `Restored backup ${backupId}. Pre-restore safety checkpoint saved as ${data.preRestoreBackupId || 'verified checkpoint'}.`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to restore from backup.');
+    } finally {
+      setPreservationLoading(false);
+    }
+  };
+
+  const handleRunPendingMigrations = async () => {
+    setPreservationLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/developer/migrations/run', {
+        method: 'POST',
+        headers: devHeaders(true),
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Migration execution failed');
+      await storage.fetchLatestFromApi(true);
+      await loadPreservationOverview();
+      const count = Array.isArray(data.executedEntries) ? data.executedEntries.length : 0;
+      showSuccess(
+        count === 0
+          ? 'Schema and migrations are already completely up to date.'
+          : `Applied ${count} sequential migration(s) with pre-migration verified backup.`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Sequential migration failed cleanly without data loss.');
+    } finally {
+      setPreservationLoading(false);
+    }
+  };
+
+  const handleDeepIntegrityScan = async () => {
+    setPreservationLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/developer/integrity/scan', {
+        method: 'POST',
+        headers: devHeaders(true),
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Integrity scan failed');
+      await loadPreservationOverview();
+      showSuccess(
+        data.report?.status === 'HEALTHY'
+          ? 'Deep integrity check passed with zero issues.'
+          : `Integrity scan completed with ${data.report?.issues?.length || 0} item(s).`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to run integrity check.');
+    } finally {
+      setPreservationLoading(false);
+    }
+  };
+
+  const handleSafeIntegrityRepair = async (
+    action: 'BACKFILL_SETTINGS' | 'CLEAR_ORPHANED_TEACHERS' | 'CLEAN_STREAM_VIOLATIONS' | 'CLEAR_MARKED_TEST_RECORDS'
+  ) => {
+    setPreservationLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/developer/integrity/repair', {
+        method: 'POST',
+        headers: devHeaders(true),
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Repair action failed');
+      await storage.fetchLatestFromApi(true);
+      await Promise.all([loadPreservationOverview(), loadTeachers(), fetchTelemetry()]);
+      showSuccess(
+        `Repair ${action} applied (${data.affectedCount ?? 0} update(s)). Pre-repair backup: ${data.preRepairBackupId || 'saved'}.`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to apply safe integrity repair.');
+    } finally {
+      setPreservationLoading(false);
+    }
+  };
+
   // System Integrity Scan
   const handleScanIntegrity = async () => {
     setIsLoading(true);
@@ -552,8 +981,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/scan-integrity', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode }),
+        headers: devHeaders(true),
+        body: JSON.stringify({}),
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Integrity scan failed');
@@ -577,8 +1006,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/purge-fake-teachers', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode }),
+        headers: devHeaders(true),
+        body: JSON.stringify({}),
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Purge failed');
@@ -601,8 +1030,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/fix-stream-violations', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode }),
+        headers: devHeaders(true),
+        body: JSON.stringify({}),
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to apply stream fix');
@@ -623,8 +1052,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/purge-orphaned-teachers', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode }),
+        headers: devHeaders(true),
+        body: JSON.stringify({}),
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to purge orphaned teachers');
@@ -645,8 +1074,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/selective-purge', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode, target }),
+        headers: devHeaders(true),
+        body: JSON.stringify({ target }),
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Purge failed');
@@ -668,8 +1097,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/force-sync', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode, direction }),
+        headers: devHeaders(true),
+        body: JSON.stringify({ direction }),
       });
       if (!res.ok) throw new Error('Sync failed');
       await storage.forceSync();
@@ -690,7 +1119,9 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
   // Download System Backup JSON
   const handleDownloadBackup = async () => {
     try {
-      const res = await fetch(`/api/sync/store?password=${encodeURIComponent(devPasscode)}`);
+      const res = await fetch('/api/sync/store', {
+        headers: devHeaders(false),
+      });
       if (!res.ok) throw new Error('Backup download rejected by server');
       const data = await res.json();
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -723,12 +1154,13 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
       }
       const res = await fetch('/api/developer/restore', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode, keys }),
+        headers: devHeaders(true),
+        body: JSON.stringify({ keys }),
       });
-      if (!res.ok) throw new Error('Server rejected backup restore payload.');
+      const restoreData = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(restoreData.error || 'Server rejected backup restore payload.');
       await storage.fetchLatestFromApi(true);
-      showSuccess('Backup restored to Cloud Firestore! Reloading...', 0);
+      showSuccess('Backup restored to Cloud Firestore with automatic pre-restore checkpoint! Reloading...', 0);
       setTimeout(() => window.location.reload(), 1400);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to restore backup file.');
@@ -745,17 +1177,14 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/reset-all', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode }),
+        headers: devHeaders(true),
+        body: JSON.stringify({}),
       });
       if (!res.ok) {
         await fetch('/api/sync/reset', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-developer-password': devPasscode,
-          },
-          body: JSON.stringify({ password: devPasscode }),
+          headers: devHeaders(true),
+          body: JSON.stringify({}),
         });
       }
       await storage.resetSystem(devPasscode);
@@ -775,9 +1204,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/prepare-school-ready', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: devHeaders(true),
         body: JSON.stringify({
-          password: devPasscode,
           clearTeachers: schoolReadyClearTeachers,
         }),
       });
@@ -816,9 +1244,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/teacher-action', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: devHeaders(true),
         body: JSON.stringify({
-          password: devPasscode,
           teacherId,
           action,
           ...extra,
@@ -844,8 +1271,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/regenerate-recovery-code', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode, teacherId }),
+        headers: devHeaders(true),
+        body: JSON.stringify({ teacherId }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -863,8 +1290,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/regenerate-recovery-code', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode, adminId }),
+        headers: devHeaders(true),
+        body: JSON.stringify({ adminId }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -888,8 +1315,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/test-email', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode, toEmail: testEmailTarget.trim() }),
+        headers: devHeaders(true),
+        body: JSON.stringify({ toEmail: testEmailTarget.trim() }),
       });
       const data = await res.json();
       if (data.success) {
@@ -918,8 +1345,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     try {
       const res = await fetch('/api/developer/delete-pending-verification', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: devPasscode, email }),
+        headers: devHeaders(true),
+        body: JSON.stringify({ email }),
       });
       if (res.ok) {
         setPendingVerifications(prev => prev.filter(p => p.email !== email));
@@ -966,12 +1393,12 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
   return (
     <div className="fixed inset-0 z-[999999] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-150">
       <div
-        className={`studio-popover rounded-3xl w-full ${
+        className={`studio-popover rounded-2xl sm:rounded-3xl w-full ${
           isAuthenticated ? 'max-w-5xl' : 'max-w-lg'
-        } overflow-hidden flex flex-col max-h-[93vh] transition-all`}
+        } overflow-hidden flex flex-col max-h-[92dvh] transition-all`}
       >
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-200/70 dark:border-slate-800/70 flex items-center justify-between bg-slate-50/70 dark:bg-slate-900/70">
+        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200/70 dark:border-slate-800/70 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-900/70">
           <div className="flex items-center gap-3.5">
             <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shrink-0 shadow-sm shadow-blue-600/25">
               <Lock size={17} />
@@ -981,7 +1408,7 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
                 <span>Developer Maintenance Console</span>
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Live Firebase Firestore editor, system integrity, faculty controls &amp; email OTPs · v3.1
+                Release lifecycle, data preservation, live Firestore editor &amp; integrity · {CURRENT_VERSION_NAME} {CURRENT_APP_VERSION}
               </p>
             </div>
           </div>
@@ -1043,9 +1470,9 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
             </div>
           </form>
         ) : (
-          <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5 custom-scrollbar bg-slate-50/40 dark:bg-slate-950/40">
+          <div className="flex-1 overflow-y-auto p-3.5 sm:p-6 space-y-5 custom-scrollbar bg-slate-50/40 dark:bg-slate-950/40">
             {/* Navigation Tabs */}
-            <div className="studio-segmented grid grid-cols-2 sm:grid-cols-6 gap-1.5 p-1.5 rounded-2xl">
+            <div className="studio-segmented grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-1.5 p-1.5 rounded-2xl">
               <button
                 onClick={() => {
                   setActiveTab('FIREBASE');
@@ -1068,6 +1495,31 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
               >
                 <Activity size={13} />
                 <span>Tools</span>
+              </button>
+              <button
+                onClick={() => {
+                  setActiveTab('RELEASES');
+                  loadDeveloperReleases();
+                  loadPreservationOverview();
+                }}
+                className={`py-2 px-2.5 rounded-xl text-xs font-semibold transition flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                  activeTab === 'RELEASES' ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <History size={13} />
+                <span>Releases</span>
+              </button>
+              <button
+                onClick={() => {
+                  setActiveTab('PRESERVATION');
+                  loadPreservationOverview();
+                }}
+                className={`py-2 px-2.5 rounded-xl text-xs font-semibold transition flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                  activeTab === 'PRESERVATION' ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Shield size={13} />
+                <span>Preservation</span>
               </button>
               <button
                 onClick={() => {
@@ -1796,12 +2248,681 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
               </div>
             )}
 
+            {/* TAB: RELEASE LIFECYCLE MANAGER */}
+            {activeTab === 'RELEASES' && (
+              <div className="space-y-4">
+                <div className="studio-bento p-4 sm:p-5 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                      <History size={16} className="text-blue-600 dark:text-blue-400" />
+                      <span>Release Lifecycle &amp; Controlled Rollout</span>
+                    </h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono-num">
+                      Active: {CURRENT_VERSION_NAME} {CURRENT_APP_VERSION} (Build #{CURRENT_BUILD_NUMBER}) · Schema v{preservationData?.schemaState?.schemaVersion ?? CURRENT_SCHEMA_VERSION} · Migrations v{preservationData?.schemaState?.migrationVersion ?? CURRENT_MIGRATION_VERSION}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => loadDeveloperReleases()}
+                      disabled={releasesLoading}
+                      className="studio-btn-ghost px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <RefreshCw size={13} className={releasesLoading ? 'animate-spin' : ''} />
+                      <span>Refresh</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReleaseForm({
+                          id: `PENTRIC-REL-${CURRENT_BUILD_NUMBER + 1}`,
+                          version: '3.1.1',
+                          versionName: 'Sentinel Patch',
+                          buildNumber: String(CURRENT_BUILD_NUMBER + 1),
+                          channel: 'Stable',
+                          description: '',
+                          whyNecessary: '',
+                          whatChangedSummary: '',
+                          dataImpactNote: 'No existing data will be deleted or overwritten; verified pre-update backup runs automatically.',
+                          newFeaturesText: '',
+                          improvementsText: '',
+                          bugFixesText: '',
+                          securityUpdatesText: '',
+                          performanceText: '',
+                          knownIssuesText: '',
+                          targetSchemaVersion: String(CURRENT_SCHEMA_VERSION),
+                          targetMigrationVersion: String(CURRENT_MIGRATION_VERSION),
+                          userActionRequired: false,
+                          existingDataAffected: false,
+                        });
+                        setReleaseFormOpen(!releaseFormOpen);
+                      }}
+                      className="studio-btn-primary px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Plus size={14} />
+                      <span>{releaseFormOpen ? 'Close Draft Form' : 'New Release Draft'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {releaseFormOpen && (
+                  <form onSubmit={handleSaveReleaseDraft} className="studio-bento p-4 sm:p-5 rounded-2xl space-y-3 border border-blue-200/70 dark:border-blue-800/60">
+                    <div className="flex items-center justify-between">
+                      <h5 className="text-xs font-bold uppercase tracking-wider text-blue-700 dark:text-blue-300">
+                        Draft / Stage Release Manifest
+                      </h5>
+                      <button
+                        type="button"
+                        onClick={() => setReleaseFormOpen(false)}
+                        className="text-xs text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-xs">
+                      <input
+                        type="text"
+                        value={releaseForm.id}
+                        onChange={e => setReleaseForm(p => ({ ...p, id: e.target.value }))}
+                        placeholder="Release ID (PENTRIC-XXX-311)"
+                        required
+                        className="studio-input px-3 py-2 rounded-xl font-mono outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={releaseForm.version}
+                        onChange={e => setReleaseForm(p => ({ ...p, version: e.target.value }))}
+                        placeholder="SemVer (3.1.1)"
+                        required
+                        className="studio-input px-3 py-2 rounded-xl font-mono outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={releaseForm.versionName}
+                        onChange={e => setReleaseForm(p => ({ ...p, versionName: e.target.value }))}
+                        placeholder="Version Codename"
+                        required
+                        className="studio-input px-3 py-2 rounded-xl outline-none"
+                      />
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="number"
+                          min={1}
+                          value={releaseForm.buildNumber}
+                          onChange={e => setReleaseForm(p => ({ ...p, buildNumber: e.target.value }))}
+                          placeholder="Build #"
+                          required
+                          className="studio-input px-2.5 py-2 rounded-xl font-mono outline-none"
+                        />
+                        <select
+                          value={releaseForm.channel}
+                          onChange={e => setReleaseForm(p => ({ ...p, channel: e.target.value as ReleaseChannel }))}
+                          className="studio-input px-2 py-2 rounded-xl font-semibold outline-none"
+                        >
+                          <option value="Stable">Stable</option>
+                          <option value="Beta">Beta</option>
+                          <option value="Hotfix">Hotfix</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      <textarea
+                        rows={2}
+                        value={releaseForm.description}
+                        onChange={e => setReleaseForm(p => ({ ...p, description: e.target.value }))}
+                        placeholder="Release summary description"
+                        required
+                        className="studio-input px-3 py-2 rounded-xl outline-none"
+                      />
+                      <textarea
+                        rows={2}
+                        value={releaseForm.whyNecessary}
+                        onChange={e => setReleaseForm(p => ({ ...p, whyNecessary: e.target.value }))}
+                        placeholder="Why this update is necessary"
+                        required
+                        className="studio-input px-3 py-2 rounded-xl outline-none"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      <textarea
+                        rows={2}
+                        value={releaseForm.newFeaturesText}
+                        onChange={e => setReleaseForm(p => ({ ...p, newFeaturesText: e.target.value }))}
+                        placeholder="New Features (one per line)"
+                        className="studio-input px-3 py-2 rounded-xl outline-none"
+                      />
+                      <textarea
+                        rows={2}
+                        value={releaseForm.improvementsText}
+                        onChange={e => setReleaseForm(p => ({ ...p, improvementsText: e.target.value }))}
+                        placeholder="Improvements (one per line)"
+                        className="studio-input px-3 py-2 rounded-xl outline-none"
+                      />
+                      <textarea
+                        rows={2}
+                        value={releaseForm.bugFixesText}
+                        onChange={e => setReleaseForm(p => ({ ...p, bugFixesText: e.target.value }))}
+                        placeholder="Bug Fixes (one per line)"
+                        className="studio-input px-3 py-2 rounded-xl outline-none"
+                      />
+                      <textarea
+                        rows={2}
+                        value={releaseForm.securityUpdatesText}
+                        onChange={e => setReleaseForm(p => ({ ...p, securityUpdatesText: e.target.value }))}
+                        placeholder="Security Updates (one per line)"
+                        className="studio-input px-3 py-2 rounded-xl outline-none"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs items-center">
+                      <input
+                        type="text"
+                        value={releaseForm.dataImpactNote}
+                        onChange={e => setReleaseForm(p => ({ ...p, dataImpactNote: e.target.value }))}
+                        placeholder="Data impact guarantee note"
+                        className="studio-input sm:col-span-2 px-3 py-2 rounded-xl outline-none"
+                      />
+                      <div className="flex items-center justify-end gap-3">
+                        <label className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={releaseForm.existingDataAffected}
+                            onChange={e => setReleaseForm(p => ({ ...p, existingDataAffected: e.target.checked }))}
+                            className="accent-blue-600"
+                          />
+                          <span>Migration Required</span>
+                        </label>
+                        <button
+                          type="submit"
+                          disabled={releasesLoading}
+                          className="studio-btn-primary px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                        >
+                          <Save size={13} />
+                          <span>Save Draft</span>
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                )}
+
+                <div className="space-y-3">
+                  {releasesList.map(rel => {
+                    const stats = releaseAckStats[rel.id] || { total: 0, dismissed: 0, explored: 0 };
+                    const validation = releaseValidations[rel.id];
+                    const verifiedBackups = (preservationData?.backups || []).filter(b => b.verified);
+
+                    return (
+                      <div key={rel.id} className="studio-bento p-4 rounded-2xl space-y-3 text-xs">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-extrabold text-slate-900 dark:text-white">
+                                {rel.versionName} {rel.version}
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                {rel.id} · Build #{rel.buildNumber}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-bold uppercase ${
+                                  rel.status === 'PUBLISHED'
+                                    ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                    : rel.status === 'STAGED'
+                                      ? 'bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                                      : rel.status === 'TESTING'
+                                        ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                        : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                {rel.status}
+                              </span>
+                              {rel.isHistoricalIncomplete && (
+                                <span className="px-2 py-0.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[10px] font-bold uppercase">
+                                  Incomplete Historical Baseline
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                              Channel: {rel.channel} · Date: {formatReleaseDate(rel)} · User Acks: {stats.total} ({stats.explored} explored / {stats.dismissed} dismissed)
+                            </div>
+                          </div>
+                        </div>
+
+                        <p className="text-slate-700 dark:text-slate-300 leading-relaxed">{rel.description}</p>
+
+                        {validation && validation.errors.length > 0 && (
+                          <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 space-y-0.5">
+                            {validation.errors.map((errLine, idx) => (
+                              <div key={idx}>• {errLine}</div>
+                            ))}
+                          </div>
+                        )}
+
+                        {!rel.isHistoricalIncomplete && (
+                          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/60 dark:border-slate-800/60">
+                            {(rel.status === 'DRAFT' || rel.status === 'TESTING' || rel.status === 'STAGED') && (
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditRelease(rel)}
+                                className="studio-btn-ghost px-2.5 py-1.5 rounded-xl font-semibold text-[11px]"
+                              >
+                                Edit Manifest
+                              </button>
+                            )}
+                            {rel.status === 'DRAFT' && (
+                              <button
+                                type="button"
+                                onClick={() => handleReleaseTransition(rel.id, 'TESTING')}
+                                disabled={releasesLoading}
+                                className="px-2.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold text-[11px]"
+                              >
+                                Move to Testing
+                              </button>
+                            )}
+                            {rel.status === 'TESTING' && (
+                              <button
+                                type="button"
+                                onClick={() => handleReleaseTransition(rel.id, 'STAGED')}
+                                disabled={releasesLoading}
+                                className="px-2.5 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-800 font-semibold text-[11px]"
+                              >
+                                Stage for Release
+                              </button>
+                            )}
+                            {rel.status === 'STAGED' && (
+                              <>
+                                {confirmPublishReleaseId === rel.id ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handlePublishRelease(rel.id)}
+                                      disabled={releasesLoading}
+                                      className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]"
+                                    >
+                                      Confirm Safe Publish
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmPublishReleaseId(null)}
+                                      className="studio-btn-ghost px-2.5 py-1.5 rounded-xl text-[11px]"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmPublishReleaseId(rel.id)}
+                                    disabled={releasesLoading}
+                                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center gap-1"
+                                  >
+                                    <CheckCircle2 size={12} />
+                                    <span>Publish Update (Verified Backup + Migrate)</span>
+                                  </button>
+                                )}
+                              </>
+                            )}
+                            {(rel.status === 'DRAFT' || rel.status === 'TESTING' || rel.status === 'STAGED') && (
+                              <button
+                                type="button"
+                                onClick={() => handleReleaseTransition(rel.id, 'WITHDRAWN')}
+                                disabled={releasesLoading}
+                                className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-semibold text-[11px]"
+                              >
+                                Withdraw
+                              </button>
+                            )}
+                            {rel.status === 'PUBLISHED' && (
+                              <>
+                                {confirmRollbackReleaseId === rel.id ? (
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <select
+                                      value={rollbackBackupSelection}
+                                      onChange={e => setRollbackBackupSelection(e.target.value)}
+                                      className="studio-input px-2 py-1 rounded-lg text-[11px] font-mono"
+                                    >
+                                      <option value="">Status-only rollback (no data overwrite)</option>
+                                      {verifiedBackups.map(b => (
+                                        <option key={b.backupId} value={b.backupId}>
+                                          Restore {b.backupId} ({new Date(b.createdAt).toLocaleDateString()})
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleReleaseTransition(rel.id, 'ROLLED_BACK', rollbackBackupSelection || undefined)}
+                                      disabled={releasesLoading}
+                                      className="px-2.5 py-1.5 rounded-xl bg-rose-600 text-white font-bold text-[11px]"
+                                    >
+                                      Confirm Rollback
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmRollbackReleaseId(null)}
+                                      className="studio-btn-ghost px-2.5 py-1.5 rounded-xl text-[11px]"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRollbackReleaseId(rel.id)}
+                                    disabled={releasesLoading}
+                                    className="px-2.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold text-[11px] flex items-center gap-1"
+                                  >
+                                    <RotateCcw size={12} />
+                                    <span>Roll Back Release</span>
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* TAB: PERMANENT DATA PRESERVATION, ENCRYPTED BACKUPS & MIGRATIONS */}
+            {activeTab === 'PRESERVATION' && (
+              <div className="space-y-4">
+                {/* Schema & Migration Engine */}
+                <div className="studio-bento p-4 sm:p-5 rounded-2xl space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                        <GitBranch size={16} className="text-blue-600 dark:text-blue-400" />
+                        <span>Database Schema &amp; Sequential Migrations</span>
+                      </h4>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-num mt-0.5">
+                        Schema v{preservationData?.schemaState?.schemaVersion ?? CURRENT_SCHEMA_VERSION} · Migration v{preservationData?.schemaState?.migrationVersion ?? CURRENT_MIGRATION_VERSION} · Applied: {(preservationData?.schemaState?.appliedMigrations || []).length}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => loadPreservationOverview()}
+                        disabled={preservationLoading}
+                        className="studio-btn-ghost px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5"
+                      >
+                        <RefreshCw size={13} className={preservationLoading ? 'animate-spin' : ''} />
+                        <span>Refresh</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRunPendingMigrations}
+                        disabled={preservationLoading}
+                        className="studio-btn-primary px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                      >
+                        <Layers size={13} />
+                        <span>Run Pending Migrations</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {preservationData && (
+                    <div className="space-y-2 pt-2 border-t border-slate-200/60 dark:border-slate-800/60">
+                      {preservationData.migrationRegistry.map(mig => {
+                        const isApplied = preservationData.schemaState.appliedMigrations.includes(mig.migrationId);
+                        return (
+                          <div
+                            key={mig.migrationId}
+                            className="studio-inset p-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="font-bold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span className="font-mono text-blue-600 dark:text-blue-400 break-all">{mig.migrationId}</span>
+                                <span className="break-words">{mig.name}</span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 break-words">
+                                {mig.description} (v{mig.fromSchemaVersion} → v{mig.toSchemaVersion})
+                              </div>
+                            </div>
+                            <span
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase shrink-0 ${
+                                isApplied
+                                  ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                  : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                              }`}
+                            >
+                              {isApplied ? 'Applied' : 'Pending'}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Encrypted Backup & Confirmed Recovery Vault */}
+                <div className="studio-bento p-4 sm:p-5 rounded-2xl space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                        <Shield size={16} className="text-emerald-600 dark:text-emerald-400" />
+                        <span>Encrypted Cloud Backups (AES-256-GCM · SHA-256 Verified)</span>
+                      </h4>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Protected across updates; restorations auto-create a mandatory pre-restore checkpoint first.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={newBackupNote}
+                      onChange={e => setNewBackupNote(e.target.value)}
+                      placeholder="Checkpoint label (e.g., Pre-Term Update Snapshot)"
+                      className="studio-input flex-1 px-3 py-2 rounded-xl text-xs outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCreateVerifiedBackup}
+                      disabled={preservationLoading}
+                      className="studio-btn-primary px-4 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Save size={13} />
+                      <span>Create Verified Backup</span>
+                    </button>
+                  </div>
+
+                  <div className="space-y-2 max-h-[260px] overflow-y-auto custom-scrollbar pr-1">
+                    {(preservationData?.backups || []).length === 0 ? (
+                      <div className="studio-inset p-4 text-center text-xs text-slate-500 dark:text-slate-400 rounded-xl">
+                        No backup checkpoints recorded yet. Click "Create Verified Backup" to snapshot all protected collections.
+                      </div>
+                    ) : (
+                      (preservationData?.backups || []).map(bk => {
+                        const verifyStatus = backupVerifyMap[bk.backupId];
+                        return (
+                          <div key={bk.backupId} className="studio-inset p-3 rounded-xl space-y-2 text-xs">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-mono font-bold text-slate-900 dark:text-slate-100 break-all">{bk.backupId}</span>
+                                  <span className="px-2 py-0.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-[10px] font-bold">
+                                    {bk.reason}
+                                  </span>
+                                  <span
+                                    className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                                      bk.verified
+                                        ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                        : 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                    }`}
+                                  >
+                                    {bk.verified ? 'VERIFIED' : 'UNVERIFIED'}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num mt-0.5">
+                                  {new Date(bk.createdAt).toLocaleString()} · v{bk.appVersion} · {bk.chunkCount} chunk(s) · SHA256: {bk.checksumSha256.slice(0, 12)}…
+                                </div>
+                                {bk.note && (
+                                  <div className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">{bk.note}</div>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleVerifyBackup(bk.backupId)}
+                                  disabled={preservationLoading}
+                                  className="studio-btn-ghost px-2.5 py-1.5 rounded-xl font-semibold text-[11px]"
+                                >
+                                  Verify
+                                </button>
+                                {confirmRestoreBackupId === bk.backupId ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRestoreStoredBackup(bk.backupId)}
+                                      disabled={preservationLoading}
+                                      className="px-2.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px]"
+                                    >
+                                      Confirm Restore
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmRestoreBackupId(null)}
+                                      className="studio-btn-ghost px-2 py-1.5 rounded-xl text-[11px]"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRestoreBackupId(bk.backupId)}
+                                    disabled={preservationLoading}
+                                    className="px-2.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold text-[11px]"
+                                  >
+                                    Restore
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            {verifyStatus && !verifyStatus.valid && (
+                              <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                Verification error: {verifyStatus.errors.join('; ')}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Deep Integrity Audit & Safe Repairs */}
+                <div className="studio-bento p-4 sm:p-5 rounded-2xl space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                        <ShieldCheck size={16} className="text-blue-600 dark:text-blue-400" />
+                        <span>Deep Integrity Audit &amp; Safe Pre-Backed Repairs</span>
+                      </h4>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Status: <strong>{preservationData?.integrityReport?.status || 'NOT SCANNED'}</strong> · Repairs automatically create a backup checkpoint first.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDeepIntegrityScan}
+                      disabled={preservationLoading}
+                      className="studio-btn-primary px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Search size={13} />
+                      <span>Run Integrity Audit</span>
+                    </button>
+                  </div>
+
+                  {preservationData?.integrityReport && (
+                    <div className="space-y-2">
+                      {preservationData.integrityReport.issues.length === 0 ? (
+                        <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                          All checked collections and references passed deep integrity verification.
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 max-h-[180px] overflow-y-auto custom-scrollbar">
+                          {preservationData.integrityReport.issues.map(iss => (
+                            <div key={iss.id} className="p-2.5 rounded-xl bg-amber-50/80 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800 text-xs">
+                              <span className="font-bold">[{iss.severity}] {iss.category}:</span> {iss.message}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSafeIntegrityRepair('BACKFILL_SETTINGS')}
+                      disabled={preservationLoading}
+                      className="studio-btn-ghost px-3 py-2 rounded-xl text-xs font-semibold"
+                    >
+                      Backfill Missing Settings
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSafeIntegrityRepair('CLEAR_ORPHANED_TEACHERS')}
+                      disabled={preservationLoading}
+                      className="studio-btn-ghost px-3 py-2 rounded-xl text-xs font-semibold"
+                    >
+                      Clean Orphaned Refs
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSafeIntegrityRepair('CLEAN_STREAM_VIOLATIONS')}
+                      disabled={preservationLoading}
+                      className="studio-btn-ghost px-3 py-2 rounded-xl text-xs font-semibold"
+                    >
+                      Clean Stream Clashes
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSafeIntegrityRepair('CLEAR_MARKED_TEST_RECORDS')}
+                      disabled={preservationLoading}
+                      className="studio-btn-ghost px-3 py-2 rounded-xl text-xs font-semibold"
+                    >
+                      Purge Marked Test Data
+                    </button>
+                  </div>
+                </div>
+
+                {/* Recovery Logs */}
+                {(preservationData?.recoveryLogs || []).length > 0 && (
+                  <div className="studio-bento p-4 sm:p-5 rounded-2xl space-y-2.5">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                      Recent Backup, Migration &amp; Recovery Audit Trail
+                    </h4>
+                    <div className="space-y-1.5 max-h-[180px] overflow-y-auto custom-scrollbar text-xs">
+                      {preservationData!.recoveryLogs.slice(0, 20).map(log => (
+                        <div key={log.id} className="studio-inset p-2.5 rounded-xl flex items-start justify-between gap-2">
+                          <div>
+                            <span className="font-mono font-bold text-blue-600 dark:text-blue-400 mr-2">[{log.action}]</span>
+                            <span className="text-slate-800 dark:text-slate-200">{log.details}</span>
+                          </div>
+                          <span className="text-[10px] font-mono-num text-slate-400 shrink-0">
+                            {new Date(log.timestamp).toLocaleTimeString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* TAB 2: FACULTY & AUTH */}
             {activeTab === 'FACULTY' && (
               <div className="space-y-4">
                 {adminsList.length > 0 && (
-                  <div className="studio-bento p-5 rounded-2xl border-indigo-200/70 dark:border-indigo-800/60 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
+                  <div className="studio-bento p-4 sm:p-5 rounded-2xl border-indigo-200/70 dark:border-indigo-800/60 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Key size={14} className="text-indigo-600 dark:text-indigo-400" />
                         <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100 uppercase tracking-wider">
@@ -1876,7 +2997,7 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
                       className="studio-input w-full pl-9 pr-3 py-2 rounded-xl text-xs font-medium outline-none"
                     />
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <div className="studio-segmented inline-flex items-center p-1">
                       {(['ALL', 'PENDING', 'APPROVED'] as const).map(f => (
                         <button
@@ -2120,8 +3241,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
                 </div>
 
                 {/* Pending Email Verifications */}
-                <div className="studio-bento p-5 rounded-2xl space-y-3">
-                  <div className="flex items-center justify-between">
+                <div className="studio-bento p-4 sm:p-5 rounded-2xl space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">Pending Registration Verification Codes</h4>
                       <p className="text-xs text-slate-500 dark:text-slate-400">

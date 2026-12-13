@@ -102,23 +102,23 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
   const displaySchoolName = settings.schoolName || currentSchool.name;
 
   return (
-    <div className="min-h-screen bg-[#f4f6fb] dark:bg-[#050814] bg-studio-grid text-slate-900 dark:text-slate-100 font-sans p-4 md:p-8 transition-colors duration-200">
+    <div className="min-h-screen bg-[#f4f6fb] dark:bg-[#050814] bg-studio-grid text-slate-900 dark:text-slate-100 font-sans p-3 sm:p-4 md:p-8 transition-colors duration-200">
       {/* Top Navigation */}
-      <div className="max-w-7xl mx-auto mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md p-5 sm:p-6 rounded-2xl shadow-sm border border-slate-200/90 dark:border-slate-800">
-        <div className="flex items-center gap-4">
+      <div className="max-w-7xl mx-auto mb-5 sm:mb-6 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md p-4 sm:p-6 rounded-2xl shadow-sm border border-slate-200/90 dark:border-slate-800">
+        <div className="flex items-center gap-3 sm:gap-4 min-w-0">
           <button
             onClick={onBackToLogin}
-            className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white transition flex items-center justify-center cursor-pointer"
+            className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white transition flex items-center justify-center cursor-pointer shrink-0"
             title="Back to Staff Login"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
-          <div>
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-xs">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap">
+              <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
                 <School className="w-4 h-4" />
               </div>
-              <h1 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">{displaySchoolName}</h1>
+              <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white tracking-tight">{displaySchoolName}</h1>
               {!grid || meta.revisionId === 0 || meta.status === 'DRAFT' ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30">
                   <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
@@ -140,21 +140,21 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
         </div>
 
         {/* Class Selection Dropdown, QR Code & Top-Right Theme Toggle */}
-        <div className="flex items-center gap-2.5 sm:gap-3 flex-wrap justify-end">
+        <div className="flex items-center gap-2 sm:gap-3 flex-wrap w-full md:w-auto md:justify-end">
           <button
             onClick={() => setShowQRModal(true)}
-            className="flex items-center gap-1.5 px-3.5 py-2.5 bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-blue-500/15 dark:to-indigo-500/15 text-blue-700 dark:text-blue-300 hover:from-blue-100 hover:to-indigo-100 font-bold text-xs rounded-xl border border-blue-200 dark:border-blue-400/30 transition cursor-pointer whitespace-nowrap"
+            className="flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-blue-500/15 dark:to-indigo-500/15 text-blue-700 dark:text-blue-300 hover:from-blue-100 hover:to-indigo-100 font-bold text-xs rounded-xl border border-blue-200 dark:border-blue-400/30 transition cursor-pointer whitespace-nowrap shrink-0"
             title="Scan or Share Timetable QR Code"
           >
             <QrCode className="w-4 h-4" />
             <span className="hidden sm:inline">Share QR</span>
           </button>
           <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider hidden sm:inline">Select Class:</label>
-          <div className="relative">
+          <div className="relative flex-1 sm:flex-initial min-w-0">
             <select
               value={selectedClassId}
               onChange={(e) => setSelectedClassId(e.target.value)}
-              className="appearance-none bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-bold text-sm px-4 py-2.5 pr-10 rounded-xl border border-slate-200 dark:border-slate-700 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+              className="appearance-none w-full sm:w-auto max-w-full bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-bold text-sm px-3.5 sm:px-4 py-2.5 pr-9 sm:pr-10 rounded-xl border border-slate-200 dark:border-slate-700 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer truncate"
             >
               {classes.map((cls) => (
                 <option key={cls.id} value={cls.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
@@ -195,9 +195,9 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
             <table className="w-full border-collapse text-left">
               <thead>
                 <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
-                  <th className="p-3.5 sticky left-0 z-20 bg-slate-200 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700 w-24 text-center">Day</th>
+                  <th className="p-2 sm:p-3.5 sticky left-0 z-20 bg-slate-200 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700 w-16 sm:w-24 text-center">Day</th>
                   {gridColumns.map((col, i) => (
-                    <th key={i} className="p-3.5 border-r border-slate-200 dark:border-slate-700 min-w-[130px] text-center last:border-r-0">
+                    <th key={i} className="p-2 sm:p-3.5 border-r border-slate-200 dark:border-slate-700 min-w-[96px] sm:min-w-[130px] text-center last:border-r-0">
                       {col.type === 'PERIOD' ? (
                         <div>
                           <div className="text-xs font-black text-slate-800 dark:text-slate-100">{col.label}</div>
@@ -217,7 +217,7 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
                 {DAYS.map((day, d) => (
                   <tr key={day} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
-                    <td className="sticky left-0 z-10 p-3.5 font-black text-slate-700 dark:text-slate-200 bg-slate-100/90 dark:bg-slate-800/95 border-r border-slate-200 dark:border-slate-700 text-center uppercase tracking-wider">
+                    <td className="sticky left-0 z-10 p-2 sm:p-3.5 font-black text-slate-700 dark:text-slate-200 bg-slate-100/90 dark:bg-slate-800/95 border-r border-slate-200 dark:border-slate-700 text-center uppercase tracking-wider">
                       {day.substring(0, 3)}
                     </td>
                     {gridColumns.map((col, i) => {
@@ -273,8 +273,8 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
 
       {/* QR CODE MODAL */}
       {showQRModal && (
-        <div className="fixed inset-0 z-[100] bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl p-8 max-w-sm w-full text-center shadow-lg relative border border-slate-200 dark:border-slate-800">
+        <div className="fixed inset-0 z-[100] bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 sm:p-8 max-w-sm w-full text-center shadow-lg relative border border-slate-200 dark:border-slate-800 max-h-[90dvh] overflow-y-auto">
             <button
               onClick={() => setShowQRModal(false)}
               className="absolute top-4 right-4 p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"

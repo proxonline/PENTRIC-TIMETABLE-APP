@@ -122,6 +122,31 @@
         }
       },
       "required": ["deviceId", "timestamp"]
+    },
+    "EncryptedBackupPackage": {
+      "title": "EncryptedBackupPackage",
+      "description": "AES-256-GCM encrypted server-side backup chunks protected with SHA-256 verification",
+      "type": "object",
+      "properties": {
+        "backupId": { "type": "string" },
+        "chunkIndex": { "type": "number" },
+        "totalChunks": { "type": "number" },
+        "data": { "type": "string", "description": "Encrypted AES-256-GCM payload slice" }
+      },
+      "required": ["backupId", "chunkIndex", "totalChunks", "data"]
+    },
+    "SchemaState": {
+      "title": "SchemaState",
+      "description": "Tracks application version, database schema version, and sequential migration history",
+      "type": "object",
+      "properties": {
+        "appVersion": { "type": "string" },
+        "schemaVersion": { "type": "number" },
+        "migrationVersion": { "type": "number" },
+        "lastMigratedAt": { "type": "number" },
+        "appliedMigrations": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["appVersion", "schemaVersion", "migrationVersion"]
     }
   },
   "firestore": {
@@ -136,6 +161,10 @@
     "/ota_sync_diagnostics/{pingId}": {
       "schema": "SyncDiagnosticsPing",
       "description": "Diagnostic pings exchanged between devices to monitor cross-device connectivity."
+    },
+    "/ota_backups/{backupId}": {
+      "schema": "EncryptedBackupPackage",
+      "description": "Server-only AES-256-GCM encrypted backup store (deny all client access)."
     }
   }
 }

@@ -15,13 +15,13 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
     <div className="max-w-5xl mx-auto space-y-8 pb-20 animate-in fade-in duration-300">
       
       {/* Header Banner */}
-      <div className="relative overflow-hidden bg-gradient-to-br from-[#0b132b] via-[#132043] to-[#1a1c42] text-white p-7 md:p-10 rounded-3xl border border-white/10 shadow-xl">
+      <div className="relative overflow-hidden bg-gradient-to-br from-[#0b132b] via-[#132043] to-[#1a1c42] text-white p-5 sm:p-7 md:p-10 rounded-2xl sm:rounded-3xl border border-white/10 shadow-xl">
         <div className="pointer-events-none absolute -top-24 -right-16 w-72 h-72 rounded-full bg-blue-500/15 blur-3xl" />
-        <div className="space-y-4 relative z-10">
+        <div className="space-y-4 relative z-10 min-w-0">
           <div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-blue-300/90">
             Pentric Operational Reference · Built-in Manual
           </div>
-          <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight font-display">
+          <h1 className="text-2xl sm:text-3xl md:text-4xl font-extrabold tracking-tight font-display">
             User Guide & Documentation
           </h1>
           <p className="text-slate-300 text-sm md:text-base max-w-2xl leading-relaxed">
@@ -29,10 +29,10 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
           </p>
           
           {/* Tab Selector */}
-          <div className="inline-flex p-1 bg-white/10 backdrop-blur-md rounded-2xl border border-white/10 pt-1">
+          <div className="inline-flex flex-wrap gap-1 p-1 bg-white/10 backdrop-blur-md rounded-2xl border border-white/10 max-w-full">
             <button
               onClick={() => setActiveTab('ADMIN')}
-              className={`px-4 py-2 rounded-xl font-semibold text-xs transition cursor-pointer flex items-center gap-2 ${
+              className={`px-3.5 sm:px-4 py-2 rounded-xl font-semibold text-xs transition cursor-pointer flex items-center gap-2 ${
                 activeTab === 'ADMIN'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-300 hover:text-white'
@@ -42,7 +42,7 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
             </button>
             <button
               onClick={() => setActiveTab('TEACHER')}
-              className={`px-4 py-2 rounded-xl font-semibold text-xs transition cursor-pointer flex items-center gap-2 ${
+              className={`px-3.5 sm:px-4 py-2 rounded-xl font-semibold text-xs transition cursor-pointer flex items-center gap-2 ${
                 activeTab === 'TEACHER'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-300 hover:text-white'
@@ -59,7 +59,7 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
         <div className="space-y-6 animate-in fade-in duration-300">
           
           {/* Section 1 */}
-          <div className="studio-bento p-6 md:p-8 rounded-3xl space-y-4">
+          <div className="studio-bento p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-3xl space-y-4">
             <div className="flex items-center gap-3.5">
               <div className="w-9 h-9 rounded-xl bg-blue-600/10 dark:bg-blue-400/15 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold font-mono-num text-sm">01</div>
               <h2 className="text-lg md:text-xl font-bold text-slate-900 dark:text-white font-display">Administrative Dashboard & Overview</h2>
@@ -84,7 +84,7 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
           </div>
 
           {/* Section 2 */}
-          <div className="studio-bento p-6 md:p-8 rounded-3xl space-y-4">
+          <div className="studio-bento p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-3xl space-y-4">
             <div className="flex items-center gap-3.5">
               <div className="w-9 h-9 rounded-xl bg-blue-600/10 dark:bg-blue-400/15 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold font-mono-num text-sm">02</div>
               <h2 className="text-lg md:text-xl font-bold text-slate-900 dark:text-white font-display">School Structure & Curriculum Setup</h2>
@@ -118,7 +118,7 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
           </div>
 
           {/* Section 3 */}
-          <div className="studio-bento p-6 md:p-8 rounded-3xl space-y-4">
+          <div className="studio-bento p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-3xl space-y-4">
             <div className="flex items-center gap-3.5">
               <div className="w-9 h-9 rounded-xl bg-blue-600/10 dark:bg-blue-400/15 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold font-mono-num text-sm">03</div>
               <h2 className="text-lg md:text-xl font-bold text-slate-900 dark:text-white font-display">Timetable Generation & Clash Prevention</h2>
@@ -137,7 +137,7 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
           </div>
 
           {/* Section 4 */}
-          <div className="studio-bento p-6 md:p-8 rounded-3xl space-y-4">
+          <div className="studio-bento p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-3xl space-y-4">
             <div className="flex items-center gap-3.5">
               <div className="w-9 h-9 rounded-xl bg-blue-600/10 dark:bg-blue-400/15 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold font-mono-num text-sm">04</div>
               <h2 className="text-lg md:text-xl font-bold text-slate-900 dark:text-white font-display">Manual Studio & Exports</h2>
@@ -150,7 +150,7 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
           </div>
 
           {/* Section 5 */}
-          <div className="studio-bento p-6 md:p-8 rounded-3xl space-y-4 border-rose-200/70 dark:border-rose-500/20">
+          <div className="studio-bento p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-3xl space-y-4 border-rose-200/70 dark:border-rose-500/20">
             <div className="flex items-center gap-3.5">
               <div className="w-9 h-9 rounded-xl bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center font-bold font-mono-num text-sm">05</div>
               <h2 className="text-lg md:text-xl font-bold text-rose-900 dark:text-rose-200 font-display">Security & Operational Safeguards</h2>
@@ -173,7 +173,7 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
       {activeTab === 'TEACHER' && (
         <div className="space-y-6 animate-in fade-in duration-300">
           
-          <div className="studio-bento p-6 md:p-8 rounded-3xl space-y-3">
+          <div className="studio-bento p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-3xl space-y-3">
             <div className="flex items-center gap-3.5">
               <div className="w-9 h-9 rounded-xl bg-blue-600/10 dark:bg-blue-400/15 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold font-mono-num text-sm">01</div>
               <h2 className="text-lg md:text-xl font-bold text-slate-900 dark:text-white font-display">Account Registration & Email OTP Verification</h2>
@@ -185,7 +185,7 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
             </ul>
           </div>
 
-          <div className="studio-bento p-6 md:p-8 rounded-3xl space-y-3">
+          <div className="studio-bento p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-3xl space-y-3">
             <div className="flex items-center gap-3.5">
               <div className="w-9 h-9 rounded-xl bg-blue-600/10 dark:bg-blue-400/15 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold font-mono-num text-sm">02</div>
               <h2 className="text-lg md:text-xl font-bold text-slate-900 dark:text-white font-display">Faculty Profile & Workspace Themes</h2>
@@ -196,7 +196,7 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
             </ul>
           </div>
 
-          <div className="studio-bento p-6 md:p-8 rounded-3xl space-y-3">
+          <div className="studio-bento p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-3xl space-y-3">
             <div className="flex items-center gap-3.5">
               <div className="w-9 h-9 rounded-xl bg-blue-600/10 dark:bg-blue-400/15 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold font-mono-num text-sm">03</div>
               <h2 className="text-lg md:text-xl font-bold text-slate-900 dark:text-white font-display">Availability & Personal Timetable</h2>
@@ -207,7 +207,7 @@ export const UserGuide: React.FC<Props> = ({ role }) => {
             </ul>
           </div>
 
-          <div className="studio-bento p-6 md:p-8 rounded-3xl space-y-3">
+          <div className="studio-bento p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-3xl space-y-3">
             <div className="flex items-center gap-3.5">
               <div className="w-9 h-9 rounded-xl bg-blue-600/10 dark:bg-blue-400/15 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold font-mono-num text-sm">04</div>
               <h2 className="text-lg md:text-xl font-bold text-slate-900 dark:text-white font-display">Period Swaps & Staff Collaboration</h2>

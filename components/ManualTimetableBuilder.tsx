@@ -717,12 +717,12 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
         <div className="h-1 w-full rounded-t-2xl bg-gradient-to-r from-blue-600 via-indigo-600 to-cyan-500" />
         <div className="p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           {/* Left: Class Switcher + Completion Progress */}
-          <div className="flex flex-wrap items-center gap-4 min-w-0">
-            <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 p-1">
+          <div className="flex flex-wrap items-center gap-3 sm:gap-4 min-w-0">
+            <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 p-1 max-w-full">
               <button
                 type="button"
                 onClick={handlePrevClass}
-                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 transition cursor-pointer"
+                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 transition cursor-pointer shrink-0"
                 title="Previous class"
               >
                 <ChevronLeft size={16} />
@@ -730,7 +730,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
               <select
                 value={activeClassId}
                 onChange={e => onSelectClassId(e.target.value)}
-                className="bg-transparent px-3 py-1.5 text-sm font-extrabold text-slate-900 dark:text-white outline-none cursor-pointer min-w-[140px]"
+                className="bg-transparent px-2 sm:px-3 py-1.5 text-sm font-extrabold text-slate-900 dark:text-white outline-none cursor-pointer min-w-0 max-w-full"
               >
                 {classes.map(c => {
                   const prog = auditSummary.classProgress[c.id];
@@ -746,7 +746,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
               <button
                 type="button"
                 onClick={handleNextClass}
-                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 transition cursor-pointer"
+                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 transition cursor-pointer shrink-0"
                 title="Next class"
               >
                 <ChevronRight size={16} />
@@ -754,15 +754,15 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
             </div>
 
             {activeClassProgress && (
-              <div className="flex items-center gap-4 min-w-0">
-                <div className="min-w-[150px]">
+              <div className="flex flex-wrap items-center gap-3 sm:gap-4 min-w-0 w-full sm:w-auto">
+                <div className="min-w-[140px] flex-1 sm:flex-initial">
                   <div className="flex items-center justify-between text-[11px] font-bold mb-1">
                     <span className="text-slate-500 dark:text-slate-400">Class Progress</span>
                     <span className="font-mono-num text-slate-900 dark:text-white">
                       {activeClassProgress.placedLessons}/{activeClassProgress.requiredLessons}
                     </span>
                   </div>
-                  <div className="w-40 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                  <div className="w-full sm:w-40 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                     <div
                       className="h-full rounded-full bg-gradient-to-r from-blue-600 to-cyan-500 transition-all duration-300"
                       style={{ width: `${completionPct}%` }}
@@ -842,7 +842,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
               </button>
 
               {showResetMenu && (
-                <div className="absolute right-0 mt-2 w-60 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl p-1.5 z-50 space-y-1">
+                <div className="absolute left-0 sm:left-auto sm:right-0 mt-2 w-60 max-w-[calc(100vw-2.5rem)] rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl p-1.5 z-50 space-y-1">
                   <button
                     type="button"
                     onClick={handleClearCurrentClass}
@@ -1229,7 +1229,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
           )}
 
           {/* TIMETABLE GRID CARD */}
-          <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 sm:p-4 shadow-xs">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-3">
               <div>
                 <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
@@ -1666,13 +1666,13 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
                       onSelectClassId(item.classId);
                       setFocusedSlot({ day: item.day, period: item.period });
                     }}
-                    className={`w-full text-left px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-3 transition cursor-pointer ${
+                    className={`w-full text-left px-3 py-2 rounded-xl border text-xs flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 transition cursor-pointer ${
                       item.severity === 'CRITICAL'
                         ? 'bg-rose-50/75 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-100 hover:bg-rose-100/70'
                         : 'bg-amber-50/65 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-950 dark:text-amber-100 hover:bg-amber-100/60'
                     }`}
                   >
-                    <span className="truncate font-medium">{item.message}</span>
+                    <span className="truncate min-w-0 flex-1 font-medium">{item.message}</span>
                     <span className="text-[11px] font-bold font-mono-num shrink-0">
                       Open {item.className} →
                     </span>

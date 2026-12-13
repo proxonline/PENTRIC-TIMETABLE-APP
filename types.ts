@@ -334,6 +334,8 @@ export interface Teacher {
   rejectionReason?: string;
   registeredAt?: number;
   updatedAt?: number;
+  isTestRecord?: boolean;
+  isSyntheticTest?: boolean;
 }
 
 export type PersonalSlotClashKind =
@@ -466,3 +468,166 @@ export interface Conflict {
   period?: number;
   roomId?: string;
 }
+
+// --- APPLICATION UPDATE, VERSIONING & PERMANENT DATA PRESERVATION TYPES ---
+
+export type ReleaseChannel = 'Stable' | 'Beta' | 'Hotfix';
+
+export type ReleaseStatus =
+  | 'DRAFT'
+  | 'TESTING'
+  | 'STAGED'
+  | 'PUBLISHED'
+  | 'WITHDRAWN'
+  | 'ROLLED_BACK';
+
+export interface ReleaseCompatibilityInfo {
+  minClientVersion: string;
+  minSchemaVersion: number;
+  targetSchemaVersion: number;
+  targetMigrationVersion: number;
+  backwardCompatible: boolean;
+  upgradeNotes?: string;
+}
+
+export interface ReleaseRecord {
+  id: string;
+  version: string;
+  versionName: string;
+  buildNumber: number;
+  releaseDate: string | null;
+  releaseDateLabel?: string;
+  channel: ReleaseChannel;
+  status: ReleaseStatus;
+  description: string;
+  newFeatures: string[];
+  improvements: string[];
+  bugFixes: string[];
+  securityUpdates: string[];
+  performanceImprovements: string[];
+  knownIssues: string[];
+  whyNecessary: string;
+  whatChangedSummary: string;
+  whatRemainedUnchanged: string[];
+  userActionRequired: boolean;
+  userActionInstructions?: string;
+  existingDataAffected: boolean;
+  dataImpactNote: string;
+  compatibility: ReleaseCompatibilityInfo;
+  migrationIds: string[];
+  isHistoricalIncomplete?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  publishedAt?: number;
+  publishedBy?: string;
+  withdrawnAt?: number;
+  rollbackReason?: string;
+  preUpdateBackupId?: string;
+}
+
+export interface ReleaseAcknowledgement {
+  id: string;
+  releaseId: string;
+  version: string;
+  userId: string;
+  userRole: 'ADMIN' | 'TEACHER';
+  userName?: string;
+  acknowledgedAt: number;
+  action: 'DISMISSED' | 'EXPLORED';
+}
+
+export interface SchemaState {
+  appVersion: string;
+  schemaVersion: number;
+  migrationVersion: number;
+  lastMigratedAt: number;
+  lastUpdatedBy: string;
+  lastBackupId?: string;
+  lastIntegrityCheckAt?: number;
+  appliedMigrations: string[];
+}
+
+export interface MigrationHistoryEntry {
+  id: string;
+  migrationId: string;
+  version: number;
+  name: string;
+  description: string;
+  status: 'APPLIED' | 'SKIPPED_DUPLICATE' | 'FAILED' | 'ROLLED_BACK';
+  startedAt: number;
+  completedAt: number;
+  preBackupId?: string;
+  affectedCollections: string[];
+  recordsExamined: number;
+  recordsMigrated: number;
+  error?: string;
+}
+
+export interface BackupMetadata {
+  backupId: string;
+  createdAt: number;
+  createdBy: string;
+  reason: 'PRE_UPDATE' | 'PRE_MIGRATION' | 'PRE_RESTORE' | 'MANUAL' | 'SAFETY_CHECKPOINT';
+  appVersion: string;
+  schemaVersion: number;
+  migrationVersion: number;
+  checksumSha256: string;
+  verified: boolean;
+  verifiedAt?: number;
+  totalBytes: number;
+  chunkCount: number;
+  encrypted: boolean;
+  collections: Record<string, number>;
+  includesVault: boolean;
+  releaseId?: string;
+  note?: string;
+}
+
+export interface RecoveryLogEntry {
+  id: string;
+  timestamp: number;
+  actor: string;
+  action: 'CREATE_BACKUP' | 'VERIFY_BACKUP' | 'RESTORE_BACKUP' | 'MIGRATE' | 'ROLLBACK_MIGRATION' | 'REPAIR_INTEGRITY' | 'PUBLISH_RELEASE' | 'WITHDRAW_RELEASE';
+  backupId?: string;
+  preActionBackupId?: string;
+  releaseId?: string;
+  targetVersion?: string;
+  status: 'SUCCESS' | 'FAILED';
+  details: string;
+}
+
+export interface IntegrityIssue {
+  id: string;
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+  category: 'SCHEMA' | 'MISSING_RECORDS' | 'BROKEN_REFERENCE' | 'DUPLICATE' | 'STREAM_MISMATCH' | 'MIGRATION' | 'SYNC' | 'TIMETABLE' | 'FACULTY';
+  collection: string;
+  message: string;
+  affectedCount: number;
+  affectedIds?: string[];
+  recoverable: boolean;
+  recommendedAction: string;
+}
+
+export interface IntegrityReport {
+  id: string;
+  checkedAt: number;
+  checkedBy: string;
+  status: 'HEALTHY' | 'ATTENTION' | 'CRITICAL';
+  appVersion: string;
+  schemaVersion: number;
+  migrationVersion: number;
+  lastBackupAt?: number;
+  lastBackupVerified?: boolean;
+  recordCounts: Record<string, number>;
+  timetableIntegrity: {
+    hasPublished: boolean;
+    revisionId: number;
+    hasDraft: boolean;
+    historyCount: number;
+    scheduledSlots: number;
+    clashCount: number;
+  };
+  issues: IntegrityIssue[];
+  recentSyncErrorCount: number;
+}
+
