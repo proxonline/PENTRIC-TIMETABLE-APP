@@ -108,7 +108,7 @@ export interface ConflictAnalyticsSummary {
 }
 
 function resolveClassName(classId: string, classes: Class[]): string {
-  return classes.find(c => c.id === classId)?.name || classId;
+  return classes.find(c => c.id === classId)?.name || ALL_CLASSES.find(c => c.id === classId)?.name || classId;
 }
 
 function resolveTeacherName(teacherId: string, teachers: Teacher[]): string {
@@ -116,7 +116,7 @@ function resolveTeacherName(teacherId: string, teachers: Teacher[]): string {
 }
 
 function resolveSubjectName(subjectId: string, subjects: Subject[]): string {
-  return subjects.find(s => s.id === subjectId)?.name || subjectId;
+  return subjects.find(s => s.id === subjectId)?.name || ALL_SUBJECTS.find(s => s.id === subjectId)?.name || subjectId;
 }
 
 export function buildConflictAnalyticsData(

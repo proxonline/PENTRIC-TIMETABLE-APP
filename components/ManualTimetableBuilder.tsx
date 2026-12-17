@@ -146,7 +146,7 @@ function getSubjectAccent(subjectId: string, code?: string) {
   );
 }
 
-export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
+export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = React.memo(({
   initialGrid,
   classes,
   subjects,
@@ -161,6 +161,24 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
   periodsPerDay = TIMETABLE_CONFIG.PERIODS_PER_DAY,
   settings
 }) => {
+  const subjectById = useMemo(() => {
+    const m = new Map<string, Subject>();
+    for (const s of subjects) m.set(s.id, s);
+    return m;
+  }, [subjects]);
+
+  const teacherById = useMemo(() => {
+    const m = new Map<string, Teacher>();
+    for (const t of teachers) m.set(t.id, t);
+    return m;
+  }, [teachers]);
+
+  const roomById = useMemo(() => {
+    const m = new Map<string, Room>();
+    for (const r of rooms) m.set(r.id, r);
+    return m;
+  }, [rooms]);
+
   const bellSchedule = useMemo(() => buildBellSchedule(settings || storage.getSettings()), [settings]);
   const gridColumns = useMemo(
     () =>
@@ -194,6 +212,25 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
   const [showRoomOption, setShowRoomOption] = useState<boolean>(false);
 
   const [hoveredSlot, setHoveredSlot] = useState<{ day: number; period: number } | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
+  const scheduleHoverSlot = useCallback((next: { day: number; period: number } | null) => {
+    if (hoverRafRef.current !== null) {
+      cancelAnimationFrame(hoverRafRef.current);
+    }
+    hoverRafRef.current = requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      setHoveredSlot(prev => {
+        if (prev === null && next === null) return prev;
+        if (prev && next && prev.day === next.day && prev.period === next.period) return prev;
+        return next;
+      });
+    });
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current !== null) cancelAnimationFrame(hoverRafRef.current);
+    };
+  }, []);
   const [focusedSlot, setFocusedSlot] = useState<{ day: number; period: number }>({ day: 0, period: 0 });
   const [blockedAlert, setBlockedAlert] = useState<{
     day: number;
@@ -487,9 +524,15 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
     const previewPlace = !evalCell || !evalCell.subjectId;
 
     const subId = previewPlace ? selectedSubjectId : evalCell.subjectId;
-    const tId = previewPlace ? selectedTeacherId : evalCell.teacherId || 'SYSTEM';
-    const rId = previewPlace ? selectedRoomId : evalCell.roomId || '';
-    const dbl = previewPlace ? isDoublePeriod : Boolean(evalCell.isDouble);
+    const tId = previewPlace
+      ? (selectedSubjectId === 'FREE' ? 'SYSTEM' : selectedTeacherId)
+      : (evalCell.teacherId || 'SYSTEM');
+    const rId = previewPlace
+      ? (selectedSubjectId === 'FREE' ? '' : selectedRoomId)
+      : (evalCell.roomId || '');
+    const dbl = previewPlace
+      ? (selectedSubjectId === 'FREE' ? false : isDoublePeriod)
+      : Boolean(evalCell.isDouble);
 
     if (!subId) return null;
 
@@ -526,42 +569,6 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
     rooms,
     periodsPerDay
   ]);
-
-  const getCellHoverPreview = useCallback(
-    (d: number, p: number): PlacementEvaluationResult | null => {
-      if (!activeClassId || !selectedSubjectId) return null;
-      if (hoveredSlot?.day !== d || hoveredSlot?.period !== p) return null;
-      return evaluateManualPlacement({
-        grid: workingGrid,
-        classId: activeClassId,
-        day: d,
-        period: p,
-        subjectId: selectedSubjectId,
-        teacherId: selectedSubjectId === 'FREE' ? 'SYSTEM' : selectedTeacherId,
-        roomId: selectedSubjectId === 'FREE' ? '' : selectedRoomId,
-        isDouble: selectedSubjectId === 'FREE' ? false : isDoublePeriod,
-        classes,
-        teachers,
-        subjects,
-        rooms,
-        periodsPerDay
-      });
-    },
-    [
-      activeClassId,
-      selectedSubjectId,
-      hoveredSlot,
-      workingGrid,
-      selectedTeacherId,
-      selectedRoomId,
-      isDoublePeriod,
-      classes,
-      teachers,
-      subjects,
-      rooms,
-      periodsPerDay
-    ]
-  );
 
   const handleCellClick = (d: number, p: number) => {
     const existing = workingGrid?.[activeClassId]?.[d]?.[p] || null;
@@ -668,7 +675,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
       });
   }, [activeClassProgress, showAllSchoolSubjects, subjects, activeClass, subjectSearch]);
 
-  const resolveSubject = (id: string) => subjects.find(s => s.id === id);
+  const resolveSubject = useCallback((id: string) => subjectById.get(id), [subjectById]);
 
   const selectedSubjectObj = selectedSubjectId && selectedSubjectId !== 'FREE' ? resolveSubject(selectedSubjectId) : undefined;
   const completionPct = activeClassProgress
@@ -1320,14 +1327,20 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
                         const cell = workingGrid?.[activeClassId]?.[d]?.[p] || null;
                         const isWorship = cell?.subjectId === 'WORSHIP';
                         const isFree = cell?.subjectId === 'FREE';
-                        const subObj = cell && !isWorship && !isFree ? resolveSubject(cell.subjectId) : undefined;
+                        const subObj = cell && !isWorship && !isFree ? subjectById.get(cell.subjectId) : undefined;
                         const teacherObj =
                           cell && cell.teacherId && cell.teacherId !== 'SYSTEM'
-                            ? teachers.find(t => t.id === cell.teacherId)
+                            ? teacherById.get(cell.teacherId)
                             : undefined;
-                        const roomObj = cell?.roomId ? rooms.find(r => r.id === cell.roomId) : undefined;
+                        const roomObj = cell?.roomId ? roomById.get(cell.roomId) : undefined;
                         const existingSeverity = cellIssueMap.get(`${d}_${p}`);
-                        const previewEval = !cell || !cell.subjectId ? getCellHoverPreview(d, p) : null;
+                        const previewEval =
+                          (!cell || !cell.subjectId) &&
+                          selectedSubjectId &&
+                          hoveredSlot?.day === d &&
+                          hoveredSlot?.period === p
+                            ? liveEvaluation
+                            : null;
                         const isFocused = focusedSlot.day === d && focusedSlot.period === p;
 
                         const accent = subObj
@@ -1356,14 +1369,12 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
                         return (
                           <td
                             key={`${d}_${p}`}
-                            onMouseEnter={() => setHoveredSlot({ day: d, period: p })}
-                            onMouseLeave={() =>
-                              setHoveredSlot(prev => (prev?.day === d && prev?.period === p ? null : prev))
-                            }
+                            onMouseEnter={() => scheduleHoverSlot({ day: d, period: p })}
+                            onMouseLeave={() => scheduleHoverSlot(null)}
                             onDragOver={e => {
                               e.preventDefault();
                               if (hoveredSlot?.day !== d || hoveredSlot?.period !== p) {
-                                setHoveredSlot({ day: d, period: p });
+                                scheduleHoverSlot({ day: d, period: p });
                               }
                             }}
                             onDrop={e => {
@@ -1685,4 +1696,4 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = ({
       </div>
     </div>
   );
-};
+});

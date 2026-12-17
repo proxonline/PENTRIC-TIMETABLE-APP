@@ -1,5 +1,4 @@
-import { clientDb } from '../services/firebaseAdmin';
-import { doc, getDoc } from 'firebase/firestore';
+import { adminDb } from '../services/firebaseAdmin';
 
 async function runTeacherAuthE2ETest() {
   console.log('=====================================================');
@@ -27,10 +26,12 @@ async function runTeacherAuthE2ETest() {
 
   // Read code from pending verifications in Firestore
   let code = '';
-  const snap = await getDoc(doc(clientDb, 'ota_app_store', 'ota_pending_verifications_v1'));
-  if (snap.exists() && Array.isArray(snap.data()?.payload)) {
-    const match = snap.data().payload.find((item: any) => item && item.email === testEmail);
-    if (match) code = match.code;
+  if (adminDb) {
+    const docSnap = await adminDb.collection('ota_app_store').doc('ota_pending_verifications_v1').get();
+    if (docSnap.exists && Array.isArray(docSnap.data()?.payload)) {
+      const match = docSnap.data().payload.find((item: any) => item && item.email === testEmail);
+      if (match) code = match.code;
+    }
   }
 
   if (!code) throw new Error('Could not locate generated verification code in Firestore for test');
@@ -59,9 +60,9 @@ async function runTeacherAuthE2ETest() {
 
   // 3. Verify teacher appears in Firestore ota_teachers_v3 with NO plain password
   console.log('3. Verifying Firestore shared record');
-  const teachersSnap = await getDoc(doc(clientDb, 'ota_app_store', 'ota_teachers_v3'));
-  if (!teachersSnap.exists()) throw new Error('Firestore ota_teachers_v3 document does not exist!');
-  const remoteTeachers = teachersSnap.data().payload;
+  const teachersDoc = adminDb ? await adminDb.collection('ota_app_store').doc('ota_teachers_v3').get() : null;
+  if (!teachersDoc || !teachersDoc.exists) throw new Error('Firestore ota_teachers_v3 document does not exist!');
+  const remoteTeachers = teachersDoc.data()?.payload || [];
   const matchInCloud = remoteTeachers.find((t: any) => t && t.id === teacherId);
   if (!matchInCloud) throw new Error('Newly registered teacher was NOT found in Firestore ota_teachers_v3!');
   if (matchInCloud.password) throw new Error('SECURITY VIOLATION: Password hash or plaintext leaked into shared Firestore document!');

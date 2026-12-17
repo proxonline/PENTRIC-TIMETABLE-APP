@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { AppSettings, Teacher, Room, Subject, TimetableGrid as TGridType } from '../types';
 import { DAYS, ALL_SUBJECTS } from '../constants';
 import { storage } from '../services/storage';
@@ -78,7 +78,7 @@ function getSubjectStyle(subjectId: string, subjectCode?: string, isDark?: boole
     : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100/80';
 }
 
-export const TimetableGrid: React.FC<Props> = ({
+export const TimetableGrid: React.FC<Props> = React.memo(({
   timetable,
   classId,
   onCellClick,
@@ -89,19 +89,45 @@ export const TimetableGrid: React.FC<Props> = ({
   settings: propsSettings,
   themeVariant = 'light',
 }) => {
-  const teachers = propsTeachers || storage.getTeachers();
-  const rooms = propsRooms || storage.getRooms();
-  const configuredSubjects = propsSubjects || storage.getSubjects();
-  const effectiveSettings = propsSettings || storage.getSettings();
-  const bellSchedule = buildBellSchedule(effectiveSettings);
-  const gridColumns = bellSchedule.columns.map(col => ({
-    ...col,
-    sub: col.label.includes('SHORT')
-      ? `${bellSchedule.shortBreak.duration} MIN`
-      : col.label.includes('LUNCH')
-        ? `${bellSchedule.lunchBreak.duration} MIN`
-        : '',
-  }));
+  const teachers = useMemo(() => propsTeachers || storage.getTeachers(), [propsTeachers]);
+  const rooms = useMemo(() => propsRooms || storage.getRooms(), [propsRooms]);
+  const configuredSubjects = useMemo(() => propsSubjects || storage.getSubjects(), [propsSubjects]);
+  const effectiveSettings = useMemo(() => propsSettings || storage.getSettings(), [propsSettings]);
+
+  const { gridColumns } = useMemo(() => {
+    const bellSchedule = buildBellSchedule(effectiveSettings);
+    const cols = bellSchedule.columns.map(col => ({
+      ...col,
+      sub: col.label.includes('SHORT')
+        ? `${bellSchedule.shortBreak.duration} MIN`
+        : col.label.includes('LUNCH')
+          ? `${bellSchedule.lunchBreak.duration} MIN`
+          : '',
+    }));
+    return { gridColumns: cols };
+  }, [effectiveSettings]);
+
+  const subjectMap = useMemo(() => {
+    const m = new Map<string, Subject>();
+    for (const s of ALL_SUBJECTS) m.set(s.id, s);
+    for (const s of configuredSubjects) m.set(s.id, s);
+    return m;
+  }, [configuredSubjects]);
+
+  const teacherLastNameMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const t of teachers) {
+      m.set(t.id, t.name.split(' ').pop() || 'Staff');
+    }
+    return m;
+  }, [teachers]);
+
+  const roomMap = useMemo(() => {
+    const m = new Map<string, Room>();
+    for (const r of rooms) m.set(r.id, r);
+    return m;
+  }, [rooms]);
+
   const classData = timetable ? timetable[classId] : null;
 
   const isDark = themeVariant !== 'light';
@@ -133,26 +159,20 @@ export const TimetableGrid: React.FC<Props> = ({
     );
   }
 
-  const resolveSubject = (id: string) => {
-    return configuredSubjects.find(sub => sub.id === id) || ALL_SUBJECTS.find(sub => sub.id === id);
-  };
+  const resolveSubject = (id: string) => subjectMap.get(id);
 
   const getSubjectName = (id: string) => {
     if (id === 'FREE') return 'FREE';
     if (id === 'WORSHIP') return 'Worship';
     if (id.includes('(') && id.includes(')')) return id;
-    const s = resolveSubject(id);
+    const s = subjectMap.get(id);
     return s ? s.name : id;
   };
 
   const getTeacherNames = (cell: any) => {
     if (cell.teacherId === 'SYSTEM') return '';
     const ids = cell.teacherIds && cell.teacherIds.length > 0 ? cell.teacherIds : [cell.teacherId];
-    const names = ids.map((id: string) => {
-      const t = teachers.find(t => t.id === id);
-      return t ? t.name.split(' ').pop() : 'Staff';
-    });
-    return names.join(' / ');
+    return ids.map((id: string) => teacherLastNameMap.get(id) || 'Staff').join(' / ');
   };
 
   if (!classData) return (
@@ -268,7 +288,7 @@ export const TimetableGrid: React.FC<Props> = ({
                       : hasInterclash
                         ? 'INTERCLASH'
                         : 'EXTRA CLASH';
-                  const roomObj = cell?.roomId ? rooms.find(r => r.id === cell.roomId) : null;
+                  const roomObj = cell?.roomId ? roomMap.get(cell.roomId) : null;
                   const roomLabel = roomObj ? roomObj.name : cell?.roomId;
                   const styleClass = isWorship
                     ? isDark
@@ -389,5 +409,5 @@ export const TimetableGrid: React.FC<Props> = ({
       </div>
     </div>
   );
-};
+});
 

@@ -1,8 +1,8 @@
 
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { storage } from '../services/storage';
 import { generateTimetable, detectGridConflicts } from '../services/generator';
-import { getEligibleSubjectsForClass, isSubjectEligibleForClass, getSubjectStream, getClassStream } from '../services/curriculum_eligibility';
+import { getEligibleSubjectsForClass, isSubjectEligibleForClass, getSubjectStream, getClassStream, getSubjectTargetClasses, computeClassesWeeklyLoadSummary, formatSubjectScopeLabel } from '../services/curriculum_eligibility';
 import { checkTeacherBusyAtSlot, findTimetableClashes, validateAutomatedSwap } from '../services/clashDetection';
 import { evaluateManualPlacement } from '../services/manualPlacement';
 import { ALL_CLASSES, ALL_SUBJECTS, DAYS, TIMETABLE_CONFIG } from '../constants';
@@ -279,8 +279,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
     const allAbsences = storage.getAbsences();
     const abs = allAbsences.find(a => a.id === absenceId);
     if (abs) {
-      abs.status = 'APPROVED';
-      storage.saveAbsence(abs);
+      const updatedAbs = { ...abs, status: 'APPROVED' as const };
+      storage.saveAbsence(updatedAbs);
       
       // Dispatch outcome notification to teacher mailbox
       storage.addNotification({
@@ -307,8 +307,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
     const allAbsences = storage.getAbsences();
     const abs = allAbsences.find(a => a.id === absenceId);
     if (abs) {
-      abs.status = 'REJECTED';
-      storage.saveAbsence(abs);
+      const updatedAbs = { ...abs, status: 'REJECTED' as const };
+      storage.saveAbsence(updatedAbs);
 
       // Dispatch outcome notification to teacher mailbox
       storage.addNotification({
@@ -338,10 +338,23 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       const previousTeacherId = slot.teacherId;
       const subTeacher = teachers.find(t => t.id === subTeacherId);
 
-      slot.teacherId = subTeacherId;
-      slot.isManual = true;
+      const nextGrid: GridType = {
+        ...currentGrid,
+        [classId]: {
+          ...currentGrid[classId],
+          [day]: {
+            ...currentGrid[classId][day],
+            [period]: {
+              ...slot,
+              teacherId: subTeacherId,
+              isManual: true
+            }
+          }
+        }
+      };
+
       try {
-        await storage.saveTimetable(currentGrid);
+        await storage.saveTimetable(nextGrid);
       } catch (err: any) {
         showToast('Failed to persist substitution to server: ' + (err?.message || 'Error'), 'ALERT');
         return;
@@ -548,11 +561,21 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   const runLightningAIAnalysis = async (levelToAnalyze: AcademicLevel = curriculumLevelTab) => {
     setIsAiAnalyzingTier(true);
     try {
-      const levelSubjects = subjects.filter(s => (s.level || (s.category === 'JSS' || s.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === levelToAnalyze);
-      const levelClasses = classes.filter(c => (c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === levelToAnalyze);
+      const levelClassesAll = classes.filter(c => (c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === levelToAnalyze);
+      const scopedClasses = levelToAnalyze === 'SENIOR' && curriculumSeniorStreamTab !== 'ALL'
+        ? levelClassesAll.filter(c => getClassStream(c) === curriculumSeniorStreamTab)
+        : levelClassesAll;
+      const levelSubjects = subjects.filter(s => {
+        const subLevel: AcademicLevel = s.level || (s.category === 'JSS' || s.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR');
+        if (subLevel !== levelToAnalyze) return false;
+        if (scopedClasses.length > 0) {
+          return scopedClasses.some(c => isSubjectEligibleForClass(s, c));
+        }
+        return true;
+      });
       const totalSlots = TIMETABLE_CONFIG.INSTRUCTIONAL_SLOTS;
       
-      const result = await analyzeTimetableLightningFast(levelToAnalyze, levelSubjects, levelClasses, teachers, totalSlots);
+      const result = await analyzeTimetableLightningFast(levelToAnalyze, levelSubjects, scopedClasses, teachers, totalSlots);
       setAiAnalysisResult(result);
       setShowAiAnalysisModal(true);
       showToast('⚡ AI Analysis Complete in lightning speed', 'SUCCESS');
@@ -572,20 +595,25 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
     try {
       const adjustments = suggestion.autoFixPayload.subjectAdjustments;
       const allSubjects = storage.getSubjects();
-      
+      const updatedSubjects: Subject[] = [];
+
       adjustments.forEach(adj => {
         const sub = allSubjects.find(s => s.id === adj.subjectId);
         if (sub) {
-          storage.saveSubject({
+          updatedSubjects.push({
             ...sub,
             defaultPeriodCount: adj.newPeriodCount,
             periodsPerWeek: adj.newPeriodCount
           });
         }
       });
+
+      if (updatedSubjects.length > 0) {
+        await storage.saveSubjects(updatedSubjects);
+      }
       
       loadData();
-      showToast(`⚡ AI Fix Applied! Rebalanced ${adjustments.length} subjects to fit timetable spaces perfectly.`, 'SUCCESS');
+      showToast(`⚡ AI Fix Applied! Rebalanced ${updatedSubjects.length} subjects to fit timetable spaces perfectly.`, 'SUCCESS');
       setShowAiAnalysisModal(false);
     } catch (e) {
       showToast('Failed to apply AI fix', 'ALERT');
@@ -846,10 +874,15 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
     }
   };
 
-  const showToast = (message: string, type: 'INFO'|'ALERT'|'SUCCESS') => {
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showToast = useCallback((message: string, type: 'INFO'|'ALERT'|'SUCCESS') => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       setToast({ message, type });
-      setTimeout(() => setToast(null), 3000);
-  };
+      toastTimerRef.current = setTimeout(() => {
+        toastTimerRef.current = null;
+        setToast(null);
+      }, 3000);
+  }, []);
 
   const runAIAudit = async () => {
     if (!grid) {
@@ -1005,12 +1038,28 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
   const openEditModal = (type: 'TEACHER'|'CLASS'|'SUBJECT'|'ADMIN', item: any) => {
       setModalType(type);
+      if (type === 'SUBJECT') {
+          const hasSpecificClasses = Array.isArray(item?.eligibleClassIds) && item.eligibleClassIds.length > 0;
+          setEntityForm({
+              ...item,
+              isCore: item?.isCore === false || item?.isCore === 'false' ? 'false' : 'true',
+              eligibleClassIds: hasSpecificClasses ? [...item.eligibleClassIds] : undefined,
+              targetScopeMode: hasSpecificClasses ? 'SPECIFIC' : 'ALL'
+          });
+          return;
+      }
       setEntityForm({...item}); // Spread to avoid mutation
   };
 
   const handleEntitySave = () => {
+      const trimmedName = (entityForm.name || '').trim();
+      if (!trimmedName) {
+          showToast('Please enter a name before saving.', 'ALERT');
+          return;
+      }
+
       // Logic to preserve ID if editing, or create new if adding
-      const id = entityForm.id || (entityForm.name || 'new').toLowerCase().replace(/\s/g, '_') + '_' + Date.now();
+      const id = entityForm.id || trimmedName.toLowerCase().replace(/\s+/g, '_') + '_' + Date.now();
       
       if (modalType === 'TEACHER') {
           // Preserve existing data if editing, otherwise defaults
@@ -1025,7 +1074,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
           const teacherData: Teacher = {
               ...(existing || {
                   id, 
-                  username: entityForm.username || (entityForm.name || 'teacher').toLowerCase().replace(/\s/g, ''),
+                  username: entityForm.username || trimmedName.toLowerCase().replace(/\s+/g, ''),
                   password: cleanPassword || 'password',
                   recoveryCode: '123456',
                   isCompleted: false,
@@ -1039,8 +1088,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                     return acc;
                   }, {} as any) as Record<number, Record<number, Availability>>
               }),
-              name: entityForm.name,
-              username: entityForm.username || existing?.username || (entityForm.name || 'teacher').toLowerCase().replace(/\s/g, ''),
+              name: trimmedName,
+              username: entityForm.username || existing?.username || trimmedName.toLowerCase().replace(/\s+/g, ''),
               maxPeriodsPerWeek,
               ...(cleanPassword ? { password: cleanPassword } : {}),
           };
@@ -1048,10 +1097,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       }
       else if (modalType === 'CLASS') {
           const level: AcademicLevel = entityForm.level || (entityForm.category === 'JSS' || entityForm.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR');
-          const stream = entityForm.stream || (level === 'SENIOR' ? getClassStream(entityForm) : 'GENERAL');
+          const stream = level === 'SENIOR' ? (entityForm.stream || getClassStream({ ...entityForm, name: trimmedName })) : 'GENERAL';
           storage.saveClass({ 
               id, 
-              name: entityForm.name, 
+              name: trimmedName, 
               category: level,
               level,
               stream,
@@ -1062,32 +1111,48 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       }
       else if (modalType === 'SUBJECT') {
           const level: AcademicLevel = entityForm.level || (entityForm.category === 'JSS' || entityForm.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR');
-          const stream = entityForm.stream || (level === 'SENIOR' ? getSubjectStream(entityForm) : 'ALL');
-          const defaultPeriodCount = Math.max(1, parseInt(entityForm.defaultPeriodCount) || parseInt(entityForm.periodsPerWeek) || 4);
-          const maxPerDay = Math.max(1, parseInt(entityForm.maxPerDay) || (defaultPeriodCount >= 5 && (entityForm.isCore === 'true' || entityForm.isCore === true) ? 2 : 1));
-          
+          const stream = level === 'JUNIOR'
+            ? 'ALL'
+            : ((entityForm.stream as 'SCIENCE' | 'BC' | 'ALL') || getSubjectStream({ ...entityForm, name: trimmedName }));
+          const defaultPeriodCount = Math.max(1, parseInt(entityForm.defaultPeriodCount, 10) || parseInt(entityForm.periodsPerWeek, 10) || 4);
+          const maxPerDay = Math.max(1, parseInt(entityForm.maxPerDay, 10) || (defaultPeriodCount >= 5 && (entityForm.isCore === 'true' || entityForm.isCore === true) ? 2 : 1));
+          const isSpecificMode = entityForm.targetScopeMode === 'SPECIFIC';
+          const levelClassIds = new Set(
+            classes
+              .filter(c => (c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === level)
+              .map(c => c.id)
+          );
+          const scopedClassIds = isSpecificMode && Array.isArray(entityForm.eligibleClassIds)
+            ? entityForm.eligibleClassIds.filter((cid: string) => levelClassIds.has(cid))
+            : undefined;
+
+          if (isSpecificMode && (!scopedClassIds || scopedClassIds.length === 0)) {
+              showToast('Please select at least one target class, or choose All matching classes.', 'ALERT');
+              return;
+          }
+
           storage.saveSubject({ 
               id, 
-              name: entityForm.name, 
-              code: entityForm.code || (entityForm.name ? entityForm.name.substring(0, 4).toUpperCase() : 'SUBJ'),
+              name: trimmedName, 
+              code: (entityForm.code || trimmedName.substring(0, 4)).trim().toUpperCase(),
               category: level, 
               level,
               stream,
-              eligibleClassIds: entityForm.eligibleClassIds,
+              eligibleClassIds: scopedClassIds && scopedClassIds.length > 0 ? scopedClassIds : undefined,
               isCore: entityForm.isCore === 'true' || entityForm.isCore === true,
               defaultPeriodCount,
               periodsPerWeek: defaultPeriodCount,
               maxPerDay,
-              preferredTeacherId: entityForm.preferredTeacherId,
+              preferredTeacherId: entityForm.preferredTeacherId || undefined,
               color: entityForm.color
           });
       }
       else if (modalType === 'ADMIN') {
           const adminData: AdminUser = {
              id,
-             username: entityForm.username || (entityForm.name || 'admin').toLowerCase().replace(/\s/g, ''),
+             username: entityForm.username || trimmedName.toLowerCase().replace(/\s+/g, ''),
              password: entityForm.password || 'admin123',
-             name: entityForm.name,
+             name: trimmedName,
              tier: entityForm.tier || 'SUPPORT_ADMIN',
              department: entityForm.department
           };
@@ -1210,16 +1275,16 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
     showToast('Unpublished draft discarded. Now displaying active published schedule.', 'INFO');
   };
 
-  const handleSaveManualDraft = (manualGrid: GridType) => {
+  const handleSaveManualDraft = useCallback((manualGrid: GridType) => {
     storage.saveDraftTimetable(manualGrid);
     setDraftGrid(manualGrid);
     setHasDraft(true);
     setActiveScheduleTab('DRAFT');
     loadData();
     showToast('Manual timetable draft saved! Click Publish when ready for faculty & students.', 'SUCCESS');
-  };
+  }, [showToast]);
 
-  const handlePublishManualGrid = async (manualGrid: GridType) => {
+  const handlePublishManualGrid = useCallback(async (manualGrid: GridType) => {
     const clashReport = findTimetableClashes(manualGrid, classes, teachers, subjects);
     if (clashReport.hasClashes) {
       showToast(`Cannot publish: ${clashReport.summaryMessages[0]}`, 'ALERT');
@@ -1261,7 +1326,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
     } finally {
       setIsPublishing(false);
     }
-  };
+  }, [classes, teachers, subjects, grid, draftGrid, activeScheduleTab, hasDraft, currentUser?.name, showToast]);
 
   const handleCellClick = (d: number, p: number) => {
       if (!selectedClassId || currentUser?.tier === 'SUPPORT_ADMIN') return;
@@ -3161,7 +3226,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-5">
                                         {displayedClasses.map(c => {
                                             const isJunior = (c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === 'JUNIOR';
-                                            const tierSubjects = isJunior ? juniorSubjects : seniorSubjects;
+                                            const tierSubjects = getEligibleSubjectsForClass(c, subjects);
                                             const tierPeriods = tierSubjects.reduce((sum, s) => sum + (s.defaultPeriodCount || s.periodsPerWeek || 0), 0);
                                             const formTeacher = teachers.find(t => t.id === c.assignedTeacherId);
 
@@ -3229,13 +3294,18 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         {(() => {
                             const juniorSubjects = subjects.filter(s => (s.level || (s.category === 'JSS' || s.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === 'JUNIOR');
                             const seniorSubjects = subjects.filter(s => (s.level || (s.category === 'JSS' || s.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === 'SENIOR');
-                            const scienceSubjects = seniorSubjects.filter(s => s.stream === 'SCIENCE' || s.category === 'SSS_SCIENCE' || s.id.endsWith('_sci'));
-                            const bcSubjects = seniorSubjects.filter(s => s.stream === 'BC' || s.category === 'SSS_BC' || s.id.endsWith('_bc'));
 
                             const juniorClasses = classes.filter(c => (c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === 'JUNIOR');
                             const seniorClasses = classes.filter(c => (c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === 'SENIOR');
-                            const scienceClasses = seniorClasses.filter(c => (c.stream || '').toUpperCase() === 'SCIENCE' || /SS\d+A\d*/i.test(c.id));
-                            const bcClasses = seniorClasses.filter(c => (c.stream || '').toUpperCase() === 'BC' || c.id.includes('BC'));
+                            const scienceClasses = seniorClasses.filter(c => getClassStream(c) === 'SCIENCE');
+                            const bcClasses = seniorClasses.filter(c => getClassStream(c) === 'BC');
+
+                            const scienceSubjects = scienceClasses.length > 0
+                                ? seniorSubjects.filter(s => scienceClasses.some(c => isSubjectEligibleForClass(s, c)))
+                                : seniorSubjects.filter(s => s.stream === 'SCIENCE' || s.stream === 'ALL' || !s.stream || s.category === 'SSS_SCIENCE' || s.id.endsWith('_sci'));
+                            const bcSubjects = bcClasses.length > 0
+                                ? seniorSubjects.filter(s => bcClasses.some(c => isSubjectEligibleForClass(s, c)))
+                                : seniorSubjects.filter(s => s.stream === 'BC' || s.stream === 'ALL' || !s.stream || s.category === 'SSS_BC' || s.id.endsWith('_bc'));
 
                             const teachingCapacity = TIMETABLE_CONFIG.INSTRUCTIONAL_SLOTS;
                             const gridTotalSlots = TIMETABLE_CONFIG.TOTAL_GRID_SLOTS;
@@ -3256,7 +3326,12 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         ? bcClasses 
                                         : seniorClasses;
 
-                            const assignedSlots = activeSubjects.reduce((sum, s) => sum + (s.defaultPeriodCount || s.periodsPerWeek || 0), 0);
+                            const cohortSummary = computeClassesWeeklyLoadSummary(activeClasses, subjects, teachingCapacity);
+                            const hasClassTargets = activeClasses.length > 0;
+                            const assignedSlots = hasClassTargets
+                                ? cohortSummary.maxAssigned
+                                : activeSubjects.reduce((sum, s) => sum + (s.defaultPeriodCount || s.periodsPerWeek || 0), 0);
+                            const minAssignedSlots = hasClassTargets ? cohortSummary.minAssigned : assignedSlots;
                             const remainingSlots = teachingCapacity - assignedSlots;
                             const isOverallocated = remainingSlots < 0;
                             const isBalanced = remainingSlots >= 0 && remainingSlots <= 2;
@@ -3273,7 +3348,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white">Curriculum & Subject Timetable Slots</h2>
                                             </div>
                                             <p className="text-slate-500 dark:text-slate-400 text-sm">
-                                                Configure subjects and weekly period allocations. Senior school classes are automatically segmented into pure Science and Commercial streams to prevent subject contamination.
+                                                Configure subjects, weekly periods, and optional specific class targeting (e.g. JSS 2 &amp; 3 BST or SS3 JAMB classes).
                                             </p>
                                         </div>
 
@@ -3292,10 +3367,12 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                     setModalType('SUBJECT'); 
                                                     setEntityForm({ 
                                                         level: curriculumLevelTab, 
-                                                        stream: curriculumLevelTab === 'SENIOR' ? curriculumSeniorStreamTab : undefined,
+                                                        stream: curriculumLevelTab === 'SENIOR' ? curriculumSeniorStreamTab : 'ALL',
                                                         defaultPeriodCount: 4, 
                                                         maxPerDay: 1, 
-                                                        isCore: 'true' 
+                                                        isCore: 'true',
+                                                        targetScopeMode: 'ALL',
+                                                        eligibleClassIds: undefined
                                                     }); 
                                                 }} 
                                                 className="px-4 sm:px-5 py-2.5 sm:py-3 bg-blue-600 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm hover:bg-blue-700 transition-all text-xs sm:text-sm"
@@ -3349,7 +3426,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             >
                                                 <span>🔬 Science Stream (SS1A1–SS3A2)</span>
                                                 <span className={`px-2 py-0.5 rounded-md text-[10px] ${curriculumSeniorStreamTab === 'SCIENCE' ? 'bg-purple-800 text-white' : 'bg-purple-200 dark:bg-purple-900/70 text-purple-800 dark:text-purple-200'}`}>
-                                                    {scienceSubjects.length} subjects ({scienceSubjects.reduce((acc, s) => acc + (s.defaultPeriodCount || s.periodsPerWeek || 0), 0)} periods)
+                                                    {scienceSubjects.length} subjects
                                                 </span>
                                             </button>
 
@@ -3361,7 +3438,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             >
                                                 <span>💼 Commercial / BC Stream (SS1BC–SS3BC)</span>
                                                 <span className={`px-2 py-0.5 rounded-md text-[10px] ${curriculumSeniorStreamTab === 'BC' ? 'bg-purple-800 text-white' : 'bg-purple-200 dark:bg-purple-900/70 text-purple-800 dark:text-purple-200'}`}>
-                                                    {bcSubjects.length} subjects ({bcSubjects.reduce((acc, s) => acc + (s.defaultPeriodCount || s.periodsPerWeek || 0), 0)} periods)
+                                                    {bcSubjects.length} subjects
                                                 </span>
                                             </button>
 
@@ -3376,7 +3453,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         </div>
                                     )}
 
-                                    {/* TIMETABLE SLOT BUDGET & REMAINING SPACES METER (User Required) */}
+                                    {/* TIMETABLE SLOT BUDGET & REMAINING SPACES METER */}
                                     <div className={`p-4 sm:p-6 rounded-2xl border transition-all ${
                                         isOverallocated 
                                             ? 'bg-rose-50/70 dark:bg-rose-950/35 border-rose-200 dark:border-rose-800/70 ring-2 ring-rose-200/50 dark:ring-rose-900/50' 
@@ -3388,7 +3465,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <div>
                                                 <div className="flex items-center gap-2 mb-1 flex-wrap">
                                                     <h3 className="font-black text-slate-900 dark:text-white text-base sm:text-lg">
-                                                        {curriculumLevelTab === 'JUNIOR' ? 'Junior School' : curriculumSeniorStreamTab === 'SCIENCE' ? 'Senior Science Stream' : curriculumSeniorStreamTab === 'BC' ? 'Senior Commercial / BC Stream' : 'Senior School Combined'} Timetable Slot Budget
+                                                        {curriculumLevelTab === 'JUNIOR' ? 'Junior School' : curriculumSeniorStreamTab === 'SCIENCE' ? 'Senior Science Stream' : curriculumSeniorStreamTab === 'BC' ? 'Senior Commercial / BC Stream' : 'Senior School (Peak Class)'} Timetable Slot Budget
                                                     </h3>
                                                     {isOverallocated ? (
                                                         <span className="bg-rose-600 text-white text-[11px] font-black uppercase px-2.5 py-0.5 rounded-full">
@@ -3406,7 +3483,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 </div>
                                                 <p className="text-xs text-slate-600 dark:text-slate-300">
                                                     Instructional capacity: <strong className="text-slate-900 dark:text-white">{teachingCapacity} teaching periods</strong> (+ 2 reserved Friday Worship periods = {gridTotalSlots} total timetable slots).
-                                                    Each class timetable follows this exact curriculum frequency.
+                                                    {cohortSummary.hasVariance
+                                                        ? ' Different classes in this tab have custom class-specific subject allocations.'
+                                                        : ' Each class timetable follows this exact curriculum frequency.'}
                                                 </p>
                                             </div>
 
@@ -3417,20 +3496,38 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 </div>
                                                 <div className="hidden sm:block w-px h-8 bg-slate-200 dark:bg-slate-700" />
                                                 <div className="text-center">
-                                                    <div className="text-[10px] font-bold text-slate-400 uppercase">Assigned Slots</div>
+                                                    <div className="text-[10px] font-bold text-slate-400 uppercase">{cohortSummary.hasVariance ? 'Class Range' : 'Assigned Slots'}</div>
                                                     <div className={`font-black text-lg ${isOverallocated ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}`}>
-                                                        {assignedSlots}
+                                                        {cohortSummary.hasVariance ? `${minAssignedSlots}–${assignedSlots}` : assignedSlots}
                                                     </div>
                                                 </div>
                                                 <div className="hidden sm:block w-px h-8 bg-slate-200 dark:bg-slate-700" />
                                                 <div className="text-center">
-                                                    <div className="text-[10px] font-bold text-slate-400 uppercase">Spaces Left</div>
+                                                    <div className="text-[10px] font-bold text-slate-400 uppercase">{cohortSummary.hasVariance ? 'Min Spaces Left' : 'Spaces Left'}</div>
                                                     <div className={`font-black text-lg ${isOverallocated ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
                                                         {remainingSlots}
                                                     </div>
                                                 </div>
                                             </div>
                                         </div>
+
+                                        {/* Per-cohort breakdown when classes differ (e.g. BST on JSS2-3, JAMB on SS3) */}
+                                        {cohortSummary.hasVariance && cohortSummary.groups.length > 1 && (
+                                            <div className="mb-3 flex flex-wrap gap-2">
+                                                {cohortSummary.groups.map((grp, gIdx) => (
+                                                    <span
+                                                        key={gIdx}
+                                                        className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
+                                                            grp.remaining < 0
+                                                                ? 'bg-rose-100/80 dark:bg-rose-950/60 text-rose-800 dark:text-rose-200 border-rose-300 dark:border-rose-800'
+                                                                : 'bg-white/80 dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                                                        }`}
+                                                    >
+                                                        {grp.label}: {grp.periods}/{teachingCapacity} ({grp.remaining >= 0 ? `${grp.remaining} left` : `${Math.abs(grp.remaining)} over`})
+                                                    </span>
+                                                ))}
+                                            </div>
+                                        )}
 
                                         {/* Progress Bar Visualizer */}
                                         <div className="space-y-1.5">
@@ -3450,7 +3547,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 <span>0 periods</span>
                                                 <span>
                                                     {isOverallocated 
-                                                        ? `${assignedSlots}/${teachingCapacity} slots (${Math.abs(remainingSlots)} slots excess)`
+                                                        ? `${assignedSlots}/${teachingCapacity} peak slots (${Math.abs(remainingSlots)} slots excess)`
                                                         : `${assignedSlots}/${teachingCapacity} slots (${remainingSlots} slots remaining for subjects assigning)`
                                                     }
                                                 </span>
@@ -3464,7 +3561,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 <div className="flex items-center gap-3">
                                                     <AlertTriangle size={20} className="text-rose-600 dark:text-rose-400 shrink-0" />
                                                     <p className="text-xs text-rose-900 dark:text-rose-200 font-bold">
-                                                        Overallocated by {Math.abs(remainingSlots)} spaces! You requested {assignedSlots} periods for {teachingCapacity} spaces. AI can rebalance this at lightning speed.
+                                                        Overallocated by {Math.abs(remainingSlots)} spaces! A class in this group requires {assignedSlots} periods for {teachingCapacity} spaces. AI can help rebalance this.
                                                     </p>
                                                 </div>
                                                 <button 
@@ -3529,17 +3626,11 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                         </div>
                                                     </div>
 
-                                                    <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-[10px] text-slate-400 flex items-center justify-between">
-                                                        <span>
-                                                            {curriculumLevelTab === 'JUNIOR'
-                                                                ? 'Applies to: All Junior Classes'
-                                                                : s.stream === 'SCIENCE'
-                                                                    ? 'Applies to: A / Science Classes Only'
-                                                                    : s.stream === 'BC'
-                                                                        ? 'Applies to: Combined BC Classes Only'
-                                                                        : 'Applies to: Common to All Senior Classes'}
+                                                    <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-[10px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+                                                        <span className={s.eligibleClassIds && s.eligibleClassIds.length > 0 ? 'font-bold text-indigo-600 dark:text-indigo-400 truncate' : 'truncate'}>
+                                                            Applies to: {formatSubjectScopeLabel(s, classes)}
                                                         </span>
-                                                        <span className="font-bold text-slate-500 dark:text-slate-400">{timesPerWeek} / {teachingCapacity} slots</span>
+                                                        <span className="font-bold text-slate-500 dark:text-slate-400 shrink-0">{timesPerWeek} / {teachingCapacity} slots</span>
                                                     </div>
                                                 </div>
                                             );
@@ -4259,7 +4350,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
         {modalType && (
             <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-3 sm:p-4">
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-8 rounded-2xl shadow-lg w-full max-w-md animate-in zoom-in-95 max-h-[90vh] overflow-y-auto custom-scrollbar">
-                    <h3 className="font-bold text-xl mb-6 text-slate-900 dark:text-slate-100">Add {modalType}</h3>
+                    <h3 className="font-bold text-xl mb-6 text-slate-900 dark:text-slate-100">
+                        {entityForm.id ? 'Edit' : 'Add'} {modalType === 'SUBJECT' ? 'Subject' : modalType === 'CLASS' ? 'Class' : modalType === 'TEACHER' ? 'Teacher' : 'Administrator'}
+                    </h3>
                     <div className="space-y-4">
                         <input className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-xl border outline-none" placeholder="Name" value={entityForm.name||''} onChange={e=>setEntityForm({...entityForm, name: e.target.value})} />
                         
@@ -4344,20 +4437,88 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                              </div>
                         )}
 
-                        {/* SUBJECT SPECIFIC FIELDS (With Live Remaining Spaces Calculator) */}
+                        {/* SUBJECT SPECIFIC FIELDS (With Class Targeting & Accurate Live Remaining Spaces Calculator) */}
                         {modalType === 'SUBJECT' && (() => {
                             const selectedLevel: AcademicLevel = entityForm.level || 'JUNIOR';
                             const totalCapacity = TIMETABLE_CONFIG.INSTRUCTIONAL_SLOTS; // 38 instructional teaching slots
+                            const selectedStream = selectedLevel === 'JUNIOR'
+                                ? 'ALL'
+                                : ((entityForm.stream as 'SCIENCE' | 'BC' | 'ALL') || 'ALL');
+                            const isSpecificScope = entityForm.targetScopeMode === 'SPECIFIC';
 
-                            
-                            const otherSubjectsSum = subjects
-                                .filter(s => s.id !== entityForm.id && (s.level || (s.category === 'JSS' || s.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === selectedLevel)
-                                .reduce((sum, s) => sum + (s.defaultPeriodCount || s.periodsPerWeek || 0), 0);
+                            const candidateClasses = classes.filter(c => {
+                                const cLevel: AcademicLevel = c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR');
+                                if (cLevel !== selectedLevel) return false;
+                                if (selectedLevel === 'SENIOR' && selectedStream !== 'ALL') {
+                                    return getClassStream(c) === selectedStream;
+                                }
+                                return true;
+                            });
+                            const selectedClassIds: string[] = Array.isArray(entityForm.eligibleClassIds)
+                                ? entityForm.eligibleClassIds
+                                : [];
 
-                            const currentPeriods = parseInt(entityForm.defaultPeriodCount) || 0;
-                            const newTotalAssigned = otherSubjectsSum + currentPeriods;
-                            const remainingSpaces = totalCapacity - newTotalAssigned;
+                            const currentPeriods = Math.max(0, parseInt(entityForm.defaultPeriodCount, 10) || 0);
+                            const draftSubject: Subject = {
+                                id: entityForm.id || '__draft_subject__',
+                                name: entityForm.name || 'New Subject',
+                                code: entityForm.code || 'SUBJ',
+                                category: selectedLevel,
+                                level: selectedLevel,
+                                stream: selectedStream,
+                                eligibleClassIds: isSpecificScope ? selectedClassIds : undefined,
+                                isCore: entityForm.isCore === 'true' || entityForm.isCore === true,
+                                defaultPeriodCount: currentPeriods,
+                                periodsPerWeek: currentPeriods,
+                                maxPerDay: parseInt(entityForm.maxPerDay, 10) || 1
+                            };
+
+                            const targetClassesForBudget = getSubjectTargetClasses(draftSubject, classes);
+                            const fallbackTargetClasses = targetClassesForBudget.length > 0 ? targetClassesForBudget : candidateClasses;
+
+                            const baseWithoutCurrent = subjects.filter(s => s.id !== entityForm.id);
+                            const existingCohortSummary = computeClassesWeeklyLoadSummary(fallbackTargetClasses, baseWithoutCurrent, totalCapacity);
+                            const withDraftSummary = computeClassesWeeklyLoadSummary(
+                                fallbackTargetClasses,
+                                [...baseWithoutCurrent, ...(currentPeriods > 0 ? [draftSubject] : [])],
+                                totalCapacity
+                            );
+
+                            const otherSubjectsMax = fallbackTargetClasses.length > 0
+                                ? existingCohortSummary.maxAssigned
+                                : baseWithoutCurrent
+                                    .filter(s => {
+                                        const sl: AcademicLevel = s.level || (s.category === 'JSS' || s.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR');
+                                        if (sl !== selectedLevel) return false;
+                                        if (selectedLevel === 'SENIOR' && selectedStream !== 'ALL') {
+                                            const ss = s.stream || getSubjectStream(s);
+                                            return ss === selectedStream || ss === 'ALL';
+                                        }
+                                        return true;
+                                    })
+                                    .reduce((sum, s) => sum + (s.defaultPeriodCount || s.periodsPerWeek || 0), 0);
+
+                            const remainingSpaces = fallbackTargetClasses.length > 0
+                                ? withDraftSummary.minRemaining
+                                : totalCapacity - (otherSubjectsMax + currentPeriods);
                             const isOver = remainingSpaces < 0;
+
+                            const toggleTargetClass = (cid: string) => {
+                                const exists = selectedClassIds.includes(cid);
+                                const next = exists
+                                    ? selectedClassIds.filter(id => id !== cid)
+                                    : [...selectedClassIds, cid];
+                                setEntityForm({ ...entityForm, targetScopeMode: 'SPECIFIC', eligibleClassIds: next });
+                            };
+
+                            const applyClassPreset = (matcher: (c: Class) => boolean) => {
+                                const matchedIds = candidateClasses.filter(matcher).map(c => c.id);
+                                setEntityForm({
+                                    ...entityForm,
+                                    targetScopeMode: 'SPECIFIC',
+                                    eligibleClassIds: matchedIds
+                                });
+                            };
 
                             return (
                                 <div className="space-y-4">
@@ -4367,7 +4528,13 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         <div className="grid grid-cols-2 gap-2">
                                             <button
                                                 type="button"
-                                                onClick={() => setEntityForm({ ...entityForm, level: 'JUNIOR' })}
+                                                onClick={() => setEntityForm({
+                                                    ...entityForm,
+                                                    level: 'JUNIOR',
+                                                    stream: 'ALL',
+                                                    eligibleClassIds: undefined,
+                                                    targetScopeMode: 'ALL'
+                                                })}
                                                 className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
                                                     selectedLevel === 'JUNIOR'
                                                         ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
@@ -4378,7 +4545,13 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             </button>
                                             <button
                                                 type="button"
-                                                onClick={() => setEntityForm({ ...entityForm, level: 'SENIOR' })}
+                                                onClick={() => setEntityForm({
+                                                    ...entityForm,
+                                                    level: 'SENIOR',
+                                                    stream: entityForm.stream || 'ALL',
+                                                    eligibleClassIds: undefined,
+                                                    targetScopeMode: 'ALL'
+                                                })}
                                                 className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
                                                     selectedLevel === 'SENIOR'
                                                         ? 'bg-purple-600 text-white border-purple-600 shadow-xs'
@@ -4388,12 +4561,6 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 🏛️ Senior Subject
                                             </button>
                                         </div>
-                                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 font-medium">
-                                            {selectedLevel === 'JUNIOR'
-                                                ? '✨ Applies automatically to ALL Junior classes.'
-                                                : '✨ Senior subject curriculum with stream-specific eligibility.'
-                                            }
-                                        </p>
                                     </div>
 
                                     {/* Senior Stream Selector */}
@@ -4402,8 +4569,17 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase mb-1.5 block">Senior Stream Eligibility</label>
                                             <select
                                                 className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 rounded-xl border text-sm font-bold text-slate-800 dark:text-slate-100 outline-none"
-                                                value={entityForm.stream || 'ALL'}
-                                                onChange={e => setEntityForm({ ...entityForm, stream: e.target.value })}
+                                                value={selectedStream}
+                                                onChange={e => {
+                                                    const nextStream = e.target.value as 'SCIENCE' | 'BC' | 'ALL';
+                                                    const filteredIds = isSpecificScope
+                                                        ? selectedClassIds.filter(cid => {
+                                                            const cls = classes.find(c => c.id === cid);
+                                                            return cls && (nextStream === 'ALL' || getClassStream(cls) === nextStream);
+                                                        })
+                                                        : undefined;
+                                                    setEntityForm({ ...entityForm, stream: nextStream, eligibleClassIds: filteredIds });
+                                                }}
                                             >
                                                 <option value="ALL">🌐 Common (Both Science & BC Streams)</option>
                                                 <option value="SCIENCE">🔬 A / Science Streams Only (SS1A1–SS3A2)</option>
@@ -4411,6 +4587,106 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             </select>
                                         </div>
                                     )}
+
+                                    {/* Target Classes Scope Selector (Supports JSS 2 & 3 BST, SS3 JAMB, etc.) */}
+                                    <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <label className="text-xs font-bold text-slate-600 dark:text-slate-300 uppercase">Target Classes</label>
+                                            <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                                                {isSpecificScope
+                                                    ? `${selectedClassIds.length} selected`
+                                                    : `All ${candidateClasses.length} matching`}
+                                            </span>
+                                        </div>
+                                        <div className="grid grid-cols-2 gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => setEntityForm({ ...entityForm, targetScopeMode: 'ALL', eligibleClassIds: undefined })}
+                                                className={`py-2 px-2.5 rounded-xl border text-xs font-bold transition-all ${
+                                                    !isSpecificScope
+                                                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
+                                                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                                                }`}
+                                            >
+                                                All Matching Classes
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setEntityForm({
+                                                    ...entityForm,
+                                                    targetScopeMode: 'SPECIFIC',
+                                                    eligibleClassIds: selectedClassIds
+                                                })}
+                                                className={`py-2 px-2.5 rounded-xl border text-xs font-bold transition-all ${
+                                                    isSpecificScope
+                                                        ? 'bg-indigo-600 text-white border-indigo-600'
+                                                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                                                }`}
+                                            >
+                                                Specific Classes Only
+                                            </button>
+                                        </div>
+
+                                        {isSpecificScope && (
+                                            <div className="space-y-2.5 pt-1">
+                                                {/* Quick Grade / Exam Cohort Presets */}
+                                                <div className="flex flex-wrap gap-1.5">
+                                                    {selectedLevel === 'JUNIOR' ? (
+                                                        <>
+                                                            <button type="button" onClick={() => applyClassPreset(c => /^(JS|JSS)\s*1/i.test(c.name || c.id))} className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-indigo-400">
+                                                                JSS 1
+                                                            </button>
+                                                            <button type="button" onClick={() => applyClassPreset(c => /^(JS|JSS)\s*[23]/i.test(c.name || c.id))} className="px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 hover:border-indigo-400">
+                                                                JSS 2 &amp; JSS 3
+                                                            </button>
+                                                            <button type="button" onClick={() => applyClassPreset(c => /^(JS|JSS)\s*3/i.test(c.name || c.id))} className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-indigo-400">
+                                                                JSS 3 Only
+                                                            </button>
+                                                        </>
+                                                    ) : (
+                                                        <>
+                                                            <button type="button" onClick={() => applyClassPreset(c => /^(SS|SSS)\s*1/i.test(c.name || c.id))} className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-indigo-400">
+                                                                SS 1
+                                                            </button>
+                                                            <button type="button" onClick={() => applyClassPreset(c => /^(SS|SSS)\s*2/i.test(c.name || c.id))} className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-indigo-400">
+                                                                SS 2
+                                                            </button>
+                                                            <button type="button" onClick={() => applyClassPreset(c => /^(SS|SSS)\s*3/i.test(c.name || c.id))} className="px-2 py-1 rounded-lg bg-purple-50 dark:bg-purple-950/60 border border-purple-200 dark:border-purple-800 text-[11px] font-bold text-purple-700 dark:text-purple-300 hover:border-purple-400">
+                                                                {selectedStream === 'SCIENCE' ? 'SS3 Science' : selectedStream === 'BC' ? 'SS3 BC' : 'All SS3 (JAMB)'}
+                                                            </button>
+                                                        </>
+                                                    )}
+                                                    <button type="button" onClick={() => setEntityForm({ ...entityForm, targetScopeMode: 'SPECIFIC', eligibleClassIds: [] })} className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-400 hover:text-rose-500">
+                                                        Clear
+                                                    </button>
+                                                </div>
+
+                                                {/* Individual Class Check Pills */}
+                                                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto custom-scrollbar">
+                                                    {candidateClasses.map(cls => {
+                                                        const active = selectedClassIds.includes(cls.id);
+                                                        return (
+                                                            <button
+                                                                key={cls.id}
+                                                                type="button"
+                                                                onClick={() => toggleTargetClass(cls.id)}
+                                                                className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition-all ${
+                                                                    active
+                                                                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                                                                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                                                                }`}
+                                                            >
+                                                                {cls.name}
+                                                            </button>
+                                                        );
+                                                    })}
+                                                    {candidateClasses.length === 0 && (
+                                                        <span className="text-[11px] text-slate-400">No matching classes found for this level/stream.</span>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
 
                                     {/* Subject Code & Core/Elective */}
                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -4427,7 +4703,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase mb-1 block">Subject Type</label>
                                             <select 
                                                 className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl border text-sm font-bold outline-none" 
-                                                value={entityForm.isCore} 
+                                                value={entityForm.isCore === false || entityForm.isCore === 'false' ? 'false' : 'true'} 
                                                 onChange={e => setEntityForm({ ...entityForm, isCore: e.target.value })}
                                             >
                                                 <option value="true">Core Subject</option>
@@ -4459,13 +4735,13 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 Times in a Day
                                             </label>
                                             <select 
-                                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 rounded-xl border text-sm font-bold text-slate-900 dark:text-slate-100 outline-none"
-                                                value={entityForm.maxPerDay || 1}
+                                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 rounded-xl border text-sm font-bold text-slate-900 dark:text-slate-100 outline-none" 
+                                                value={entityForm.maxPerDay || 1} 
                                                 onChange={e => setEntityForm({ ...entityForm, maxPerDay: parseInt(e.target.value) || 1 })}
                                             >
-                                                <option value={1}>Once a day (1 period)</option>
-                                                <option value={2}>Twice a day (Double period)</option>
-                                                <option value={3}>3 times a day</option>
+                                                <option value={1}>1x / day (Single)</option>
+                                                <option value={2}>2x / day (Double)</option>
+                                                <option value={3}>3x / day</option>
                                             </select>
                                             <span className="text-[10px] text-slate-400">Daily limit</span>
                                         </div>
@@ -4494,18 +4770,18 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         </div>
 
                                         <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                                            Timetable has <strong className="text-slate-900 dark:text-slate-100">{totalCapacity} total spaces</strong>.
-                                            {otherSubjectsSum > 0 ? ` Other ${(selectedLevel || 'junior').toLowerCase()} subjects occupy ${otherSubjectsSum} spaces.` : ''}
+                                            Each target class has <strong className="text-slate-900 dark:text-slate-100">{totalCapacity} total spaces</strong>.
+                                            {otherSubjectsMax > 0 ? ` Other eligible subjects occupy up to ${otherSubjectsMax} spaces.` : ''}
                                             {currentPeriods > 0 ? ` Assigning this subject ${currentPeriods} times a week (${entityForm.maxPerDay || 1}x/day) leaves ` : ' '}
                                             <strong className={isOver ? 'text-rose-600 dark:text-rose-400 font-black' : 'text-emerald-700 dark:text-emerald-400 font-black'}>
                                                 {remainingSpaces} slots left
-                                            </strong> for subjects assigning.
+                                            </strong> in {isSpecificScope && targetClassesForBudget.length > 0 ? `${targetClassesForBudget.length} targeted class(es)` : 'matching classes'}.
                                         </p>
 
                                         {isOver && (
                                             <div className="mt-2.5 pt-2 border-t border-rose-200 dark:border-rose-800 text-[11px] text-rose-700 dark:text-rose-300 font-bold flex items-center gap-1">
                                                 <AlertTriangle size={13} className="shrink-0" />
-                                                <span>Overallocated by {Math.abs(remainingSpaces)} spaces! Reduces available slots below 0.</span>
+                                                <span>Overallocated by {Math.abs(remainingSpaces)} spaces! Reduce periods or narrow target classes.</span>
                                             </div>
                                         )}
                                     </div>

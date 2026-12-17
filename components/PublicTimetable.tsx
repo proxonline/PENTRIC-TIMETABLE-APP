@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { storage } from '../services/storage';
 import { buildBellSchedule } from '../services/bellSchedule';
 import { AppSettings, Class, Subject, TimetableGrid as TGridType } from '../types';
@@ -88,23 +88,30 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
     }
   }, [showQRModal]);
 
+  const subjectMap = useMemo(() => {
+    const map = new Map<string, Subject>();
+    for (const s of ALL_SUBJECTS) map.set(s.id, s);
+    for (const s of subjects) map.set(s.id, s);
+    return map;
+  }, [subjects]);
+
   const getSubjectName = (id: string) => {
     if (id === 'FREE') return 'FREE';
     if (id === 'WORSHIP') return 'Worship / Devotion';
-    const s = subjects.find(sub => sub.id === id) || ALL_SUBJECTS.find(sub => sub.id === id);
+    const s = subjectMap.get(id);
     return s ? s.name : id;
   };
 
-  const selectedClass = classes.find(c => c.id === selectedClassId);
+  const selectedClass = useMemo(() => classes.find(c => c.id === selectedClassId), [classes, selectedClassId]);
   const classData = grid && selectedClassId ? grid[selectedClassId] : null;
-  const bellSchedule = buildBellSchedule(settings);
+  const bellSchedule = useMemo(() => buildBellSchedule(settings), [settings]);
   const gridColumns = bellSchedule.columns;
   const displaySchoolName = settings.schoolName || currentSchool.name;
 
   return (
     <div className="min-h-screen bg-[#f4f6fb] dark:bg-[#050814] bg-studio-grid text-slate-900 dark:text-slate-100 font-sans p-3 sm:p-4 md:p-8 transition-colors duration-200">
       {/* Top Navigation */}
-      <div className="max-w-7xl mx-auto mb-5 sm:mb-6 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md p-4 sm:p-6 rounded-2xl shadow-sm border border-slate-200/90 dark:border-slate-800">
+      <div className="max-w-7xl mx-auto mb-5 sm:mb-6 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 bg-white/95 dark:bg-slate-900/95 p-4 sm:p-6 rounded-2xl shadow-sm border border-slate-200/90 dark:border-slate-800">
         <div className="flex items-center gap-3 sm:gap-4 min-w-0">
           <button
             onClick={onBackToLogin}
@@ -238,20 +245,24 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
                       return (
                         <td key={i} className="p-2 border-r border-slate-100 dark:border-slate-800 h-20 text-center relative last:border-r-0">
                           {cell ? (
-                            <div className={`h-full w-full rounded-lg p-2 border flex flex-col justify-between relative ${
+                            <div className={`min-h-20 h-full w-full rounded-lg p-2 border flex flex-col justify-between gap-1 ${
                               cell.subjectId === 'FREE' ? 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500' : styleClass
                             }`}>
-                              {cell.isManual && (
-                                <div className="absolute top-1 right-1 flex items-center gap-1 bg-amber-500 text-white text-[8px] font-bold px-1.5 py-0.5 rounded-md" title="Substitute Assigned">
-                                  <UserCheck className="w-2.5 h-2.5" /> substitute today
+                              {(cell.isDouble || cell.isManual) && (
+                                <div className="flex items-center justify-between gap-1 min-h-[16px]">
+                                  {cell.isDouble ? (
+                                    <span className="bg-blue-600 text-white text-[8px] font-bold px-1 rounded shrink-0">
+                                      2X
+                                    </span>
+                                  ) : <span />}
+                                  {cell.isManual && (
+                                    <span className="inline-flex items-center gap-0.5 bg-amber-500 text-white text-[8px] font-bold px-1.5 py-0.5 rounded-md truncate max-w-full" title="Substitute Assigned">
+                                      <UserCheck className="w-2.5 h-2.5 shrink-0" /> substitute today
+                                    </span>
+                                  )}
                                 </div>
                               )}
-                              {cell.isDouble && (
-                                <div className="absolute top-1 left-1 bg-blue-600 text-white text-[8px] font-bold px-1 rounded">
-                                  2X
-                                </div>
-                              )}
-                              <div className="font-extrabold text-[12px] leading-tight truncate mt-1">
+                              <div className="font-extrabold text-[12px] leading-tight truncate my-auto">
                                 {subName}
                               </div>
                             </div>

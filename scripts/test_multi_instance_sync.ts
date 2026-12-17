@@ -76,10 +76,9 @@ async function runMultiInstanceSyncTest() {
     const codeData = await codeRes.json();
     assert.strictEqual(codeRes.status, 200);
 
-    const { clientDb } = await import('../services/firebaseAdmin');
-    const { doc, getDoc } = await import('firebase/firestore');
-    const snap = await getDoc(doc(clientDb, 'ota_app_store', 'ota_pending_verifications_v1'));
-    const list = snap.exists() && Array.isArray(snap.data()?.payload) ? snap.data().payload : [];
+    const { adminDb } = await import('../services/firebaseAdmin');
+    const docSnap = adminDb ? await adminDb.collection('ota_app_store').doc('ota_pending_verifications_v1').get() : null;
+    const list = docSnap && docSnap.exists && Array.isArray(docSnap.data()?.payload) ? docSnap.data().payload : [];
     const match = list.find((item: any) => item && item.email === testEmail);
     assert.ok(match, 'Pending verification must exist in Firestore');
     const code = match.code;

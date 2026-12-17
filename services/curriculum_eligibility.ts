@@ -30,25 +30,35 @@ export function getSubjectStream(subject: Subject): 'SCIENCE' | 'BC' | 'ALL' {
 
   if (subject.stream) return subject.stream;
 
+  const isCommonSsPattern =
+    code.includes('MATH') ||
+    /\b(MTH|JMTH)\b/.test(code) ||
+    name.includes('MATH') ||
+    code.includes('ENGL') ||
+    /\b(ENG|JENG)\b/.test(code) ||
+    name.includes('ENGLISH') ||
+    code.includes('CIVI') ||
+    name.includes('CIVIC');
+
   const category = (subject.category || '').toUpperCase();
   if (category === 'SSS_SCIENCE') {
-    if (code.includes('MATH') || code.includes('ENGL') || code.includes('CIVI')) {
+    if (isCommonSsPattern) {
       return 'ALL';
     }
     return 'SCIENCE';
   }
   if (category === 'SSS_BC') {
-    const code = (subject.code || subject.name || '').toUpperCase();
-    if (code.includes('MATH') || code.includes('ENGL') || code.includes('CIVI')) {
+    if (isCommonSsPattern) {
       return 'ALL';
     }
     return 'BC';
   }
 
   // Common SS subjects
-  if (code.startsWith('MATH') || code.startsWith('MTH') || name.includes('MATHEMATICS') ||
-      code.startsWith('ENGL') || code.startsWith('ENG') || name.includes('ENGLISH') ||
-      code.startsWith('CIVI') || code.startsWith('CIV') || name.includes('CIVIC')) {
+  if (code.startsWith('MATH') || code.startsWith('MTH') ||
+      code.startsWith('ENGL') || code.startsWith('ENG') ||
+      code.startsWith('CIVI') || code.startsWith('CIV') ||
+      isCommonSsPattern) {
     return 'ALL';
   }
 
@@ -124,7 +134,13 @@ export function isSubjectEligibleForClass(
 
   // 2. Class explicit subject whitelist (if configured)
   if (classObj.eligibleSubjectIds && classObj.eligibleSubjectIds.length > 0) {
-    return classObj.eligibleSubjectIds.includes(subject.id);
+    if (!classObj.eligibleSubjectIds.includes(subject.id)) {
+      return false;
+    }
+    if (subject.eligibleClassIds && subject.eligibleClassIds.length > 0) {
+      return subject.eligibleClassIds.includes(classObj.id);
+    }
+    return true;
   }
 
   // 3. Subject explicit class whitelist (if configured)
@@ -273,4 +289,145 @@ export function isTeacherQualifiedForSubject(teacher: Teacher, sub: Subject): bo
     return false;
   });
 }
+
+export interface ClassLoadInfo {
+  classId: string;
+  className: string;
+  periods: number;
+  subjectCount: number;
+  remaining: number;
+}
+
+export interface CohortLoadSummary {
+  perClassLoads: ClassLoadInfo[];
+  minAssigned: number;
+  maxAssigned: number;
+  minRemaining: number;
+  maxRemaining: number;
+  hasVariance: boolean;
+  groups: { label: string; periods: number; remaining: number; classIds: string[] }[];
+}
+
+export function getSubjectTargetClasses(
+  subject: Subject,
+  allClasses: Class[],
+  isOtaSchool: boolean = true
+): Class[] {
+  return allClasses.filter(c => isSubjectEligibleForClass(subject, c, isOtaSchool));
+}
+
+export function computeClassesWeeklyLoadSummary(
+  targetClasses: Class[],
+  allSubjects: Subject[],
+  teachingCapacity: number = 38,
+  isOtaSchool: boolean = true
+): CohortLoadSummary {
+  const perClassLoads: ClassLoadInfo[] = targetClasses.map(c => {
+    const eligible = getEligibleSubjectsForClass(c, allSubjects, isOtaSchool);
+    const periods = eligible.reduce((sum, s) => sum + (s.defaultPeriodCount || s.periodsPerWeek || 0), 0);
+    return {
+      classId: c.id,
+      className: c.name,
+      periods,
+      subjectCount: eligible.length,
+      remaining: teachingCapacity - periods
+    };
+  });
+
+  if (perClassLoads.length === 0) {
+    return {
+      perClassLoads: [],
+      minAssigned: 0,
+      maxAssigned: 0,
+      minRemaining: teachingCapacity,
+      maxRemaining: teachingCapacity,
+      hasVariance: false,
+      groups: []
+    };
+  }
+
+  const periodsList = perClassLoads.map(item => item.periods);
+  const minAssigned = Math.min(...periodsList);
+  const maxAssigned = Math.max(...periodsList);
+
+  const groupMap = new Map<string, { periods: number; remaining: number; classNames: string[]; classIds: string[] }>();
+  for (const item of perClassLoads) {
+    const key = String(item.periods);
+    const existing = groupMap.get(key);
+    if (existing) {
+      existing.classNames.push(item.className);
+      existing.classIds.push(item.classId);
+    } else {
+      groupMap.set(key, {
+        periods: item.periods,
+        remaining: item.remaining,
+        classNames: [item.className],
+        classIds: [item.classId]
+      });
+    }
+  }
+
+  const groups = Array.from(groupMap.values()).map(g => ({
+    label:
+      g.classNames.length <= 3
+        ? g.classNames.join(', ')
+        : `${g.classNames.slice(0, 2).join(', ')} +${g.classNames.length - 2} more`,
+    periods: g.periods,
+    remaining: g.remaining,
+    classIds: g.classIds
+  }));
+
+  return {
+    perClassLoads,
+    minAssigned,
+    maxAssigned,
+    minRemaining: teachingCapacity - maxAssigned,
+    maxRemaining: teachingCapacity - minAssigned,
+    hasVariance: minAssigned !== maxAssigned,
+    groups
+  };
+}
+
+export function formatSubjectScopeLabel(
+  subject: Subject,
+  allClasses: Class[],
+  isOtaSchool: boolean = true
+): string {
+  if (subject.eligibleClassIds && subject.eligibleClassIds.length > 0) {
+    const targeted = allClasses.filter(c => subject.eligibleClassIds!.includes(c.id));
+    if (targeted.length === 0) {
+      return `Targets ${subject.eligibleClassIds.length} class ID(s)`;
+    }
+    const targetNames = targeted.map(c => c.name);
+    const isJunior = (c: Class) => (c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === 'JUNIOR';
+    const js2And3 = allClasses.filter(c => isJunior(c) && /^JS[23]/i.test(c.name || c.id));
+    if (js2And3.length > 0 && targeted.length === js2And3.length && targeted.every(c => /^JS[23]/i.test(c.name || c.id))) {
+      return `JSS 2 & JSS 3 (${targeted.length} classes)`;
+    }
+    const ss3All = allClasses.filter(c => !isJunior(c) && /^SS3/i.test(c.name || c.id));
+    if (ss3All.length > 0 && targeted.length === ss3All.length && targeted.every(c => /^SS3/i.test(c.name || c.id))) {
+      return `All SS3 (${targetNames.join(', ')})`;
+    }
+    const ss3Sci = ss3All.filter(c => getClassStream(c) === 'SCIENCE');
+    if (ss3Sci.length > 0 && targeted.length === ss3Sci.length && targeted.every(c => getClassStream(c) === 'SCIENCE' && /^SS3/i.test(c.name || c.id))) {
+      return `SS3 Science (${targetNames.join(', ')})`;
+    }
+    if (targetNames.length <= 3) {
+      return targetNames.join(', ');
+    }
+    return `${targetNames.slice(0, 3).join(', ')} +${targetNames.length - 3} more`;
+  }
+
+  const level: AcademicLevel = subject.level || (subject.category === 'JSS' || subject.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR');
+  if (level === 'JUNIOR') {
+    const jCount = allClasses.filter(c => (c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR')) === 'JUNIOR').length;
+    return jCount > 0 ? `All Junior Classes (${jCount})` : 'All Junior Classes';
+  }
+  const stream = subject.stream || (subject.category === 'SSS_SCIENCE' || subject.id.endsWith('_sci') ? 'SCIENCE' : subject.category === 'SSS_BC' || subject.id.endsWith('_bc') ? 'BC' : getSubjectStream(subject));
+  if (stream === 'SCIENCE') return 'A / Science Classes Only';
+  if (stream === 'BC') return 'Combined BC Classes Only';
+  const eligibleCount = getSubjectTargetClasses(subject, allClasses, isOtaSchool).length;
+  return eligibleCount > 0 ? `Common to All Senior (${eligibleCount})` : 'Common to All Senior Classes';
+}
+
 

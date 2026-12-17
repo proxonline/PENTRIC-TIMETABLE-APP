@@ -1,9 +1,14 @@
 import fs from 'fs';
 import path from 'path';
-import { db, doc, setDoc } from '../services/firebase';
+import { adminDb } from '../services/firebaseAdmin';
 
 async function migrateData() {
   console.log('--- Starting One-Time Data Migration to Firebase Firestore ---');
+
+  if (!adminDb) {
+    console.error('Firebase Admin credentials (adminDb) not configured. Set FIREBASE_SERVICE_ACCOUNT_KEY.');
+    process.exit(1);
+  }
 
   const DATA_FILE = path.join(process.cwd(), 'data', 'ota_store.json');
   let storeKeys: Record<string, any> = {};
@@ -32,7 +37,7 @@ async function migrateData() {
   for (const key of keysToMigrate) {
     const val = storeKeys[key];
     if (val !== undefined && val !== null) {
-      await setDoc(doc(db, 'ota_app_store', key), {
+      await adminDb.collection('ota_app_store').doc(key).set({
         payload: val,
         updatedAt: Date.now()
       });

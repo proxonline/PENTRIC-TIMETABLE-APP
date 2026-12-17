@@ -319,8 +319,9 @@ function isSyntheticTestTeacher(record: any): boolean {
   return isMarkedTestRecord(record);
 }
 
-function seedDefaultStoreData() {
+function seedDefaultStoreData(): { modified: boolean; seededKeys: string[] } {
   let modified = false;
+  const seededKeys: string[] = [];
 
   // 0. Ensure Schools - ONLY OTA Total Academy by default, NO mock or false schools!
   const defaultSchools = [
@@ -341,16 +342,19 @@ function seedDefaultStoreData() {
   if (!store.keys['ota_schools_v1'] || (Array.isArray(store.keys['ota_schools_v1']) && store.keys['ota_schools_v1'].length === 0) || Object.keys(store.keys['ota_schools_v1']).length === 0) {
     store.keys['ota_schools_v1'] = defaultSchools;
     modified = true;
+    seededKeys.push('ota_schools_v1');
   } else {
     const rawSchools = Array.isArray(store.keys['ota_schools_v1']) ? store.keys['ota_schools_v1'] : Object.values(store.keys['ota_schools_v1']);
     const validSchools = rawSchools.filter((s: any) => s && typeof s === 'object' && s.id && s.name);
     if (!validSchools.some((s: any) => s && s.id === 'ota_total_academy')) {
       validSchools.unshift(defaultSchools[0]);
       modified = true;
+      seededKeys.push('ota_schools_v1');
     }
     if (validSchools.length !== rawSchools.length || !Array.isArray(store.keys['ota_schools_v1'])) {
       store.keys['ota_schools_v1'] = validSchools;
       modified = true;
+      seededKeys.push('ota_schools_v1');
     }
   }
 
@@ -370,6 +374,7 @@ function seedDefaultStoreData() {
     upsertServerVaultEntry(defaultAdmin, 'ADMIN');
     store.keys['ota_admins'] = [defaultAdmin];
     modified = true;
+    seededKeys.push('ota_admins');
   } else {
     const adminList = Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins']);
     adminList.forEach((a: any) => {
@@ -398,16 +403,18 @@ function seedDefaultStoreData() {
   if (!store.keys['ota_classes'] || (Array.isArray(store.keys['ota_classes']) && store.keys['ota_classes'].length === 0) || Object.keys(store.keys['ota_classes']).length === 0) {
     store.keys['ota_classes'] = [...ALL_CLASSES];
     modified = true;
+    seededKeys.push('ota_classes');
   } else if (!Array.isArray(store.keys['ota_classes'])) {
     store.keys['ota_classes'] = Object.values(store.keys['ota_classes']);
     modified = true;
+    seededKeys.push('ota_classes');
   }
 
-  // 3. Ensure Subjects
   // 3. Ensure Subjects & Purge invalid stream definitions
   if (!store.keys['ota_subjects_v2'] || (Array.isArray(store.keys['ota_subjects_v2']) && store.keys['ota_subjects_v2'].length === 0) || Object.keys(store.keys['ota_subjects_v2']).length === 0) {
     store.keys['ota_subjects_v2'] = [...ALL_SUBJECTS];
     modified = true;
+    seededKeys.push('ota_subjects_v2');
   } else {
     let currentSubs = Array.isArray(store.keys['ota_subjects_v2']) ? store.keys['ota_subjects_v2'] : Object.values(store.keys['ota_subjects_v2']);
     // Strictly purge eco_sci and yor_sci (Yoruba and Economics are strictly BC subjects!)
@@ -418,6 +425,7 @@ function seedDefaultStoreData() {
     if (cleanSubs.length !== currentSubs.length) {
       store.keys['ota_subjects_v2'] = cleanSubs;
       modified = true;
+      seededKeys.push('ota_subjects_v2');
     }
   }
 
@@ -432,9 +440,11 @@ function seedDefaultStoreData() {
   if (!store.keys['ota_rooms'] || (Array.isArray(store.keys['ota_rooms']) && store.keys['ota_rooms'].length === 0) || Object.keys(store.keys['ota_rooms']).length === 0) {
     store.keys['ota_rooms'] = defaultRooms;
     modified = true;
+    seededKeys.push('ota_rooms');
   } else if (!Array.isArray(store.keys['ota_rooms'])) {
     store.keys['ota_rooms'] = Object.values(store.keys['ota_rooms']);
     modified = true;
+    seededKeys.push('ota_rooms');
   }
 
   // 5. Ensure Teachers - Strictly NO fake or hardcoded teachers!
@@ -483,6 +493,7 @@ function seedDefaultStoreData() {
   if (!store.keys['ota_settings_v3'] || typeof store.keys['ota_settings_v3'] !== 'object' || Object.keys(store.keys['ota_settings_v3']).length === 0) {
     store.keys['ota_settings_v3'] = defaultSettings;
     modified = true;
+    seededKeys.push('ota_settings_v3');
   } else {
     for (const [sk, sv] of Object.entries(defaultSettings)) {
       if (store.keys['ota_settings_v3'][sk] === undefined) {
@@ -519,11 +530,13 @@ function seedDefaultStoreData() {
       }
     }
     modified = true;
+    seededKeys.push('ota_timetable_metadata_v1');
   }
 
   if (modified) {
     console.log('[Server Seed] Seeded default baseline store data in memory.');
   }
+  return { modified, seededKeys: Array.from(new Set(seededKeys)) };
 }
 
 // --- ENCRYPTED SERVER CREDENTIALS VAULT FOR MULTI-CONTAINER AUTHENTICATION ---
@@ -1856,6 +1869,23 @@ function setupServerFirestoreListeners() {
       const normalizedIncoming = Array.isArray(data.payload)
         ? enforceListRetentionAndBudget(key, data.payload)
         : data.payload;
+      // Guard baseline catalog collections from being wiped by a spurious empty array snapshot
+      const BASELINE_PROTECTED_KEYS = new Set([
+        'ota_subjects_v2',
+        'ota_classes',
+        'ota_rooms',
+        'ota_schools_v1',
+        'ota_admins'
+      ]);
+      if (
+        BASELINE_PROTECTED_KEYS.has(key) &&
+        Array.isArray(normalizedIncoming) &&
+        normalizedIncoming.length === 0 &&
+        Array.isArray(store.keys[key]) &&
+        store.keys[key].length > 0
+      ) {
+        return;
+      }
       if (JSON.stringify(store.keys[key]) !== JSON.stringify(normalizedIncoming)) {
         store.keys[key] = normalizedIncoming;
         storeModified = true;
@@ -3545,6 +3575,20 @@ ${icsEvents}END:VCALENDAR`;
   res.send(icsBody);
 });
 
+function mergeListItemSafely(existing: any, incoming: any, id: string): any {
+  if (!existing || typeof existing !== 'object' || !incoming || typeof incoming !== 'object') {
+    return incoming;
+  }
+  const merged: any = { ...existing, ...incoming, id: incoming.id || existing.id || id };
+  if (Array.isArray(merged.eligibleClassIds) && merged.eligibleClassIds.length === 0) {
+    delete merged.eligibleClassIds;
+  }
+  if (Array.isArray(merged.eligibleSubjectIds) && merged.eligibleSubjectIds.length === 0) {
+    delete merged.eligibleSubjectIds;
+  }
+  return merged;
+}
+
 function applyItemUpdate(k: string, id: string, itemData: any, isDelete: boolean) {
   if (LIST_KEYS.includes(k)) {
     let currentArray: any[] = [];
@@ -3559,13 +3603,9 @@ function applyItemUpdate(k: string, id: string, itemData: any, isDelete: boolean
     } else {
       const idx = currentArray.findIndex((item: any) => item && item.id === id);
       if (idx >= 0) {
-        if (currentArray[idx] && typeof currentArray[idx] === 'object' && itemData && typeof itemData === 'object') {
-          currentArray[idx] = { ...currentArray[idx], ...itemData, id: itemData.id || currentArray[idx].id || id };
-        } else {
-          currentArray[idx] = itemData;
-        }
+        currentArray[idx] = mergeListItemSafely(currentArray[idx], itemData, id);
       } else {
-        currentArray.push(itemData);
+        currentArray.push(mergeListItemSafely(null, itemData, id));
       }
       store.keys[k] = enforceListRetentionAndBudget(k, currentArray);
     }
@@ -3998,15 +4038,25 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
         }
         if (LIST_KEYS.includes(k)) {
           const itemPayload = (k === 'ota_teachers_v3' && val) ? sanitizeTeacherRecord(val, false) : val;
-          const txUpdated = await updateOtaStoreListInFirestore(k, (list: any[]) => {
-            if (itemPayload === null || itemPayload === undefined) {
-              return list.filter((i: any) => i && i.id !== id);
-            }
-            const idx = list.findIndex((i: any) => i && i.id === id);
-            if (idx >= 0) list[idx] = { ...list[idx], ...itemPayload };
-            else list.push(itemPayload);
-            return list;
-          });
+          const memSeedRaw = Array.isArray(store.keys[k]) ? store.keys[k] : Object.values(store.keys[k] || {});
+          const memSeed = (k === 'ota_teachers_v3')
+            ? memSeedRaw.map((t: any) => sanitizeTeacherRecord(t, false))
+            : (k === 'ota_admins')
+              ? memSeedRaw.map(sanitizeAdminRecord)
+              : memSeedRaw;
+          const txUpdated = await updateOtaStoreListInFirestore(
+            k,
+            (list: any[]) => {
+              if (itemPayload === null || itemPayload === undefined) {
+                return list.filter((i: any) => i && i.id !== id);
+              }
+              const idx = list.findIndex((i: any) => i && i.id === id);
+              if (idx >= 0) list[idx] = mergeListItemSafely(list[idx], itemPayload, id);
+              else list.push(mergeListItemSafely(null, itemPayload, id));
+              return list;
+            },
+            { fallbackIfMissing: memSeed, allowEmpty: isRemoval }
+          );
           if (txUpdated && !isFirestoreKeyWriteActive(k)) {
             if (k === 'ota_teachers_v3') {
               const curList = Array.isArray(store.keys[k]) ? store.keys[k] : Object.values(store.keys[k] || {});
@@ -4053,13 +4103,23 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
       }
       if (LIST_KEYS.includes(key)) {
         const itemPayload = (key === 'ota_teachers_v3' && data) ? sanitizeTeacherRecord(data, false) : data;
-        const txUpdated = await updateOtaStoreListInFirestore(key, (list: any[]) => {
-          if (isDelete) return list.filter((i: any) => i && i.id !== item_id);
-          const idx = list.findIndex((i: any) => i && i.id === item_id);
-          if (idx >= 0) list[idx] = { ...list[idx], ...itemPayload };
-          else list.push(itemPayload);
-          return list;
-        });
+        const memSeedRaw = Array.isArray(store.keys[key]) ? store.keys[key] : Object.values(store.keys[key] || {});
+        const memSeed = (key === 'ota_teachers_v3')
+          ? memSeedRaw.map((t: any) => sanitizeTeacherRecord(t, false))
+          : (key === 'ota_admins')
+            ? memSeedRaw.map(sanitizeAdminRecord)
+            : memSeedRaw;
+        const txUpdated = await updateOtaStoreListInFirestore(
+          key,
+          (list: any[]) => {
+            if (isDelete) return list.filter((i: any) => i && i.id !== item_id);
+            const idx = list.findIndex((i: any) => i && i.id === item_id);
+            if (idx >= 0) list[idx] = mergeListItemSafely(list[idx], itemPayload, item_id);
+            else list.push(mergeListItemSafely(null, itemPayload, item_id));
+            return list;
+          },
+          { fallbackIfMissing: memSeed, allowEmpty: !!isDelete }
+        );
         if (txUpdated && !isFirestoreKeyWriteActive(key)) {
           if (key === 'ota_teachers_v3') {
             const curList = Array.isArray(store.keys[key]) ? store.keys[key] : Object.values(store.keys[key] || {});
@@ -7106,13 +7166,23 @@ function startServer() {
       if (hydrationTimeoutId) clearTimeout(hydrationTimeoutId);
       const pwMigrated = runPasswordMigration();
       const preSeedTeachersCount = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'].length : 0;
-      seedDefaultStoreData();
+      const { seededKeys } = seedDefaultStoreData();
       const postSeedTeachersCount = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'].length : 0;
       populateServerVaultFromMemory();
       if (hydrated && (pwMigrated || postSeedTeachersCount !== preSeedTeachersCount)) {
         await syncTeachersAndVaultToFirestore().catch(() => {});
         if (pwMigrated && store.keys['ota_admins']) {
           await syncOtaStoreDocToFirestore('ota_admins', (Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins'])).map(sanitizeAdminRecord)).catch(() => {});
+        }
+      }
+      if (hydrated && seededKeys.length > 0) {
+        const PERSISTABLE_BASELINE_KEYS = ['ota_schools_v1', 'ota_classes', 'ota_subjects_v2', 'ota_rooms', 'ota_settings_v3', 'ota_timetable_metadata_v1'];
+        for (const seedKey of seededKeys) {
+          if (seedKey === 'ota_admins' && !pwMigrated && store.keys['ota_admins']) {
+            await syncOtaStoreDocToFirestore('ota_admins', (Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins'])).map(sanitizeAdminRecord)).catch(() => {});
+          } else if (PERSISTABLE_BASELINE_KEYS.includes(seedKey) && store.keys[seedKey] !== undefined) {
+            await syncOtaStoreDocToFirestore(seedKey, store.keys[seedKey]).catch(() => {});
+          }
         }
       }
       await runStartupPreservationAndMigrations(hydrated);

@@ -208,7 +208,8 @@ export function syncOtaStoreDocToFirestore(key: string, payload: any): Promise<b
 
 export function updateOtaStoreListInFirestore<T = any>(
   key: string,
-  mutator: (currentList: T[]) => T[]
+  mutator: (currentList: T[]) => T[],
+  options?: { fallbackIfMissing?: T[]; allowEmpty?: boolean }
 ): Promise<T[] | null> {
   return enqueueFirestoreKeyWrite(key, async () => {
     const normalizeList = (raw: any): T[] => {
@@ -217,13 +218,26 @@ export function updateOtaStoreListInFirestore<T = any>(
       return [];
     };
 
+    const resolveStartingList = (exists: boolean, rawPayload: any): T[] => {
+      const remoteList = exists ? normalizeList(rawPayload) : [];
+      if (
+        remoteList.length === 0 &&
+        !options?.allowEmpty &&
+        Array.isArray(options?.fallbackIfMissing) &&
+        options!.fallbackIfMissing!.length > 0
+      ) {
+        return JSON.parse(JSON.stringify(options!.fallbackIfMissing!));
+      }
+      return remoteList;
+    };
+
     const runOnce = async (): Promise<T[] | null> => {
       const now = nextMonotonicWriteTimestamp(key);
       if (credential && adminDb) {
         const docRef = adminDb.collection('ota_app_store').doc(key);
         return await adminDb.runTransaction(async (tx) => {
           const snap = await tx.get(docRef);
-          const current = snap.exists ? normalizeList(snap.data()?.payload) : [];
+          const current = resolveStartingList(snap.exists, snap.exists ? snap.data()?.payload : undefined);
           const mutated = JSON.parse(JSON.stringify(mutator([...current])));
           const next = enforceListRetentionAndBudget(key, Array.isArray(mutated) ? mutated : []);
           tx.set(docRef, { payload: next, updatedAt: now });
@@ -234,7 +248,7 @@ export function updateOtaStoreListInFirestore<T = any>(
         const docRef = clientDoc(clientDb, 'ota_app_store', key);
         return await clientRunTransaction(clientDb, async (tx) => {
           const snap = await tx.get(docRef);
-          const current = snap.exists() ? normalizeList(snap.data()?.payload) : [];
+          const current = resolveStartingList(snap.exists(), snap.exists() ? snap.data()?.payload : undefined);
           const mutated = JSON.parse(JSON.stringify(mutator([...current])));
           const next = enforceListRetentionAndBudget(key, Array.isArray(mutated) ? mutated : []);
           tx.set(docRef, { payload: next, updatedAt: now });

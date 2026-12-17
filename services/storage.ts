@@ -3,7 +3,7 @@ import { ALL_SUBJECTS, ALL_CLASSES } from '../constants';
 import { getSubjectStream, getClassStream } from './curriculum_eligibility';
 import { validateAutomatedSwap } from './clashDetection';
 import bcrypt from 'bcryptjs';
-import { db, doc, setDoc, deleteDoc, getDocs, onSnapshot, collection, runTransaction, auth, signInWithCustomToken } from './firebase';
+import { auth, signInWithCustomToken } from './firebase';
 import { enforceListRetentionAndBudget, MAX_PROFILE_PICTURE_CHARS } from './retention';
 
 const KEYS = {
@@ -125,9 +125,24 @@ purgeLegacyLocalStorage();
 const keyVersions = new Map<string, number>();
 let globalStoreVersion = 0;
 
+const parsedCache = new Map<string, { sig: string; value: any }>();
+let teacherPictureMapCache: { version: number; map: Map<string, string | undefined> } | null = null;
+
 function bumpKeyVersion(key: string): void {
   globalStoreVersion += 1;
   keyVersions.set(key, (keyVersions.get(key) || 0) + 1);
+  parsedCache.delete(key);
+  if (key === KEYS.TEACHERS) {
+    teacherPictureMapCache = null;
+  }
+  if (key === KEYS.CURRENT_SCHOOL || key === KEYS.SCHOOLS) {
+    parsedCache.delete(KEYS.CURRENT_SCHOOL);
+    parsedCache.delete(KEYS.SUBJECTS);
+  }
+}
+
+function getKeySig(key: string): string {
+  return String(keyVersions.get(key) || 0);
 }
 
 function memGet(key: string): string | null {
@@ -192,8 +207,22 @@ class CloudSync {
   private notifyTimer: any = null;
   private pendingNotifyIndicator = false;
   private visibilityListenerBound = false;
+  private keyWriteQueues = new Map<string, Promise<void>>();
   public lastFirestoreTimestamps: Record<string, number> = {};
   public lastLocalTimetableMutation = 0;
+
+  private enqueueKeyOp(key: string, fn: () => Promise<void>): Promise<void> {
+    const prev = this.keyWriteQueues.get(key) || Promise.resolve();
+    const next = prev.then(fn, fn);
+    const cleanup = next.then(() => undefined, () => undefined);
+    this.keyWriteQueues.set(key, cleanup);
+    cleanup.then(() => {
+      if (this.keyWriteQueues.get(key) === cleanup) {
+        this.keyWriteQueues.delete(key);
+      }
+    });
+    return next;
+  }
 
   private getDeletedTeacherIds(): string[] {
     const now = Date.now();
@@ -217,9 +246,10 @@ class CloudSync {
 
   constructor() {
     if (typeof window !== 'undefined') {
-      this.hydrateFromFirestore().catch(() => {});
-      this.fetchLatestFromApi(true).catch(() => {});
-      this.initFirebaseSync();
+      setTimeout(() => this.markReady(), 1200);
+      this.fetchLatestFromApi(true).catch(() => {
+        this.markReady();
+      });
       this.initSSESync();
       this.startFallbackSyncLoop();
     }
@@ -253,50 +283,6 @@ class CloudSync {
       this.ready = true;
       this.readyListeners.forEach(l => l());
       this.readyListeners = [];
-    }
-  }
-
-  private async hydrateFromFirestore(): Promise<void> {
-    try {
-      const [appSnap, schoolsSnap] = await Promise.all([
-        getDocs(collection(db, 'ota_app_store')),
-        getDocs(collection(db, 'schools'))
-      ]);
-      this.updateConnectionStatus(undefined, true);
-
-      const incomingKeys: Record<string, any> = {};
-      appSnap.docs.forEach((docSnap) => {
-        const key = docSnap.id;
-        if (isInternalFirestoreKey(key) || !SYNC_KEYS.includes(key)) return;
-        const data = docSnap.data();
-        if (data && data.payload !== undefined) {
-          incomingKeys[key] = data.payload;
-        }
-      });
-
-      if (!schoolsSnap.empty) {
-        const existingSchools = Array.isArray(incomingKeys[KEYS.SCHOOLS])
-          ? [...incomingKeys[KEYS.SCHOOLS]]
-          : safeParseArray<School>(memGet(KEYS.SCHOOLS), []);
-        schoolsSnap.docs.forEach((sDoc) => {
-          const sData = sDoc.data();
-          if (sData && sData.id && (sData.id === 'ota_total_academy' || String(sData.id).startsWith('sch_'))) {
-            const idx = existingSchools.findIndex((x: any) => x && x.id === sData.id);
-            if (idx >= 0) existingSchools[idx] = sData as School;
-            else existingSchools.push(sData as School);
-          }
-        });
-        incomingKeys[KEYS.SCHOOLS] = existingSchools;
-      }
-
-      const changed = this.applyKeysToStore(incomingKeys, 'FIRESTORE');
-      this.markReady();
-      if (changed) {
-        this.notify(false);
-      }
-    } catch (err) {
-      this.logSyncError('hydrateFromFirestore', err);
-      this.markReady();
     }
   }
 
@@ -467,6 +453,20 @@ class CloudSync {
             });
         }
 
+        const BASELINE_PROTECTED_KEYS = new Set<string>([
+          KEYS.SUBJECTS,
+          KEYS.CLASSES,
+          KEYS.ROOMS,
+          KEYS.SCHOOLS,
+          KEYS.ADMINS
+        ]);
+        if (BASELINE_PROTECTED_KEYS.has(k) && items.length === 0) {
+          const existingArr = safeParseArray(memGet(k), []);
+          if (existingArr.length > 0 && source === 'FIRESTORE') {
+            return;
+          }
+        }
+
         const valStr = JSON.stringify(items);
         if (valStr !== memGet(k)) {
           memSet(k, valStr);
@@ -616,7 +616,7 @@ class CloudSync {
     }
   }
 
-  private async pushToServerApi(payloadObj: { key?: string; item_id?: string; data?: any; isDelete?: boolean; updates?: Record<string, any> }) {
+  private async pushToServerApi(payloadObj: { key?: string; item_id?: string; data?: any; isDelete?: boolean; updates?: Record<string, any> }): Promise<boolean> {
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       const token = memGet(KEYS.AUTH_TOKEN);
@@ -632,92 +632,15 @@ class CloudSync {
         if (data && data.version) {
           this.serverSyncVersion = Math.max(this.serverSyncVersion, data.version);
         }
+        return true;
       }
-    } catch {}
-  }
-
-  private initFirebaseSync() {
-    setTimeout(() => this.markReady(), 1200);
-
-    // Subscribe live to the entire ota_app_store collection so ALL synced features reflect instantly
-    try {
-      onSnapshot(collection(db, 'ota_app_store'), (snapshot) => {
-        this.updateConnectionStatus(undefined, true);
-        this.markReady();
-
-        const incomingBatch: Record<string, any> = {};
-        snapshot.docChanges().forEach((change) => {
-          const k = change.doc.id;
-          if (isInternalFirestoreKey(k) || !SYNC_KEYS.includes(k)) return;
-
-          if (change.type === 'removed') {
-            incomingBatch[k] = null;
-            return;
-          }
-
-          const data = change.doc.data();
-          if (data && data.payload !== undefined) {
-            this.lastFirestoreTimestamps[k] = data.updatedAt || Date.now();
-            incomingBatch[k] = data.payload;
-          }
-        });
-
-        if (Object.keys(incomingBatch).length > 0) {
-          const changed = this.applyKeysToStore(incomingBatch, 'FIRESTORE');
-          if (changed) {
-            this.notify(true);
-          }
-        }
-      }, (err) => {
-        this.logSyncError('onSnapshot(ota_app_store)', err);
-      });
-    } catch (err) {
-      this.logSyncError('collectionListener(ota_app_store)', err);
-    }
-
-    // Subscribe live to /schools collection so institutions added from any device appear everywhere
-    try {
-      onSnapshot(collection(db, 'schools'), (snapshot) => {
-        this.updateConnectionStatus(undefined, true);
-        const existingSchools = safeParseArray<School>(memGet(KEYS.SCHOOLS), []);
-        let modified = false;
-
-        snapshot.docChanges().forEach((change) => {
-          const sData = change.doc.data();
-          const sId = sData?.id || change.doc.id;
-          if (!sId || sId === 'ota_total_academy') return;
-
-          if (change.type === 'removed') {
-            const next = existingSchools.filter(s => s && s.id !== sId);
-            if (next.length !== existingSchools.length) {
-              existingSchools.splice(0, existingSchools.length, ...next);
-              modified = true;
-            }
-          } else if (sData && sData.name) {
-            const idx = existingSchools.findIndex(s => s && s.id === sId);
-            if (idx >= 0) {
-              if (JSON.stringify(existingSchools[idx]) !== JSON.stringify(sData)) {
-                existingSchools[idx] = sData as School;
-                modified = true;
-              }
-            } else {
-              existingSchools.push(sData as School);
-              modified = true;
-            }
-          }
-        });
-
-        if (modified) {
-          memSet(KEYS.SCHOOLS, JSON.stringify(existingSchools));
-          this.notify(true);
-        }
-      }, (err) => {
-        this.logSyncError('onSnapshot(schools)', err);
-      });
-    } catch (err) {
-      this.logSyncError('collectionListener(schools)', err);
+      return false;
+    } catch {
+      return false;
     }
   }
+
+  // Direct client Firestore listeners are disabled by firestore.rules; Express API + SSE handle real-time sync.
 
   onReady(listener: () => void) {
     if (this.ready) listener();
@@ -784,93 +707,81 @@ class CloudSync {
   async pushItem(key: string, id: string, item: any, skipNotify: boolean = false) {
     if (!skipNotify) this.notify();
     const safeItemForCloud = key === KEYS.TEACHERS ? sanitizeTeacherForFirestore(item) : item;
-    this.pushToServerApi({ key, item_id: id, data: safeItemForCloud });
+    const preMutationArr: any[] = safeParseArray(memGet(key), []);
+    const nextLocalArr = [...preMutationArr];
+    const idx = nextLocalArr.findIndex((i: any) => i && i.id === id);
+    if (idx >= 0) nextLocalArr[idx] = item;
+    else nextLocalArr.push(item);
+    const boundedLocalArr = enforceListRetentionAndBudget(key, nextLocalArr);
+    memSet(key, JSON.stringify(boundedLocalArr));
 
-    try {
-      const dataStr = memGet(key);
-      const arr: any[] = safeParseArray(dataStr, []);
-      const idx = arr.findIndex((i: any) => i && i.id === id);
-      if (idx >= 0) arr[idx] = item;
-      else arr.push(item);
-      const boundedLocalArr = enforceListRetentionAndBudget(key, arr);
-      memSet(key, JSON.stringify(boundedLocalArr));
-
-      const cleanCloudItem = JSON.parse(JSON.stringify(safeItemForCloud));
-      const now = Date.now();
-      this.lastFirestoreTimestamps[key] = now;
-
-      await runTransaction(db, async (tx) => {
-        const docRef = doc(db, 'ota_app_store', key);
-        const snap = await tx.get(docRef);
-        const existingRaw = snap.exists() ? snap.data()?.payload : null;
-        let currentArr: any[] = Array.isArray(existingRaw)
-          ? [...existingRaw]
-          : (existingRaw && typeof existingRaw === 'object' ? Object.values(existingRaw) : []);
-        currentArr = currentArr.filter(x => x && typeof x === 'object');
-        const cIdx = currentArr.findIndex((i: any) => i && i.id === id);
-        if (cIdx >= 0) currentArr[cIdx] = cleanCloudItem;
-        else currentArr.push(cleanCloudItem);
-        currentArr = enforceListRetentionAndBudget(key, currentArr);
-        tx.set(docRef, { payload: currentArr, updatedAt: now });
-      });
-    } catch (e) {
-      this.logSyncError(`pushItem(${key}, ${id})`, e);
-    }
+    return this.enqueueKeyOp(key, async () => {
+      try {
+        const cleanCloudItem = JSON.parse(JSON.stringify(safeItemForCloud));
+        const apiOk = await this.pushToServerApi({ key, item_id: id, data: cleanCloudItem });
+        if (apiOk) {
+          this.lastFirestoreTimestamps[key] = Date.now();
+        } else {
+          this.logSyncError(`pushItem(${key}, ${id})`, new Error('Server API sync failed'));
+        }
+      } catch (e) {
+        this.logSyncError(`pushItem(${key}, ${id})`, e);
+      }
+    });
   }
 
   async deleteItem(key: string, id: string, skipNotify: boolean = false) {
     if (!skipNotify) this.notify();
-    this.pushToServerApi({ key, item_id: id, isDelete: true });
+    const preMutationArr: any[] = safeParseArray(memGet(key), []);
+    const nextLocalArr = preMutationArr.filter((i: any) => i && i.id !== id);
+    memSet(key, JSON.stringify(nextLocalArr));
 
-    try {
-      const dataStr = memGet(key);
-      let arr: any[] = safeParseArray(dataStr, []);
-      arr = arr.filter((i: any) => i && i.id !== id);
-      memSet(key, JSON.stringify(arr));
-
-      const now = Date.now();
-      this.lastFirestoreTimestamps[key] = now;
-
-      await runTransaction(db, async (tx) => {
-        const docRef = doc(db, 'ota_app_store', key);
-        const snap = await tx.get(docRef);
-        const existingRaw = snap.exists() ? snap.data()?.payload : null;
-        let currentArr: any[] = Array.isArray(existingRaw)
-          ? [...existingRaw]
-          : (existingRaw && typeof existingRaw === 'object' ? Object.values(existingRaw) : []);
-        currentArr = currentArr.filter((i: any) => i && i.id !== id);
-        tx.set(docRef, { payload: currentArr, updatedAt: now });
-      });
-    } catch (e) {
-      this.logSyncError(`deleteItem(${key}, ${id})`, e);
-    }
+    return this.enqueueKeyOp(key, async () => {
+      try {
+        const apiOk = await this.pushToServerApi({ key, item_id: id, isDelete: true });
+        if (apiOk) {
+          this.lastFirestoreTimestamps[key] = Date.now();
+        } else {
+          this.logSyncError(`deleteItem(${key}, ${id})`, new Error('Server API delete failed'));
+        }
+      } catch (e) {
+        this.logSyncError(`deleteItem(${key}, ${id})`, e);
+      }
+    });
   }
 
   async pushObject(key: string, obj: any, skipNotify: boolean = false) {
     if (!skipNotify) this.notify();
-    this.pushToServerApi({ key, data: obj });
-
-    try {
-      const cleanObj = obj !== undefined && obj !== null && typeof obj === 'object'
-        ? JSON.parse(JSON.stringify(obj))
-        : obj;
-      const now = Date.now();
-      this.lastFirestoreTimestamps[key] = now;
-      await setDoc(doc(db, 'ota_app_store', key), { payload: cleanObj, updatedAt: now });
-    } catch (e) {
-      this.logSyncError(`pushObject(${key})`, e);
-    }
+    return this.enqueueKeyOp(key, async () => {
+      try {
+        const cleanObj = obj !== undefined && obj !== null && typeof obj === 'object'
+          ? JSON.parse(JSON.stringify(obj))
+          : obj;
+        const apiOk = await this.pushToServerApi({ key, data: cleanObj });
+        const now = Date.now();
+        this.lastFirestoreTimestamps[key] = now;
+        if (!apiOk) {
+          this.logSyncError(`pushObject(${key})`, new Error('Server API sync failed'));
+        }
+      } catch (e) {
+        this.logSyncError(`pushObject(${key})`, e);
+      }
+    });
   }
 
   async deleteKey(key: string, skipNotify: boolean = false) {
     memRemove(key);
     if (!skipNotify) this.notify();
-    this.pushToServerApi({ key, isDelete: true });
-    try {
-      await deleteDoc(doc(db, 'ota_app_store', key));
-    } catch (e) {
-      this.logSyncError(`deleteKey(${key})`, e);
-    }
+    return this.enqueueKeyOp(key, async () => {
+      try {
+        const apiOk = await this.pushToServerApi({ key, isDelete: true });
+        if (!apiOk) {
+          this.logSyncError(`deleteKey(${key})`, new Error('Server API deleteKey failed'));
+        }
+      } catch (e) {
+        this.logSyncError(`deleteKey(${key})`, e);
+      }
+    });
   }
 
   async pushUpdates(updates: Record<string, any>, skipNotify: boolean = false) {
@@ -888,8 +799,6 @@ class CloudSync {
       }
     }
 
-    this.pushToServerApi({ updates: safeUpdates });
-
     const keysToSync = new Set<string>();
     Object.keys(updates).forEach(pathKey => {
       const rootKey = pathKey.split('.')[0];
@@ -898,45 +807,17 @@ class CloudSync {
       }
     });
 
-    const sortedKeys = Array.from(keysToSync).sort((a, b) => {
-      if (a === KEYS.TIMETABLE) return -1;
-      if (b === KEYS.TIMETABLE) return 1;
-      return 0;
-    });
-
-    for (const key of sortedKeys) {
-      try {
-        const dataStr = memGet(key);
-        if (dataStr) {
-          let payload = JSON.parse(dataStr);
-          if (key !== KEYS.TIMETABLE && key !== KEYS.TIMETABLE_DRAFT && key !== KEYS.TIMETABLE_METADATA && key !== KEYS.SETTINGS && key !== KEYS.THEME) {
-            payload = safeParseArray(dataStr, []);
-          }
-          if (key === KEYS.TEACHERS && Array.isArray(payload)) {
-            payload = payload.map(sanitizeTeacherForFirestore);
-          }
-          if (Array.isArray(payload)) {
-            payload = enforceListRetentionAndBudget(key, payload);
-          }
-          const cleanPayload = JSON.parse(JSON.stringify(payload));
-          const now = Date.now();
-          this.lastFirestoreTimestamps[key] = now;
-          await setDoc(doc(db, 'ota_app_store', key), { payload: cleanPayload, updatedAt: now });
-        }
-      } catch (err) {
-        this.logSyncError(`pushUpdates(${key})`, err);
-      }
+    const apiOk = await this.pushToServerApi({ updates: safeUpdates });
+    if (apiOk) {
+      const now = Date.now();
+      keysToSync.forEach(k => { this.lastFirestoreTimestamps[k] = now; });
+    } else {
+      this.logSyncError('pushUpdates', new Error('Server API bulk update failed'));
     }
   }
 
   async resetServer() {
-    try {
-      for (const key of SYNC_KEYS) {
-        await deleteDoc(doc(db, 'ota_app_store', key));
-      }
-    } catch (e) {
-      this.logSyncError('resetServer', e);
-    }
+    // Handled authoritatively via /api/sync/reset
   }
 }
 
@@ -1013,7 +894,9 @@ export const storage = {
       category: level,
       level,
       stream,
-      eligibleClassIds: Array.isArray(sub.eligibleClassIds) ? sub.eligibleClassIds : undefined,
+      eligibleClassIds: Array.isArray(sub.eligibleClassIds) && sub.eligibleClassIds.length > 0
+        ? Array.from(new Set(sub.eligibleClassIds))
+        : undefined,
       isCore: !!sub.isCore,
       defaultPeriodCount: periodsPerWeek,
       periodsPerWeek,
@@ -1037,7 +920,9 @@ export const storage = {
       category: level,
       level,
       stream,
-      eligibleSubjectIds: Array.isArray(cls.eligibleSubjectIds) ? cls.eligibleSubjectIds : undefined,
+      eligibleSubjectIds: Array.isArray(cls.eligibleSubjectIds) && cls.eligibleSubjectIds.length > 0
+        ? Array.from(new Set(cls.eligibleSubjectIds))
+        : undefined,
       gradeLevel: cls.gradeLevel,
       assignedTeacherId: cls.assignedTeacherId,
       roomNumber: cls.roomNumber
@@ -1046,14 +931,22 @@ export const storage = {
 
   // --- CLASSES ---
   getClasses: (): Class[] => {
+    const sig = getKeySig(KEYS.CLASSES);
+    const cached = parsedCache.get(KEYS.CLASSES);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
     const data = memGet(KEYS.CLASSES);
     const rawClasses = safeParseArray<any>(data, []);
+    let result: Class[];
     if (rawClasses.length > 0) {
-      return rawClasses.map(c => storage.normalizeClass(c));
+      result = rawClasses.map(c => storage.normalizeClass(c));
+    } else {
+      result = ALL_CLASSES.map(c => storage.normalizeClass(c));
+      memSet(KEYS.CLASSES, JSON.stringify(result));
     }
-    const initial = ALL_CLASSES.map(c => storage.normalizeClass(c));
-    memSet(KEYS.CLASSES, JSON.stringify(initial));
-    return initial;
+    parsedCache.set(KEYS.CLASSES, { sig: getKeySig(KEYS.CLASSES), value: result });
+    return [...result];
   },
   getClassesByLevel: (level: AcademicLevel): Class[] => {
     return storage.getClasses().filter(c => c.level === level);
@@ -1065,7 +958,10 @@ export const storage = {
     if (idx >= 0) classes[idx] = normalized;
     else classes.push(normalized);
     memSet(KEYS.CLASSES, JSON.stringify(classes));
-    cloud.pushItem(KEYS.CLASSES, normalized.id, normalized);
+    cloud.pushItem(KEYS.CLASSES, normalized.id, {
+      ...normalized,
+      eligibleSubjectIds: normalized.eligibleSubjectIds ?? []
+    });
   },
   deleteClass: (id: string) => {
     const classes = storage.getClasses();
@@ -1076,30 +972,40 @@ export const storage = {
 
   // --- SUBJECTS ---
   getSubjects: (): Subject[] => {
-    const data = memGet(KEYS.SUBJECTS);
-    const rawSubjects = safeParseArray<any>(data, []);
     const currentSchool = storage.getCurrentSchool();
     const isOta = !currentSchool || currentSchool.isOta || currentSchool.code === 'OTA' || currentSchool.id === 'ota_total_academy';
+    const sig = `${getKeySig(KEYS.SUBJECTS)}:${isOta ? 1 : 0}`;
+    const cached = parsedCache.get(KEYS.SUBJECTS);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+
+    const data = memGet(KEYS.SUBJECTS);
+    const rawSubjects = safeParseArray<any>(data, []);
+    let result: Subject[];
 
     if (rawSubjects.length > 0) {
-      // Read-time normalization without silently mutating persisted period counts
       const normalized = rawSubjects
         .filter(s => s && (s.id || s.name))
         .filter(s => s.id !== 'eco_sci' && s.id !== 'yor_sci')
         .map(s => storage.normalizeSubject(s));
 
       if (isOta) {
-        return normalized.filter(s => {
+        result = normalized.filter(s => {
           const code = (s.code || s.id || s.name || '').toUpperCase();
           const name = (s.name || '').toUpperCase();
           return !(code.startsWith('GEOG') || code.startsWith('GEO') || name.includes('GEOGRAPHY'));
         });
+      } else {
+        result = normalized;
       }
-      return normalized;
+    } else {
+      result = ALL_SUBJECTS.map(s => storage.normalizeSubject(s));
+      memSet(KEYS.SUBJECTS, JSON.stringify(result));
     }
-    const initial = ALL_SUBJECTS.map(s => storage.normalizeSubject(s));
-    memSet(KEYS.SUBJECTS, JSON.stringify(initial));
-    return initial;
+
+    parsedCache.set(KEYS.SUBJECTS, { sig: `${getKeySig(KEYS.SUBJECTS)}:${isOta ? 1 : 0}`, value: result });
+    return [...result];
   },
   getSubjectsByLevel: (level: AcademicLevel): Subject[] => {
     return storage.getSubjects().filter(s => s.level === level);
@@ -1111,7 +1017,27 @@ export const storage = {
     if (idx >= 0) subjects[idx] = normalized;
     else subjects.push(normalized);
     memSet(KEYS.SUBJECTS, JSON.stringify(subjects));
-    cloud.pushItem(KEYS.SUBJECTS, normalized.id, normalized);
+    cloud.pushItem(KEYS.SUBJECTS, normalized.id, {
+      ...normalized,
+      eligibleClassIds: normalized.eligibleClassIds ?? []
+    });
+  },
+  saveSubjects: (subsToUpdate: Subject[]) => {
+    if (!Array.isArray(subsToUpdate) || subsToUpdate.length === 0) return;
+    const subjects = storage.getSubjects();
+    const updates: Record<string, any> = {};
+    for (const sub of subsToUpdate) {
+      const normalized = storage.normalizeSubject(sub);
+      const idx = subjects.findIndex(s => s.id === normalized.id);
+      if (idx >= 0) subjects[idx] = normalized;
+      else subjects.push(normalized);
+      updates[`${KEYS.SUBJECTS}.${normalized.id}`] = {
+        ...normalized,
+        eligibleClassIds: normalized.eligibleClassIds ?? []
+      };
+    }
+    memSet(KEYS.SUBJECTS, JSON.stringify(subjects));
+    cloud.pushUpdates(updates);
   },
   deleteSubject: (id: string) => {
     const subjects = storage.getSubjects();
@@ -1225,32 +1151,52 @@ export const storage = {
   // --- TEACHERS ---
   getTeachers: (): Teacher[] => {
     const deletedIds = storage.getDeletedTeacherIds();
+    const sig = `${getKeySig(KEYS.TEACHERS)}:${deletedIds.join(',')}`;
+    const cached = parsedCache.get(KEYS.TEACHERS);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+
     const data = memGet(KEYS.TEACHERS);
     let teachers: Teacher[] = safeParseArray<Teacher>(data, []);
     if (!teachers) teachers = [];
 
-    teachers = teachers.filter(t => {
-      if (!t || !t.id || deletedIds.includes(t.id)) return false;
-      if (t.isTestRecord === true || t.isSyntheticTest === true) return false;
-      const id = String(t.id || '').toLowerCase();
-      if (id.startsWith('tch_demo_') || id === 't_1793095260406_a8f1a4' || id === 't_1793633708715_af1a80') return false;
-      return true;
-    });
+    teachers = teachers
+      .filter(t => {
+        if (!t || !t.id || deletedIds.includes(t.id)) return false;
+        if (t.isTestRecord === true || t.isSyntheticTest === true) return false;
+        const id = String(t.id || '').toLowerCase();
+        if (id.startsWith('tch_demo_') || id === 't_1793095260406_a8f1a4' || id === 't_1793633708715_af1a80') return false;
+        return true;
+      })
+      .map(t => {
+        if (t && t.isApproved === undefined && t.approvalStatus === undefined) {
+          return {
+            ...t,
+            isApproved: true,
+            approvalStatus: 'APPROVED' as const,
+            schoolId: t.schoolId || 'ota_total_academy'
+          };
+        }
+        return t;
+      });
 
-    teachers.forEach(t => {
-      if (t && t.isApproved === undefined && t.approvalStatus === undefined) {
-        t.isApproved = true;
-        t.approvalStatus = 'APPROVED';
-        t.schoolId = t.schoolId || 'ota_total_academy';
-      }
-    });
-
-    return teachers;
+    parsedCache.set(KEYS.TEACHERS, { sig, value: teachers });
+    return [...teachers];
   },
 
   getTeacherProfilePicture: (id: string): string | undefined => {
     if (!id) return undefined;
-    return storage.getTeachers().find(t => t.id === id)?.profilePicture;
+    const ver = keyVersions.get(KEYS.TEACHERS) || 0;
+    if (!teacherPictureMapCache || teacherPictureMapCache.version !== ver) {
+      const teachers = storage.getTeachers();
+      const map = new Map<string, string | undefined>();
+      for (const t of teachers) {
+        if (t?.id) map.set(t.id, t.profilePicture);
+      }
+      teacherPictureMapCache = { version: ver, map };
+    }
+    return teacherPictureMapCache.map.get(id);
   },
 
   mergeTeacherInMemory: (teacher: Teacher) => {
@@ -1422,7 +1368,7 @@ export const storage = {
     if (idx !== -1) {
       const now = Date.now();
       if (!teachers[idx].lastActive || now - teachers[idx].lastActive > 30000) {
-        teachers[idx].lastActive = now;
+        teachers[idx] = { ...teachers[idx], lastActive: now };
         memSet(KEYS.TEACHERS, JSON.stringify(teachers));
         cloud.pushItem(KEYS.TEACHERS, id, teachers[idx], true);
       }
@@ -1431,19 +1377,24 @@ export const storage = {
 
   // --- ADMINS ---
   getAdmins: (): AdminUser[] => {
+    const sig = getKeySig(KEYS.ADMINS);
+    const cached = parsedCache.get(KEYS.ADMINS);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
     const data = memGet(KEYS.ADMINS);
     const admins = safeParseArray<AdminUser>(data, []);
-    if (admins.length === 0) {
-      const def: AdminUser = {
-        id: 'admin1',
-        username: 'admin',
-        password: '',
-        name: 'Super Admin',
-        tier: 'SUPER_ADMIN'
-      };
-      return [def];
-    }
-    return admins;
+    const result = admins.length === 0
+      ? [{
+          id: 'admin1',
+          username: 'admin',
+          password: '',
+          name: 'Super Admin',
+          tier: 'SUPER_ADMIN' as const
+        }]
+      : admins;
+    parsedCache.set(KEYS.ADMINS, { sig, value: result });
+    return [...result];
   },
 
   saveAdmin: (admin: AdminUser) => {
@@ -1488,7 +1439,7 @@ export const storage = {
         return { success: false, error: errData.error || 'Failed to update password on server.' };
       }
 
-      admins[idx].mustChangePassword = false;
+      admins[idx] = { ...admins[idx], mustChangePassword: false };
       memSet(KEYS.ADMINS, JSON.stringify(admins));
 
       storage.addAuditLog({
@@ -1525,7 +1476,7 @@ export const storage = {
     if (idx !== -1) {
       const now = Date.now();
       if (!admins[idx].lastActive || now - admins[idx].lastActive > 30000) {
-        admins[idx].lastActive = now;
+        admins[idx] = { ...admins[idx], lastActive: now };
         memSet(KEYS.ADMINS, JSON.stringify(admins));
         cloud.pushItem(KEYS.ADMINS, id, admins[idx], true);
       }
@@ -1541,43 +1492,60 @@ export const storage = {
 
   // --- TIMETABLE & DRAFT MANAGEMENT ---
   getTimetableMetadata: (): TimetableMetadata => {
+    const hasPublished = !!memGet(KEYS.TIMETABLE);
+    const sig = `${getKeySig(KEYS.TIMETABLE_METADATA)}:${hasPublished ? 1 : 0}`;
+    const cached = parsedCache.get(KEYS.TIMETABLE_METADATA);
+    if (cached && cached.sig === sig) {
+      return { ...cached.value };
+    }
+
     const raw = memGet(KEYS.TIMETABLE_METADATA);
+    let result: TimetableMetadata | null = null;
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed.revisionId === 'number') {
-          return parsed;
+          result = parsed;
         }
       } catch {}
     }
-    const hasPublished = !!memGet(KEYS.TIMETABLE);
-    if (!hasPublished) {
-      return {
-        revisionId: 0,
-        publishedAt: 0,
-        publishedBy: '',
-        status: 'DRAFT'
-      };
+    if (!result) {
+      result = !hasPublished
+        ? {
+            revisionId: 0,
+            publishedAt: 0,
+            publishedBy: '',
+            status: 'DRAFT'
+          }
+        : {
+            revisionId: 1,
+            publishedAt: Date.now(),
+            publishedBy: 'System',
+            status: 'PUBLISHED'
+          };
     }
-    return {
-      revisionId: 1,
-      publishedAt: Date.now(),
-      publishedBy: 'System',
-      status: 'PUBLISHED'
-    };
+    parsedCache.set(KEYS.TIMETABLE_METADATA, { sig, value: result });
+    return { ...result };
   },
 
   getTimetable: (): TimetableGrid | null => {
+    const sig = getKeySig(KEYS.TIMETABLE);
+    const cached = parsedCache.get(KEYS.TIMETABLE);
+    if (cached && cached.sig === sig) {
+      return cached.value;
+    }
     const data = memGet(KEYS.TIMETABLE);
+    let result: TimetableGrid | null = null;
     if (data) {
       try {
         const parsed = JSON.parse(data);
         if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
-          return parsed;
+          result = parsed;
         }
       } catch {}
     }
-    return null;
+    parsedCache.set(KEYS.TIMETABLE, { sig, value: result });
+    return result;
   },
 
   recoverCanonicalTimetable: async (): Promise<TimetableGrid | null> => {
@@ -1599,16 +1567,23 @@ export const storage = {
   },
 
   getDraftTimetable: (): TimetableGrid | null => {
+    const sig = getKeySig(KEYS.TIMETABLE_DRAFT);
+    const cached = parsedCache.get(KEYS.TIMETABLE_DRAFT);
+    if (cached && cached.sig === sig) {
+      return cached.value;
+    }
     const data = memGet(KEYS.TIMETABLE_DRAFT);
+    let result: TimetableGrid | null = null;
     if (data) {
       try {
         const parsed = JSON.parse(data);
         if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
-          return parsed;
+          result = parsed;
         }
       } catch {}
     }
-    return null;
+    parsedCache.set(KEYS.TIMETABLE_DRAFT, { sig, value: result });
+    return result;
   },
 
   hasUnpublishedDraft: (): boolean => {
@@ -1696,14 +1671,9 @@ export const storage = {
       cloud.serverSyncVersion = Math.max(cloud.serverSyncVersion, result.version);
     }
 
-    try {
-      const now = Date.now();
-      cloud.lastFirestoreTimestamps[KEYS.TIMETABLE] = now;
-      cloud.lastFirestoreTimestamps[KEYS.TIMETABLE_METADATA] = now;
-      setDoc(doc(db, 'ota_app_store', KEYS.TIMETABLE), { payload: canonicalTimetable, updatedAt: now }).catch(() => {});
-      setDoc(doc(db, 'ota_app_store', KEYS.TIMETABLE_METADATA), { payload: canonicalMeta, updatedAt: now }).catch(() => {});
-      deleteDoc(doc(db, 'ota_app_store', KEYS.TIMETABLE_DRAFT)).catch(() => {});
-    } catch {}
+    const now = Date.now();
+    cloud.lastFirestoreTimestamps[KEYS.TIMETABLE] = now;
+    cloud.lastFirestoreTimestamps[KEYS.TIMETABLE_METADATA] = now;
 
     cloud.notify(false);
     return canonicalMeta;
@@ -1716,9 +1686,21 @@ export const storage = {
   saveLessonNote: async (classId: string, day: number, period: number, note: string, link: string) => {
     const currentGrid = storage.getTimetable();
     if (currentGrid && currentGrid[classId]?.[day]?.[period]) {
-      currentGrid[classId][day][period].lessonNote = note;
-      currentGrid[classId][day][period].lessonLink = link;
-      memSet(KEYS.TIMETABLE, JSON.stringify(currentGrid));
+      const nextGrid: TimetableGrid = {
+        ...currentGrid,
+        [classId]: {
+          ...currentGrid[classId],
+          [day]: {
+            ...currentGrid[classId][day],
+            [period]: {
+              ...currentGrid[classId][day][period],
+              lessonNote: note,
+              lessonLink: link
+            }
+          }
+        }
+      };
+      memSet(KEYS.TIMETABLE, JSON.stringify(nextGrid));
       cloud.notify(false);
     }
     const token = storage.getAuthToken();
@@ -1774,8 +1756,14 @@ export const storage = {
 
   // --- HISTORY ---
   getHistory: (): HistoryEntry[] => {
-    const data = memGet(KEYS.HISTORY);
-    return safeParseArray<HistoryEntry>(data, []);
+    const sig = getKeySig(KEYS.HISTORY);
+    const cached = parsedCache.get(KEYS.HISTORY);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+    const result = safeParseArray<HistoryEntry>(memGet(KEYS.HISTORY), []);
+    parsedCache.set(KEYS.HISTORY, { sig, value: result });
+    return [...result];
   },
   addHistory: (entry: HistoryEntry) => {
     const combined = enforceListRetentionAndBudget(KEYS.HISTORY, [...storage.getHistory(), entry]);
@@ -1809,8 +1797,14 @@ export const storage = {
 
   // --- REQUESTS ---
   getRequests: (): SwapRequest[] => {
-    const data = memGet(KEYS.REQUESTS);
-    return safeParseArray<SwapRequest>(data, []);
+    const sig = getKeySig(KEYS.REQUESTS);
+    const cached = parsedCache.get(KEYS.REQUESTS);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+    const result = safeParseArray<SwapRequest>(memGet(KEYS.REQUESTS), []);
+    parsedCache.set(KEYS.REQUESTS, { sig, value: result });
+    return [...result];
   },
   addRequest: (req: SwapRequest) => {
     const reqs = enforceListRetentionAndBudget(KEYS.REQUESTS, [...storage.getRequests(), req]);
@@ -1849,32 +1843,47 @@ export const storage = {
       cloud.pushItem(KEYS.REQUESTS, req.id, req);
 
       if (req.status === 'APPROVED' && req.type === 'AUTOMATED_SWAP' && req.requestData) {
-        const grid = storage.getTimetable();
-        if (grid) {
+        const sourceGrid = storage.getTimetable();
+        if (sourceGrid) {
           const data = req.requestData;
-          const targetCell = grid[data.targetClassId]?.[data.targetDay]?.[data.targetPeriod];
-          const offerCell = grid[data.offerClassId]?.[data.offerDay]?.[data.offerPeriod];
+          const targetCell = sourceGrid[data.targetClassId]?.[data.targetDay]?.[data.targetPeriod];
+          const offerCell = sourceGrid[data.offerClassId]?.[data.offerDay]?.[data.offerPeriod];
 
           if (targetCell && offerCell) {
-            grid[data.targetClassId][data.targetDay][data.targetPeriod] = {
-              ...offerCell,
-              classId: data.targetClassId,
-              isManual: false
+            const nextGrid: TimetableGrid = {
+              ...sourceGrid,
+              [data.targetClassId]: {
+                ...sourceGrid[data.targetClassId],
+                [data.targetDay]: {
+                  ...sourceGrid[data.targetClassId][data.targetDay],
+                  [data.targetPeriod]: {
+                    ...offerCell,
+                    classId: data.targetClassId,
+                    isManual: false
+                  }
+                }
+              }
             };
-            grid[data.offerClassId][data.offerDay][data.offerPeriod] = {
-              ...targetCell,
-              classId: data.offerClassId,
-              isManual: false
+            nextGrid[data.offerClassId] = {
+              ...nextGrid[data.offerClassId],
+              [data.offerDay]: {
+                ...nextGrid[data.offerClassId][data.offerDay],
+                [data.offerPeriod]: {
+                  ...targetCell,
+                  classId: data.offerClassId,
+                  isManual: false
+                }
+              }
             };
 
-            storage.publishTimetable(grid, 'Swap Approval System', undefined, true).catch(() => {});
+            storage.publishTimetable(nextGrid, 'Swap Approval System', undefined, true).catch(() => {});
 
             const newHistory: HistoryEntry = {
               id: crypto.randomUUID(),
               timestamp: Date.now(),
               action: 'Swap Approved',
               user: 'System',
-              snapshot: grid
+              snapshot: nextGrid
             };
             storage.addHistory(newHistory);
           }
@@ -1896,20 +1905,25 @@ export const storage = {
 
   // --- ROOMS ---
   getRooms: (): Room[] => {
+    const sig = getKeySig(KEYS.ROOMS);
+    const cached = parsedCache.get(KEYS.ROOMS);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
     const data = memGet(KEYS.ROOMS);
-    const rooms = safeParseArray<Room>(data, []);
+    let rooms = safeParseArray<Room>(data, []);
     if (rooms.length === 0) {
-      const defaults: Room[] = [
+      rooms = [
         { id: 'rm1', name: 'Science Laboratory 1', capacity: 35, type: 'LAB', description: 'Physics & Chemistry lab with experiment benches' },
         { id: 'rm2', name: 'Computer Science Lab', capacity: 30, type: 'LAB', description: '30 Workstations with ICT facilities' },
         { id: 'rm3', name: 'Main Assembly Hall', capacity: 300, type: 'HALL', description: 'Multipurpose hall for exams & events' },
         { id: 'rm4', name: 'Sports Field', capacity: 200, type: 'FIELD', description: 'Outdoor track and football pitch' },
         { id: 'rm5', name: 'SS3 Science Block', capacity: 40, type: 'CLASSROOM', description: 'Senior Secondary classroom' }
       ];
-      memSet(KEYS.ROOMS, JSON.stringify(defaults));
-      return defaults;
+      memSet(KEYS.ROOMS, JSON.stringify(rooms));
     }
-    return rooms;
+    parsedCache.set(KEYS.ROOMS, { sig: getKeySig(KEYS.ROOMS), value: rooms });
+    return [...rooms];
   },
   saveRoom: (room: Room) => {
     const rooms = storage.getRooms();
@@ -1928,8 +1942,14 @@ export const storage = {
 
   // --- EXAM SESSIONS ---
   getExamSessions: (): ExamSession[] => {
-    const data = memGet(KEYS.EXAMS);
-    return safeParseArray<ExamSession>(data, []);
+    const sig = getKeySig(KEYS.EXAMS);
+    const cached = parsedCache.get(KEYS.EXAMS);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+    const result = safeParseArray<ExamSession>(memGet(KEYS.EXAMS), []);
+    parsedCache.set(KEYS.EXAMS, { sig, value: result });
+    return [...result];
   },
   saveExamSession: (exam: ExamSession) => {
     const exams = storage.getExamSessions();
@@ -1966,9 +1986,18 @@ export const storage = {
 
   // --- NOTIFICATIONS ---
   getNotifications: (recipientId: string): AppNotification[] => {
-    const data = memGet(KEYS.NOTIFICATIONS);
-    const all: AppNotification[] = safeParseArray<AppNotification>(data, []);
-    return all.filter(n => n && (n.recipientId === recipientId || n.recipientId === 'ALL')).sort((a, b) => b.timestamp - a.timestamp);
+    const sig = getKeySig(KEYS.NOTIFICATIONS);
+    const cached = parsedCache.get(KEYS.NOTIFICATIONS);
+    let sortedAll: AppNotification[];
+    if (cached && cached.sig === sig) {
+      sortedAll = cached.value;
+    } else {
+      sortedAll = safeParseArray<AppNotification>(memGet(KEYS.NOTIFICATIONS), [])
+        .filter(n => !!n)
+        .sort((a, b) => b.timestamp - a.timestamp);
+      parsedCache.set(KEYS.NOTIFICATIONS, { sig, value: sortedAll });
+    }
+    return sortedAll.filter(n => n.recipientId === recipientId || n.recipientId === 'ALL');
   },
   addNotification: (note: Omit<AppNotification, 'id' | 'timestamp' | 'isRead'>) => {
     const data = memGet(KEYS.NOTIFICATIONS);
@@ -1998,7 +2027,7 @@ export const storage = {
     const all: AppNotification[] = safeParseArray<AppNotification>(data, []);
     const idx = all.findIndex(n => n.id === id);
     if (idx !== -1) {
-      all[idx].isRead = true;
+      all[idx] = { ...all[idx], isRead: true };
       memSet(KEYS.NOTIFICATIONS, JSON.stringify(all));
       cloud.pushItem(KEYS.NOTIFICATIONS, id, all[idx]);
     }
@@ -2037,8 +2066,14 @@ export const storage = {
 
   // --- CHAT ---
   getChatMessages: (): ChatMessage[] => {
-    const data = memGet(KEYS.CHAT);
-    return safeParseArray<ChatMessage>(data, []);
+    const sig = getKeySig(KEYS.CHAT);
+    const cached = parsedCache.get(KEYS.CHAT);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+    const result = safeParseArray<ChatMessage>(memGet(KEYS.CHAT), []);
+    parsedCache.set(KEYS.CHAT, { sig, value: result });
+    return [...result];
   },
   addChatMessage: (msg: ChatMessage) => {
     const msgs = enforceListRetentionAndBudget(KEYS.CHAT, [...storage.getChatMessages(), msg]);
@@ -2060,8 +2095,7 @@ export const storage = {
     const msgs = storage.getChatMessages();
     const idx = msgs.findIndex(m => m.id === id);
     if (idx !== -1) {
-      msgs[idx].isFlagged = true;
-      msgs[idx].handled = false;
+      msgs[idx] = { ...msgs[idx], isFlagged: true, handled: false };
       memSet(KEYS.CHAT, JSON.stringify(msgs));
       cloud.pushItem(KEYS.CHAT, id, msgs[idx]);
 
@@ -2079,7 +2113,7 @@ export const storage = {
     const msgs = storage.getChatMessages();
     const idx = msgs.findIndex(m => m.id === id);
     if (idx !== -1) {
-      msgs[idx].handled = true;
+      msgs[idx] = { ...msgs[idx], handled: true };
       memSet(KEYS.CHAT, JSON.stringify(msgs));
       cloud.pushItem(KEYS.CHAT, id, msgs[idx]);
     }
@@ -2095,6 +2129,12 @@ export const storage = {
     cloud.pushObject(KEYS.THEME, theme);
   },
   getSettings: (): AppSettings => {
+    const sig = getKeySig(KEYS.SETTINGS);
+    const cached = parsedCache.get(KEYS.SETTINGS);
+    if (cached && cached.sig === sig) {
+      return { ...cached.value };
+    }
+
     const data = memGet(KEYS.SETTINGS);
     const defaults: AppSettings = {
       schoolName: 'OTA Total Academy',
@@ -2111,45 +2151,47 @@ export const storage = {
       respectTeacherPreferences: true,
       fridayRelaxation: true,
     };
-    if (!data) return defaults;
-    try {
-      const parsed = JSON.parse(data);
-      const safeNum = (val: any, fallback: number, min: number, max: number) => {
-        const n = Number(val);
-        return Number.isFinite(n) && n >= min && n <= max ? Math.round(n) : fallback;
-      };
-      const validTime = typeof parsed.schoolStartTime === 'string' && /^([01]?\d|2[0-3]):[0-5]\d$/.test(parsed.schoolStartTime)
-        ? parsed.schoolStartTime
-        : defaults.schoolStartTime;
-      const validTerm = parsed.currentTerm === '1st Term' || parsed.currentTerm === '2nd Term' || parsed.currentTerm === '3rd Term'
-        ? parsed.currentTerm
-        : defaults.currentTerm;
-      const validDist = parsed.defaultDistributionMode === 'EVEN_RANDOM' || parsed.defaultDistributionMode === 'CORE_MORNING'
-        ? parsed.defaultDistributionMode
-        : defaults.defaultDistributionMode;
-      const validGoal = parsed.defaultOptimizationGoal === 'BALANCED' || parsed.defaultOptimizationGoal === 'TEACHER_FRIENDLY' || parsed.defaultOptimizationGoal === 'STUDENT_FRIENDLY'
-        ? parsed.defaultOptimizationGoal
-        : defaults.defaultOptimizationGoal;
+    let result = defaults;
+    if (data) {
+      try {
+        const parsed = JSON.parse(data);
+        const safeNum = (val: any, fallback: number, min: number, max: number) => {
+          const n = Number(val);
+          return Number.isFinite(n) && n >= min && n <= max ? Math.round(n) : fallback;
+        };
+        const validTime = typeof parsed.schoolStartTime === 'string' && /^([01]?\d|2[0-3]):[0-5]\d$/.test(parsed.schoolStartTime)
+          ? parsed.schoolStartTime
+          : defaults.schoolStartTime;
+        const validTerm = parsed.currentTerm === '1st Term' || parsed.currentTerm === '2nd Term' || parsed.currentTerm === '3rd Term'
+          ? parsed.currentTerm
+          : defaults.currentTerm;
+        const validDist = parsed.defaultDistributionMode === 'EVEN_RANDOM' || parsed.defaultDistributionMode === 'CORE_MORNING'
+          ? parsed.defaultDistributionMode
+          : defaults.defaultDistributionMode;
+        const validGoal = parsed.defaultOptimizationGoal === 'BALANCED' || parsed.defaultOptimizationGoal === 'TEACHER_FRIENDLY' || parsed.defaultOptimizationGoal === 'STUDENT_FRIENDLY'
+          ? parsed.defaultOptimizationGoal
+          : defaults.defaultOptimizationGoal;
 
-      return {
-        schoolName: typeof parsed.schoolName === 'string' && parsed.schoolName.trim() ? parsed.schoolName : defaults.schoolName,
-        currentSession: typeof parsed.currentSession === 'string' && parsed.currentSession.trim() ? parsed.currentSession : defaults.currentSession,
-        currentTerm: validTerm,
-        term: parsed.term,
-        schoolStartTime: validTime,
-        periodDuration: safeNum(parsed.periodDuration, defaults.periodDuration, 20, 90),
-        breakDurationShort: safeNum(parsed.breakDurationShort, defaults.breakDurationShort, 5, 45),
-        breakDurationLong: safeNum(parsed.breakDurationLong, defaults.breakDurationLong, 10, 90),
-        maxConsecutiveTeacherPeriods: safeNum(parsed.maxConsecutiveTeacherPeriods, defaults.maxConsecutiveTeacherPeriods, 2, 6),
-        maxWeeklyPeriodsPerTeacher: safeNum(parsed.maxWeeklyPeriodsPerTeacher, defaults.maxWeeklyPeriodsPerTeacher, 10, 38),
-        defaultDistributionMode: validDist,
-        defaultOptimizationGoal: validGoal,
-        respectTeacherPreferences: typeof parsed.respectTeacherPreferences === 'boolean' ? parsed.respectTeacherPreferences : defaults.respectTeacherPreferences,
-        fridayRelaxation: typeof parsed.fridayRelaxation === 'boolean' ? parsed.fridayRelaxation : defaults.fridayRelaxation,
-      };
-    } catch {
-      return defaults;
+        result = {
+          schoolName: typeof parsed.schoolName === 'string' && parsed.schoolName.trim() ? parsed.schoolName : defaults.schoolName,
+          currentSession: typeof parsed.currentSession === 'string' && parsed.currentSession.trim() ? parsed.currentSession : defaults.currentSession,
+          currentTerm: validTerm,
+          term: parsed.term,
+          schoolStartTime: validTime,
+          periodDuration: safeNum(parsed.periodDuration, defaults.periodDuration, 20, 90),
+          breakDurationShort: safeNum(parsed.breakDurationShort, defaults.breakDurationShort, 5, 45),
+          breakDurationLong: safeNum(parsed.breakDurationLong, defaults.breakDurationLong, 10, 90),
+          maxConsecutiveTeacherPeriods: safeNum(parsed.maxConsecutiveTeacherPeriods, defaults.maxConsecutiveTeacherPeriods, 2, 6),
+          maxWeeklyPeriodsPerTeacher: safeNum(parsed.maxWeeklyPeriodsPerTeacher, defaults.maxWeeklyPeriodsPerTeacher, 10, 38),
+          defaultDistributionMode: validDist,
+          defaultOptimizationGoal: validGoal,
+          respectTeacherPreferences: typeof parsed.respectTeacherPreferences === 'boolean' ? parsed.respectTeacherPreferences : defaults.respectTeacherPreferences,
+          fridayRelaxation: typeof parsed.fridayRelaxation === 'boolean' ? parsed.fridayRelaxation : defaults.fridayRelaxation,
+        };
+      } catch {}
     }
+    parsedCache.set(KEYS.SETTINGS, { sig, value: result });
+    return { ...result };
   },
   saveSettings: (settings: AppSettings) => {
     memSet(KEYS.SETTINGS, JSON.stringify(settings));
@@ -2158,8 +2200,14 @@ export const storage = {
 
   // --- TEACHER ABSENCES ---
   getAbsences: (): TeacherAbsence[] => {
-    const data = memGet(KEYS.ABSENCES);
-    return safeParseArray<TeacherAbsence>(data, []);
+    const sig = getKeySig(KEYS.ABSENCES);
+    const cached = parsedCache.get(KEYS.ABSENCES);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+    const result = safeParseArray<TeacherAbsence>(memGet(KEYS.ABSENCES), []);
+    parsedCache.set(KEYS.ABSENCES, { sig, value: result });
+    return [...result];
   },
   saveAbsence: (absence: TeacherAbsence) => {
     const list = storage.getAbsences();
@@ -2179,8 +2227,14 @@ export const storage = {
 
   // --- AUDIT LOGS ---
   getAuditLogs: (): AuditLogEntry[] => {
-    const data = memGet(KEYS.AUDIT_LOGS);
-    return safeParseArray<AuditLogEntry>(data, []);
+    const sig = getKeySig(KEYS.AUDIT_LOGS);
+    const cached = parsedCache.get(KEYS.AUDIT_LOGS);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+    const result = safeParseArray<AuditLogEntry>(memGet(KEYS.AUDIT_LOGS), []);
+    parsedCache.set(KEYS.AUDIT_LOGS, { sig, value: result });
+    return [...result];
   },
   addAuditLog: (entry: Omit<AuditLogEntry, 'id' | 'timestamp'>) => {
     const logs = storage.getAuditLogs();
@@ -2196,21 +2250,33 @@ export const storage = {
 
   // --- SCHOOLS & MULTI-SCHOOL PORTAL ---
   getSchools: (): School[] => {
+    const sig = getKeySig(KEYS.SCHOOLS);
+    const cached = parsedCache.get(KEYS.SCHOOLS);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+
     const data = memGet(KEYS.SCHOOLS);
     let schools = safeParseArray<School>(data, []);
+    const origLen = schools.length;
     schools = schools.filter(s => s && (s.id === 'ota_total_academy' || (typeof s.id === 'string' && s.id.startsWith('sch_'))));
+    let dirty = schools.length !== origLen;
 
     if (!schools || schools.length === 0) {
       schools = [DEFAULT_SCHOOLS[0]];
-      memSet(KEYS.SCHOOLS, JSON.stringify(schools));
+      dirty = true;
     } else {
       const hasOta = schools.some(s => s.id === 'ota_total_academy');
       if (!hasOta) {
         schools.unshift(DEFAULT_SCHOOLS[0]);
+        dirty = true;
       }
+    }
+    if (dirty) {
       memSet(KEYS.SCHOOLS, JSON.stringify(schools));
     }
-    return schools;
+    parsedCache.set(KEYS.SCHOOLS, { sig: getKeySig(KEYS.SCHOOLS), value: schools });
+    return [...schools];
   },
 
   saveSchool: (school: School) => {
@@ -2296,7 +2362,6 @@ export const storage = {
       const schools = storage.getSchools().filter(s => s.id !== schoolId);
       memSet(KEYS.SCHOOLS, JSON.stringify(schools));
       cloud.deleteItem(KEYS.SCHOOLS, schoolId);
-      deleteDoc(doc(db, 'schools', schoolId)).catch(() => {});
 
       cloud.notify();
       return { success: true };
@@ -2306,22 +2371,36 @@ export const storage = {
   },
 
   getCurrentSchool: (): School => {
+    const sig = `${getKeySig(KEYS.CURRENT_SCHOOL)}:${getKeySig(KEYS.SCHOOLS)}`;
+    const cached = parsedCache.get(KEYS.CURRENT_SCHOOL);
+    if (cached && cached.sig === sig) {
+      return cached.value;
+    }
+
     const currentStr = memGet(KEYS.CURRENT_SCHOOL);
+    let result: School | null = null;
     if (currentStr) {
       try {
         const parsed = JSON.parse(currentStr);
-        if (parsed && parsed.name) return parsed;
+        if (parsed && parsed.name) result = parsed;
       } catch {}
     }
-    const schools = storage.getSchools();
-    const ota = schools.find(s => s && s.id === 'ota_total_academy') || schools[0] || DEFAULT_SCHOOLS[0];
-    return ota;
+    if (!result) {
+      const schools = storage.getSchools();
+      result = schools.find(s => s && s.id === 'ota_total_academy') || schools[0] || DEFAULT_SCHOOLS[0];
+    }
+    parsedCache.set(KEYS.CURRENT_SCHOOL, { sig, value: result });
+    return result;
   },
 
   setCurrentSchool: (school: School | null) => {
+    const prev = memGet(KEYS.CURRENT_SCHOOL);
     if (school) {
-      memSet(KEYS.CURRENT_SCHOOL, JSON.stringify(school));
+      const next = JSON.stringify(school);
+      if (prev === next) return;
+      memSet(KEYS.CURRENT_SCHOOL, next);
     } else {
+      if (prev === null) return;
       memRemove(KEYS.CURRENT_SCHOOL);
     }
     cloud.notify(false);
