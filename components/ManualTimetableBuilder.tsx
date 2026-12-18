@@ -227,6 +227,12 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
     });
   }, []);
   useEffect(() => {
+    if (!hasUnsavedChanges && initialGrid && Object.keys(initialGrid).length > 0) {
+      setWorkingGrid(normalizeManualGrid(initialGrid, classes, periodsPerDay));
+    }
+  }, [initialGrid, classes, periodsPerDay, hasUnsavedChanges]);
+
+  useEffect(() => {
     return () => {
       if (hoverRafRef.current !== null) cancelAnimationFrame(hoverRafRef.current);
     };
@@ -1421,7 +1427,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
                                           e.stopPropagation();
                                           placeAtSlot(d, p, { subjectId: '' });
                                         }}
-                                        className="opacity-0 group-hover/cell:opacity-100 focus:opacity-100 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/15 transition cursor-pointer"
+                                        className="opacity-100 md:opacity-0 md:group-hover/cell:opacity-100 focus:opacity-100 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/15 transition cursor-pointer"
                                       >
                                         <X size={11} />
                                       </button>

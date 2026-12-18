@@ -358,6 +358,7 @@ export interface TimetableCell {
   note?: string;
   isDouble?: boolean;
   isManual?: boolean; // Track if admin manually placed this
+  isSubstitute?: boolean; // Track if a substitute teacher is covering this slot
   roomId?: string; // Optional venue ID
   lessonNote?: string;
   lessonLink?: string;

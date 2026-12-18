@@ -127,10 +127,12 @@ const App = () => {
     }, 1200);
 
     // Storage Listener for "Live Sync" Visualization
+    let syncBadgeTimer: ReturnType<typeof setTimeout> | null = null;
     const unsub = storage.subscribe((showIndicator = true) => {
         if (showIndicator) {
             setIsSyncing(true);
-            setTimeout(() => setIsSyncing(false), 800);
+            if (syncBadgeTimer) clearTimeout(syncBadgeTimer);
+            syncBadgeTimer = setTimeout(() => setIsSyncing(false), 800);
         }
     });
 
@@ -176,13 +178,14 @@ const App = () => {
         splashTimersRef.current.forEach(t => clearTimeout(t));
         splashTimersRef.current = [];
         clearTimeout(maxWaitTimer);
+        if (syncBadgeTimer) clearTimeout(syncBadgeTimer);
         clearInterval(syncInterval);
         unsubConn();
         unsub();
     };
   }, []);
 
-  // Auto-Retry Countdown Effect
+  // Auto-Retry Countdown Effect (lightweight sync retry instead of full page reload)
   useEffect(() => {
     let interval: ReturnType<typeof setInterval>;
     if (!isOnline) {
@@ -190,7 +193,10 @@ const App = () => {
       interval = setInterval(() => {
         setRetryTimer((prev) => {
           if (prev <= 1) {
-             window.location.reload();
+             storage.cloudSync.reconnectSSE();
+             storage.forceSync().then((ok) => {
+               if (ok && navigator.onLine) setIsOnline(true);
+             }).catch(() => {});
              return 15;
           }
           return prev - 1;

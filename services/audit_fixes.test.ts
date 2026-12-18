@@ -1,0 +1,228 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { makeUniqueSheetName, generateEntityCSV, generateAllTeachersCSV, generateMasterTeacherPDFBooklet } from './export_utils';
+import { Class, Subject, Teacher, TimetableGrid } from '../types';
+
+function readProjectFile(relPath: string): string {
+  return fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
+}
+
+test('Security: firestore.rules denies all direct client reads and writes', () => {
+  const rules = readProjectFile('firestore.rules');
+  assert.match(rules, /allow\s+read,\s*write:\s*if\s+false\s*;/);
+  assert.equal(/allow\s+read:\s*if\s+true/.test(rules), false);
+});
+
+test('Security: firebaseAdmin.ts has no client Firestore fallback', () => {
+  const src = readProjectFile('services/firebaseAdmin.ts');
+  assert.equal(/clientDb/.test(src), false);
+  assert.equal(/from\s+['"]firebase\/firestore['"]/.test(src), false);
+});
+
+test('Security: server.ts removes hardcoded developer credentials, admin123 seeding, and weak headers', () => {
+  const src = readProjectFile('server.ts');
+  assert.equal(/oyalowoprox/i.test(src), false);
+  assert.equal(/x-developer-password/i.test(src), false);
+  assert.equal(/seedDefaultAdmin|hash\(['"]admin123['"]\)/i.test(src), false);
+  assert.match(src, /timingSafeEqualStrings/);
+  assert.match(src, /\/api\/auth\/first-run-setup/);
+  assert.match(src, /\/api\/calendar\/my-link/);
+  assert.match(src, /enqueueSyncKeyOperation/);
+  assert.match(src, /indexOf\(['"]\.['"]\)/);
+});
+
+test('Security: UI and documentation contain no hardcoded credentials or developer passphrases', () => {
+  const devModal = readProjectFile('components/DeveloperConsoleModal.tsx');
+  const adminDash = readProjectFile('components/AdminDashboard.tsx');
+  const teacherDash = readProjectFile('components/TeacherDashboard.tsx');
+  const usersDoc = readProjectFile('USERS.md');
+  const storageSrc = readProjectFile('services/storage.ts');
+
+  assert.equal(/oyalowoprox/i.test(devModal), false);
+  assert.equal(/x-developer-password/i.test(devModal), false);
+  assert.equal(/x-developer-password/i.test(storageSrc), false);
+  assert.equal(/confirmResetDefault|handleResetAdminPasswordToDefault/.test(adminDash), false);
+  assert.equal(/admin123/.test(usersDoc), false);
+  assert.equal(/token:\s*['"]master['"]/.test(teacherDash), false);
+  assert.match(teacherDash, /fetchMyCalendarLink/);
+});
+
+test('Performance & Sync: storage.ts serializes writes, protects queued keys, and throttles heartbeats', () => {
+  const storageSrc = readProjectFile('services/storage.ts');
+  const indexSrc = readProjectFile('index.tsx');
+
+  assert.match(storageSrc, /isKeyWriteActive/);
+  assert.match(storageSrc, /enqueueKeyOp/);
+  assert.match(storageSrc, /5\s*\*\s*60\s*\*\s*1000/);
+  assert.match(indexSrc, /reconnectSSE\(\)/);
+  const reloadMatches = indexSrc.match(/window\.location\.reload\s*\(/g) || [];
+  assert.equal(reloadMatches.length, 1, 'Only manual ErrorBoundary recovery should call window.location.reload');
+});
+
+test('Download & Export: TeacherDashboard, PublicTimetable, and AdminDashboard expose timetable download controls', () => {
+  const publicView = readProjectFile('components/PublicTimetable.tsx');
+  const teacherDash = readProjectFile('components/TeacherDashboard.tsx');
+  const adminDash = readProjectFile('components/AdminDashboard.tsx');
+
+  assert.match(publicView, /generatePDF/);
+  assert.match(publicView, /generateEntityCSV/);
+  assert.match(publicView, /html2canvas/);
+
+  assert.match(teacherDash, /generatePDF/);
+  assert.match(teacherDash, /generateEntityCSV/);
+  assert.match(teacherDash, /generateExcelWorkbook/);
+
+  assert.match(adminDash, /generateEntityCSV/);
+  assert.match(adminDash, /generateMasterTeacherPDFBooklet/);
+  assert.match(adminDash, /generateAllTeachersCSV/);
+  assert.match(adminDash, /teacherModalGridRef/);
+  assert.match(adminDash, /Download Schedule/);
+  assert.match(adminDash, /currentDisplayGrid/);
+});
+
+test('Export Utils: makeUniqueSheetName handles invalid characters, 31-char limit, and duplicates', () => {
+  const used = new Set<string>();
+  const s1 = makeUniqueSheetName('Very Long Teacher Name With:Invalid/Chars?*', used);
+  const s2 = makeUniqueSheetName('Very Long Teacher Name With:Invalid/Chars?*', used);
+  const s3 = makeUniqueSheetName('Very Long Teacher Name With:Invalid/Chars?*', used);
+
+  assert.ok(s1.length <= 31);
+  assert.ok(s2.length <= 31);
+  assert.ok(s3.length <= 31);
+  assert.equal(/[:\\/?*\[\]]/.test(s1), false);
+  assert.notEqual(s1, s2);
+  assert.notEqual(s2, s3);
+  assert.equal(used.size, 3);
+});
+
+test('Export Utils: generateEntityCSV exports valid class CSV content and triggers cleanup safely', async () => {
+  const origDocument = (globalThis as any).document;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  let capturedBlob: Blob | null = null;
+  let downloadedFilename = '';
+  let appended = false;
+  let removed = false;
+  let clicked = false;
+
+  (globalThis as any).document = {
+    body: {
+      appendChild: () => { appended = true; },
+      removeChild: () => { removed = true; }
+    },
+    createElement: () => ({
+      href: '',
+      download: '',
+      style: {},
+      click() {
+        clicked = true;
+        downloadedFilename = this.download;
+      }
+    })
+  };
+  URL.createObjectURL = ((blob: Blob) => {
+    capturedBlob = blob;
+    return 'blob:test-csv';
+  }) as any;
+  URL.revokeObjectURL = (() => {}) as any;
+
+  try {
+    const classes: Class[] = [
+      { id: 'JS2A', name: 'JS2A', category: 'JSS', level: 'JUNIOR', stream: 'GENERAL' }
+    ];
+    const subjects: Subject[] = [
+      { id: 'bst_1', name: 'BST (Basic Science and Technology)', code: 'BST', category: 'JSS', level: 'JUNIOR', stream: 'ALL', isCore: true, defaultPeriodCount: 3 }
+    ];
+    const teachers: Teacher[] = [
+      { id: 't.one', name: 'Ada Lovelace', username: 'ada', recoveryCode: '123456', subjectsTaught: ['bst_1'], assignedClasses: ['JS2A'], availability: {}, isCompleted: true }
+    ];
+    const grid: TimetableGrid = {
+      JS2A: {
+        0: {
+          0: { subjectId: 'bst_1', teacherId: 't.one' }
+        }
+      }
+    };
+
+    generateEntityCSV(grid, 'JS2A', 'CLASS', '', 'First Term', classes, subjects, teachers, []);
+
+    assert.equal(appended, true);
+    assert.equal(clicked, true);
+    assert.equal(removed, true);
+    assert.ok(downloadedFilename.endsWith('_JS2A_Timetable.csv'));
+    assert.ok(capturedBlob !== null);
+
+    const text = await (capturedBlob as Blob).text();
+    assert.match(text, /OTA Total Academy/);
+    assert.match(text, /MONDAY/);
+    assert.match(text, /BST \(Basic Science and Technology\) \(Lovelace\)/);
+  } finally {
+    (globalThis as any).document = origDocument;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('Export Utils: generateAllTeachersCSV and generateMasterTeacherPDFBooklet export faculty timetables', async () => {
+  const origDocument = (globalThis as any).document;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  let capturedBlob: Blob | null = null;
+  const downloadedFilenames: string[] = [];
+
+  (globalThis as any).document = {
+    body: {
+      appendChild: () => {},
+      removeChild: () => {}
+    },
+    createElement: () => ({
+      href: '',
+      download: '',
+      style: {},
+      click() {
+        downloadedFilenames.push(this.download);
+      }
+    })
+  };
+  URL.createObjectURL = ((blob: Blob) => {
+    capturedBlob = blob;
+    return 'blob:test-faculty-csv';
+  }) as any;
+  URL.revokeObjectURL = (() => {}) as any;
+
+  try {
+    const classes: Class[] = [
+      { id: 'SS3A', name: 'SS3A', category: 'SSS_SCIENCE', level: 'SENIOR', stream: 'SCIENCE' }
+    ];
+    const subjects: Subject[] = [
+      { id: 'chem_jamb', name: 'JAMB Chemistry', code: 'CHM', category: 'SSS_SCIENCE', level: 'SENIOR', stream: 'SCIENCE', isCore: true, defaultPeriodCount: 4 }
+    ];
+    const teachers: Teacher[] = [
+      { id: 't.chem', name: 'Marie Curie', username: 'mcurie', recoveryCode: '654321', subjectsTaught: ['chem_jamb'], assignedClasses: ['SS3A'], availability: {}, isCompleted: true }
+    ];
+    const grid: TimetableGrid = {
+      SS3A: {
+        0: {
+          1: { subjectId: 'chem_jamb', teacherId: 't.chem' }
+        }
+      }
+    };
+
+    generateAllTeachersCSV(grid, 'Pentric Academy', 'Second Term', classes, subjects, teachers, []);
+    assert.ok(downloadedFilenames.some(f => f.endsWith('_All_Teachers_Timetable.csv')));
+    assert.ok(capturedBlob !== null);
+    const csvText = await (capturedBlob as Blob).text();
+    assert.match(csvText, /TEACHER: "Marie Curie"/);
+    assert.match(csvText, /JAMB Chemistry \(SS3A\)/);
+
+    generateMasterTeacherPDFBooklet(grid, 'Pentric Academy', 'Second Term', classes, subjects, teachers, []);
+  } finally {
+    (globalThis as any).document = origDocument;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});

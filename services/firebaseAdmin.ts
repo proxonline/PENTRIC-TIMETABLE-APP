@@ -56,13 +56,20 @@ function getCredential() {
     }
   }
 
-  console.log('[FirebaseAdmin] No explicit service account key configured; using Firestore client SDK sync.');
   return undefined;
 }
 
 const credential = getCredential();
+if (!credential) {
+  if (process.env.NODE_ENV === 'production') {
+    console.error('[FirebaseAdmin] FATAL: Missing Firebase Admin service account credentials in production. Set FIREBASE_SERVICE_ACCOUNT_KEY or GOOGLE_APPLICATION_CREDENTIALS_PATH.');
+    process.exit(1);
+  } else {
+    console.warn('[FirebaseAdmin] Warning: Firebase Admin service account credentials not found. Privileged Firestore reads/writes require Admin SDK credentials.');
+  }
+}
 
-const appAdmin = getApps().length === 0 
+const appAdmin = getApps().length === 0
   ? initializeApp(
       credential ? { credential, projectId } : { projectId }
     )
@@ -70,46 +77,6 @@ const appAdmin = getApps().length === 0
 
 export const adminDb = firestoreDatabaseId ? getFirestore(appAdmin, firestoreDatabaseId) : getFirestore(appAdmin);
 export const adminAuth = getAuth(appAdmin);
-
-// Reliable direct Firestore writer for ota_app_store using Firebase JS Client SDK
-import { initializeApp as initClientApp, getApps as getClientApps } from 'firebase/app';
-import { 
-  getFirestore as getClientFirestore, 
-  initializeFirestore as initClientFirestore, 
-  memoryLocalCache as clientMemoryLocalCache,
-  setLogLevel as setClientLogLevel,
-  doc as clientDoc, 
-  getDoc as clientGetDoc,
-  setDoc as clientSetDoc, 
-  deleteDoc as clientDeleteDoc,
-  runTransaction as clientRunTransaction
-} from 'firebase/firestore';
-
-try {
-  setClientLogLevel('silent');
-} catch {}
-
-const clientApp = getClientApps().length === 0
-  ? initClientApp(firebaseConfigJson)
-  : getClientApps()[0];
-
-let clientDbInstance: any;
-try {
-  const clientOptions = {
-    localCache: clientMemoryLocalCache(),
-    experimentalForceLongPolling: true,
-    useFetchStreams: false
-  };
-  clientDbInstance = firestoreDatabaseId
-    ? initClientFirestore(clientApp, clientOptions, firestoreDatabaseId)
-    : initClientFirestore(clientApp, clientOptions);
-} catch {
-  clientDbInstance = firestoreDatabaseId
-    ? getClientFirestore(clientApp, firestoreDatabaseId)
-    : getClientFirestore(clientApp);
-}
-
-export const clientDb = clientDbInstance;
 export const hasAdminCredentials = !!credential;
 
 const keyWriteQueues = new Map<string, Promise<any>>();
@@ -150,10 +117,6 @@ export async function getOtaStoreDocFromFirestore(key: string): Promise<any | un
       const snap = await adminDb.collection('ota_app_store').doc(key).get();
       return snap.exists ? snap.data()?.payload : undefined;
     }
-    if (clientDb) {
-      const snap = await clientGetDoc(clientDoc(clientDb, 'ota_app_store', key));
-      return snap.exists() ? snap.data()?.payload : undefined;
-    }
     return undefined;
   } catch (err) {
     console.warn(`[Firestore Cloud Sync] getOtaStoreDocFromFirestore(${key}) notice:`, err);
@@ -186,13 +149,6 @@ export function syncOtaStoreDocToFirestore(key: string, payload: any): Promise<b
       const now = nextMonotonicWriteTimestamp(key);
       if (credential && adminDb) {
         await adminDb.collection('ota_app_store').doc(key).set({
-          payload: cleanPayload,
-          updatedAt: now
-        });
-        return true;
-      }
-      if (clientDb) {
-        await clientSetDoc(clientDoc(clientDb, 'ota_app_store', key), {
           payload: cleanPayload,
           updatedAt: now
         });
@@ -244,17 +200,6 @@ export function updateOtaStoreListInFirestore<T = any>(
           return next;
         });
       }
-      if (clientDb) {
-        const docRef = clientDoc(clientDb, 'ota_app_store', key);
-        return await clientRunTransaction(clientDb, async (tx) => {
-          const snap = await tx.get(docRef);
-          const current = resolveStartingList(snap.exists(), snap.exists() ? snap.data()?.payload : undefined);
-          const mutated = JSON.parse(JSON.stringify(mutator([...current])));
-          const next = enforceListRetentionAndBudget(key, Array.isArray(mutated) ? mutated : []);
-          tx.set(docRef, { payload: next, updatedAt: now });
-          return next;
-        });
-      }
       return null;
     };
 
@@ -280,10 +225,6 @@ export function deleteOtaStoreDocFromFirestore(key: string): Promise<boolean> {
         await adminDb.collection('ota_app_store').doc(key).delete();
         return true;
       }
-      if (clientDb) {
-        await clientDeleteDoc(clientDoc(clientDb, 'ota_app_store', key));
-        return true;
-      }
       return false;
     } catch (err) {
       console.warn(`[Firestore Cloud Sync] deleteOtaStoreDocFromFirestore(${key}) notice:`, err);
@@ -300,10 +241,6 @@ export async function syncSchoolDocToFirestore(school: any): Promise<boolean> {
       await adminDb.collection('schools').doc(school.id).set(cleanSchool);
       return true;
     }
-    if (clientDb) {
-      await clientSetDoc(clientDoc(clientDb, 'schools', school.id), cleanSchool);
-      return true;
-    }
     return false;
   } catch (err) {
     console.info(`[Firestore Cloud Sync] syncSchoolDocToFirestore(${school?.id}) handled:`, err);
@@ -318,10 +255,6 @@ export async function deleteSchoolDocFromFirestore(schoolId: string): Promise<bo
       await adminDb.collection('schools').doc(schoolId).delete();
       return true;
     }
-    if (clientDb) {
-      await clientDeleteDoc(clientDoc(clientDb, 'schools', schoolId));
-      return true;
-    }
     return false;
   } catch (err) {
     console.info(`[Firestore Cloud Sync] deleteSchoolDocFromFirestore(${schoolId}) handled:`, err);
@@ -330,5 +263,6 @@ export async function deleteSchoolDocFromFirestore(schoolId: string): Promise<bo
 }
 
 export default appAdmin;
+
 
 

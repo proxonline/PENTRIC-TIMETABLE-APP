@@ -42,6 +42,8 @@ import { WhatsNewModal } from './WhatsNewModal';
 import { VersionHistoryModal } from './VersionHistoryModal';
 import { ThemeToggle } from './ThemeToggle';
 import { getSavedColorMode, setGlobalColorMode } from '../services/themeMode';
+import { generatePDF, generateExcelWorkbook, generateEntityCSV } from '../services/export_utils';
+import html2canvas from 'html2canvas';
 import {
   Check,
   LogOut,
@@ -59,6 +61,7 @@ import {
   AlertTriangle,
   GraduationCap,
   ChevronRight,
+  ChevronDown,
   Camera,
   Mail,
   Phone,
@@ -80,6 +83,9 @@ import {
   ShieldAlert,
   Users,
   Palette,
+  Download,
+  ClipboardList,
+  Image as ImageIcon,
 } from 'lucide-react';
 
 interface Props {
@@ -190,11 +196,20 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
   const [swapModalData, setSwapModalData] = useState<any>(null);
   const [myOfferSlot, setMyOfferSlot] = useState<string>('');
 
-  // Personal Schedule Modals
+  // Personal Schedule Modals & Downloads
   const [showCalendarModal, setShowCalendarModal] = useState(false);
+  const [calendarFeedUrl, setCalendarFeedUrl] = useState('');
+  const [isLoadingCalendarUrl, setIsLoadingCalendarUrl] = useState(false);
   const [copiedCalendar, setCopiedCalendar] = useState(false);
   const [showAbsenceModal, setShowAbsenceModal] = useState(false);
   const [absenceForm, setAbsenceForm] = useState({ startDate: '', endDate: '', reason: '' });
+  const [showMyDownloadMenu, setShowMyDownloadMenu] = useState(false);
+  const [showClassDownloadMenu, setShowClassDownloadMenu] = useState(false);
+  const [isExportingPng, setIsExportingPng] = useState(false);
+  const myTimetableRef = useRef<HTMLDivElement>(null);
+  const schoolTimetableRef = useRef<HTMLDivElement>(null);
+  const myDownloadMenuRef = useRef<HTMLDivElement>(null);
+  const classDownloadMenuRef = useRef<HTMLDivElement>(null);
   const [lessonModal, setLessonModal] = useState<{
     day: number;
     period: number;
@@ -540,18 +555,87 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
     });
   };
 
+  useEffect(() => {
+    if (!showCalendarModal || !teacher) return;
+    let cancelled = false;
+    setIsLoadingCalendarUrl(true);
+    storage
+      .fetchMyCalendarLink()
+      .then(res => {
+        if (!cancelled && res?.calendarPath) {
+          setCalendarFeedUrl(`${window.location.origin}${res.calendarPath}`);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCalendarFeedUrl('');
+          showToast('Could not retrieve private calendar link.', 'ALERT');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingCalendarUrl(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showCalendarModal, teacher?.id]);
+
+  useEffect(() => {
+    if (!showMyDownloadMenu && !showClassDownloadMenu) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (showMyDownloadMenu && myDownloadMenuRef.current && !myDownloadMenuRef.current.contains(e.target as Node)) {
+        setShowMyDownloadMenu(false);
+      }
+      if (showClassDownloadMenu && classDownloadMenuRef.current && !classDownloadMenuRef.current.contains(e.target as Node)) {
+        setShowClassDownloadMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showMyDownloadMenu, showClassDownloadMenu]);
+
   const handleSaveLessonNote = async () => {
     if (!lessonModal || !teacher) return;
-    await storage.saveLessonNote(lessonModal.classId, lessonModal.day, lessonModal.period, lessonModal.note, lessonModal.link);
-    storage.addAuditLog({
-      actorName: teacher.name,
-      actorRole: 'TEACHER',
-      action: 'LESSON_NOTE_UPDATE',
-      details: `Updated lesson note for Period ${lessonModal.period + 1}`,
-    });
-    loadData();
-    showToast('Lesson note saved.', 'SUCCESS');
-    setLessonModal(null);
+    try {
+      await storage.saveLessonNote(lessonModal.classId, lessonModal.day, lessonModal.period, lessonModal.note, lessonModal.link);
+      storage.addAuditLog({
+        actorName: teacher.name,
+        actorRole: 'TEACHER',
+        action: 'LESSON_NOTE_UPDATE',
+        details: `Updated lesson note for Period ${lessonModal.period + 1}`,
+      });
+      loadData();
+      showToast('Lesson note saved.', 'SUCCESS');
+      setLessonModal(null);
+    } catch (err: any) {
+      loadData();
+      showToast(err?.message || 'Failed to save lesson note.', 'ALERT');
+    }
+  };
+
+  const handleExportPng = async (ref: React.RefObject<HTMLDivElement | null>, filenamePrefix: string) => {
+    if (!ref.current) {
+      showToast('Timetable view not ready.', 'INFO');
+      return;
+    }
+    setIsExportingPng(true);
+    try {
+      const canvas = await html2canvas(ref.current, { scale: 2 });
+      const dataUrl = canvas.toDataURL('image/png');
+      const link = document.createElement('a');
+      const safePrefix = filenamePrefix.replace(/[^a-zA-Z0-9_-]/g, '_');
+      link.download = `${safePrefix}_${Date.now()}.png`;
+      link.href = dataUrl;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      showToast('Timetable saved as PNG.', 'SUCCESS');
+    } catch {
+      showToast('Failed to export timetable image.', 'ALERT');
+    } finally {
+      setIsExportingPng(false);
+    }
   };
 
   const handleRequestAbsence = () => {
@@ -889,9 +973,11 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       const eligibleIds = eligibleSubjects
         .filter(
           s =>
-            !allTeachers.some(
-              t => t.id !== teacher.id && t.assignedClasses.includes(currentClass.id) && t.subjectsTaught.includes(s.id)
-            )
+            !allTeachers.some(t => {
+              if (t.id === teacher.id || !t.assignedClasses.includes(currentClass.id)) return false;
+              const subsForClass = t.classSubjects?.[currentClass.id] ?? t.subjectsTaught;
+              return subsForClass.includes(s.id);
+            })
         )
         .map(s => s.id);
       setTempClassSubjects(prev => ({
@@ -2155,6 +2241,72 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    {grid && scheduleSummary.personalGrid && (
+                      <div className="relative" ref={myDownloadMenuRef}>
+                        <button
+                          type="button"
+                          onClick={() => setShowMyDownloadMenu(prev => !prev)}
+                          disabled={isExportingPng}
+                          className={`min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 font-semibold text-xs rounded-xl transition whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${theme.primaryBtn}`}
+                        >
+                          <Download size={15} />
+                          <span>{isExportingPng ? 'Saving...' : 'Download'}</span>
+                          <ChevronDown size={14} className={`transition-transform ${showMyDownloadMenu ? 'rotate-180' : ''}`} />
+                        </button>
+
+                        {showMyDownloadMenu && (
+                          <div className={`absolute left-0 sm:left-auto sm:right-0 mt-2 w-56 rounded-xl shadow-lg border py-2 z-50 ${theme.isDark ? 'bg-slate-900 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-800'}`}>
+                            <div className={`px-3.5 py-1.5 border-b text-[10px] font-extrabold uppercase tracking-wider ${theme.isDark ? 'border-slate-800 text-slate-400' : 'border-slate-100 text-slate-400'}`}>
+                              My Schedule Export
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowMyDownloadMenu(false);
+                                generatePDF(grid, teacher.id, 'TEACHER', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, allTeachers, rooms, settings);
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs font-semibold cursor-pointer ${theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
+                            >
+                              <FileText size={15} className="text-rose-500 shrink-0" />
+                              <span>Download PDF</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowMyDownloadMenu(false);
+                                generateEntityCSV(grid, teacher.id, 'TEACHER', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, allTeachers, rooms, settings);
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs font-semibold cursor-pointer ${theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
+                            >
+                              <ClipboardList size={15} className="text-blue-500 shrink-0" />
+                              <span>Download CSV</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowMyDownloadMenu(false);
+                                generateExcelWorkbook(grid, 'TEACHERS', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, [teacher], rooms, settings);
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs font-semibold cursor-pointer ${theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
+                            >
+                              <Download size={15} className="text-emerald-500 shrink-0" />
+                              <span>Download Excel (.xlsx)</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowMyDownloadMenu(false);
+                                handleExportPng(myTimetableRef, `My_Timetable_${teacher.name}`);
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs font-semibold cursor-pointer ${theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
+                            >
+                              <ImageIcon size={15} className="text-indigo-500 shrink-0" />
+                              <span>Save PNG Image</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <button
                       onClick={() => setShowCalendarModal(true)}
                       className={`min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 font-semibold text-xs rounded-xl transition whitespace-nowrap shrink-0 ${theme.secondaryBtn}`}
@@ -2202,17 +2354,19 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 )}
 
                 {scheduleSummary.personalGrid ? (
-                  <TimetableGridView
-                    timetable={scheduleSummary.personalGrid}
-                    classId="MY_SCHEDULE"
-                    isEditable={false}
-                    teachers={allTeachers}
-                    rooms={rooms}
-                    subjects={configuredSubjects}
-                    settings={settings}
-                    onCellClick={handleCellClickForNote}
-                    themeVariant={theme.timetableVariant}
-                  />
+                  <div ref={myTimetableRef}>
+                    <TimetableGridView
+                      timetable={scheduleSummary.personalGrid}
+                      classId="MY_SCHEDULE"
+                      isEditable={false}
+                      teachers={allTeachers}
+                      rooms={rooms}
+                      subjects={configuredSubjects}
+                      settings={settings}
+                      onCellClick={handleCellClickForNote}
+                      themeVariant={theme.timetableVariant}
+                    />
+                  </div>
                 ) : (
                   <div className={`text-center py-16 text-sm border border-dashed rounded-2xl ${theme.softInset} ${theme.textMuted}`}>
                     Your timetable has not been published by Administration yet.
@@ -2264,50 +2418,110 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       Tap a colleague’s lesson slot to propose a friendly period swap.
                     </p>
                   </div>
-                  <div className={`flex items-center gap-2.5 ${theme.softInset} px-3.5 py-2 rounded-xl shadow-xs w-fit`}>
-                    <Filter size={16} className={`${theme.textAccent} shrink-0`} />
-                    <label htmlFor="master-class-select" className={`text-xs font-semibold ${theme.textSecondary}`}>
-                      Class:
-                    </label>
-                    <select
-                      id="master-class-select"
-                      value={viewClassId}
-                      onChange={e => setViewClassId(e.target.value)}
-                      className={`bg-transparent text-sm font-bold outline-none cursor-pointer ${theme.textPrimary}`}
-                    >
-                      {catalogClasses.map(c => (
-                        <option key={c.id} value={c.id} className={theme.selectOption}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {grid && viewClassId && (
+                      <div className="relative" ref={classDownloadMenuRef}>
+                        <button
+                          type="button"
+                          onClick={() => setShowClassDownloadMenu(prev => !prev)}
+                          disabled={isExportingPng}
+                          className={`min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 font-semibold text-xs rounded-xl transition whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${theme.primaryBtn}`}
+                        >
+                          <Download size={15} />
+                          <span>{isExportingPng ? 'Saving...' : 'Download'}</span>
+                          <ChevronDown size={14} className={`transition-transform ${showClassDownloadMenu ? 'rotate-180' : ''}`} />
+                        </button>
+
+                        {showClassDownloadMenu && (
+                          <div className={`absolute left-0 sm:left-auto sm:right-0 mt-2 w-56 rounded-xl shadow-lg border py-2 z-50 ${theme.isDark ? 'bg-slate-900 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-800'}`}>
+                            <div className={`px-3.5 py-1.5 border-b text-[10px] font-extrabold uppercase tracking-wider ${theme.isDark ? 'border-slate-800 text-slate-400' : 'border-slate-100 text-slate-400'}`}>
+                              {resolveClassDisplayName(viewClassId, catalogClasses)} Export
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowClassDownloadMenu(false);
+                                generatePDF(grid, viewClassId, 'CLASS', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, allTeachers, rooms, settings);
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs font-semibold cursor-pointer ${theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
+                            >
+                              <FileText size={15} className="text-rose-500 shrink-0" />
+                              <span>Download PDF</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowClassDownloadMenu(false);
+                                generateEntityCSV(grid, viewClassId, 'CLASS', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, allTeachers, rooms, settings);
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs font-semibold cursor-pointer ${theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
+                            >
+                              <ClipboardList size={15} className="text-blue-500 shrink-0" />
+                              <span>Download CSV</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowClassDownloadMenu(false);
+                                handleExportPng(schoolTimetableRef, `Class_${resolveClassDisplayName(viewClassId, catalogClasses)}`);
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs font-semibold cursor-pointer ${theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
+                            >
+                              <ImageIcon size={15} className="text-indigo-500 shrink-0" />
+                              <span>Save PNG Image</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className={`flex items-center gap-2.5 ${theme.softInset} px-3.5 py-2 rounded-xl shadow-xs w-fit`}>
+                      <Filter size={16} className={`${theme.textAccent} shrink-0`} />
+                      <label htmlFor="master-class-select" className={`text-xs font-semibold ${theme.textSecondary}`}>
+                        Class:
+                      </label>
+                      <select
+                        id="master-class-select"
+                        value={viewClassId}
+                        onChange={e => setViewClassId(e.target.value)}
+                        className={`bg-transparent text-sm font-bold outline-none cursor-pointer ${theme.textPrimary}`}
+                      >
+                        {catalogClasses.map(c => (
+                          <option key={c.id} value={c.id} className={theme.selectOption}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
                 </div>
 
                 {grid ? (
-                  <TimetableGridView
-                    timetable={grid}
-                    classId={viewClassId}
-                    isEditable={true}
-                    teachers={allTeachers}
-                    rooms={rooms}
-                    subjects={configuredSubjects}
-                    settings={settings}
-                    themeVariant={theme.timetableVariant}
-                    onCellClick={(d, p) => {
-                      const cell = grid?.[viewClassId]?.[d]?.[p];
-                      if (
-                        cell &&
-                        cell.teacherId !== teacher.id &&
-                        !cell.teacherIds?.includes(teacher.id) &&
-                        cell.teacherId !== 'SYSTEM' &&
-                        cell.subjectId !== 'FREE' &&
-                        cell.subjectId !== 'WORSHIP'
-                      ) {
-                        setSwapModalData({ coords: { classId: viewClassId, d, p }, targetCell: cell });
-                      }
-                    }}
-                  />
+                  <div ref={schoolTimetableRef}>
+                    <TimetableGridView
+                      timetable={grid}
+                      classId={viewClassId}
+                      isEditable={true}
+                      teachers={allTeachers}
+                      rooms={rooms}
+                      subjects={configuredSubjects}
+                      settings={settings}
+                      themeVariant={theme.timetableVariant}
+                      onCellClick={(d, p) => {
+                        const cell = grid?.[viewClassId]?.[d]?.[p];
+                        if (
+                          cell &&
+                          cell.teacherId !== teacher.id &&
+                          !cell.teacherIds?.includes(teacher.id) &&
+                          cell.teacherId !== 'SYSTEM' &&
+                          cell.subjectId !== 'FREE' &&
+                          cell.subjectId !== 'WORSHIP'
+                        ) {
+                          setSwapModalData({ coords: { classId: viewClassId, d, p }, targetCell: cell });
+                        }
+                      }}
+                    />
+                  </div>
                 ) : (
                   <div className={`text-center py-16 text-sm border border-dashed rounded-2xl ${theme.softInset} ${theme.textMuted}`}>
                     School timetable has not been published yet.
@@ -2906,18 +3120,21 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 Personal iCal Feed URL
               </label>
               <div className={`p-3 ${theme.softInset} rounded-xl text-xs font-mono-num break-all select-all ${theme.textSecondary}`}>
-                {`${window.location.origin}/api/calendar/${teacher.id}/${teacher.calendarToken || 'master'}.ics`}
+                {isLoadingCalendarUrl
+                  ? 'Loading your private calendar feed URL...'
+                  : calendarFeedUrl || 'Unable to load private calendar feed URL.'}
               </div>
             </div>
 
             <button
+              disabled={!calendarFeedUrl || isLoadingCalendarUrl}
               onClick={() => {
-                const url = `${window.location.origin}/api/calendar/${teacher.id}/${teacher.calendarToken || 'master'}.ics`;
-                navigator.clipboard.writeText(url);
+                if (!calendarFeedUrl) return;
+                navigator.clipboard.writeText(calendarFeedUrl);
                 setCopiedCalendar(true);
                 setTimeout(() => setCopiedCalendar(false), 2000);
               }}
-              className={`w-full min-h-[42px] py-2.5 font-bold rounded-xl text-xs sm:text-sm transition flex items-center justify-center gap-2 ${theme.primaryBtn}`}
+              className={`w-full min-h-[42px] py-2.5 font-bold rounded-xl text-xs sm:text-sm transition flex items-center justify-center gap-2 disabled:opacity-50 ${theme.primaryBtn}`}
             >
               {copiedCalendar ? <Check size={16} /> : <Copy size={16} />}
               <span>{copiedCalendar ? 'Copied Link' : 'Copy Feed Link'}</span>

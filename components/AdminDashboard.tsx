@@ -22,7 +22,7 @@ import { SystemHealthPanel } from './SystemHealthPanel';
 import { ConflictAnalyticsView } from './ConflictAnalyticsView';
 import { ThemeToggle } from './ThemeToggle';
 import { useThemeMode } from '../services/themeMode';
-import { generatePDF, generateExcelWorkbook, generateMasterPDFBooklet, generateAllClassesCSV } from '../services/export_utils';
+import { generatePDF, generateExcelWorkbook, generateMasterPDFBooklet, generateMasterTeacherPDFBooklet, generateAllClassesCSV, generateAllTeachersCSV, generateEntityCSV } from '../services/export_utils';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, PieChart, Pie, Legend } from 'recharts';
 import * as XLSX from 'xlsx';
 import html2canvas from 'html2canvas';
@@ -347,7 +347,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
             [period]: {
               ...slot,
               teacherId: subTeacherId,
-              isManual: true
+              teacherIds: [subTeacherId],
+              isManual: true,
+              isSubstitute: true
             }
           }
         }
@@ -538,6 +540,12 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   const timetableRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const facultyExportMenuRef = useRef<HTMLDivElement>(null);
+  const [showFacultyExportMenu, setShowFacultyExportMenu] = useState(false);
+  const teacherModalGridRef = useRef<HTMLDivElement>(null);
+  const teacherModalDownloadRef = useRef<HTMLDivElement>(null);
+  const [showTeacherModalDownloadMenu, setShowTeacherModalDownloadMenu] = useState(false);
+  const [isExportingTeacherPng, setIsExportingTeacherPng] = useState(false);
   const [isFirebaseConnected, setIsFirebaseConnected] = useState(false);
 
   // Mandatory Admin Password Change State
@@ -552,6 +560,12 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
     const handleClickOutside = (event: MouseEvent) => {
       if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
         setShowExportMenu(false);
+      }
+      if (facultyExportMenuRef.current && !facultyExportMenuRef.current.contains(event.target as Node)) {
+        setShowFacultyExportMenu(false);
+      }
+      if (teacherModalDownloadRef.current && !teacherModalDownloadRef.current.contains(event.target as Node)) {
+        setShowTeacherModalDownloadMenu(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -647,10 +661,15 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       storage.updateAdminPresence(adminId);
       const sendHeartbeat = async () => {
         if (typeof document !== 'undefined' && document.hidden) return;
+        const token = storage.getAuthToken();
+        if (!token) return;
         try {
           const res = await fetch('/api/auth/admin-heartbeat', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${token}`
+            },
             body: JSON.stringify({ adminId })
           });
           if (res.ok) {
@@ -688,11 +707,15 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
   const handleAdminSignOut = async () => {
     const adminId = storage.getLoggedInAdminId();
-    if (adminId) {
+    const token = storage.getAuthToken();
+    if (adminId && token) {
       try {
         await fetch('/api/auth/admin-logout', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          },
           body: JSON.stringify({ adminId })
         });
       } catch {}
@@ -744,7 +767,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       const me = allAdmins.find(a => a.id === adminId);
       if (!me) { onLogout(); return; }
       setCurrentUser(me);
-      if (me.mustChangePassword || me.password === 'admin123') {
+      if (me.mustChangePassword) {
         setShowMandatoryPasswordModal(true);
       }
       setAdmins(allAdmins);
@@ -846,7 +869,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       return;
     }
     if (newAdminPassword === 'admin123') {
-      setAdminPasswordError('New password cannot be the insecure default "admin123".');
+      setAdminPasswordError('New password cannot reuse a weak default password.');
       return;
     }
     if (newAdminPassword !== confirmAdminPassword) {
@@ -1000,15 +1023,43 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
           try {
               const canvas = await html2canvas(timetableRef.current, { scale: 2 });
               const link = document.createElement('a');
-              link.download = `Timetable_${selectedClassId}_${Date.now()}.png`;
-              link.href = canvas.toDataURL();
+              const clsName = (classes.find(c => c.id === selectedClassId)?.name || selectedClassId).replace(/[^a-zA-Z0-9_-]/g, '_');
+              link.download = `Timetable_${clsName}_${activeScheduleTab}_${Date.now()}.png`;
+              link.href = canvas.toDataURL('image/png');
+              link.style.display = 'none';
+              document.body.appendChild(link);
               link.click();
+              document.body.removeChild(link);
               showToast('Schedule Saved as PNG', 'SUCCESS');
           } catch (err) {
               showToast('Failed to export PNG', 'ALERT');
           }
       } else {
           showToast('Timetable view not ready', 'INFO');
+      }
+  };
+
+  const handleDownloadTeacherModalPNG = async (teacherName: string) => {
+      if (!teacherModalGridRef.current) {
+          showToast('Teacher timetable view not ready', 'INFO');
+          return;
+      }
+      setIsExportingTeacherPng(true);
+      try {
+          const canvas = await html2canvas(teacherModalGridRef.current, { scale: 2 });
+          const link = document.createElement('a');
+          const safeName = (teacherName || 'Teacher').replace(/[^a-zA-Z0-9_-]/g, '_');
+          link.download = `Teacher_Timetable_${safeName}_${Date.now()}.png`;
+          link.href = canvas.toDataURL('image/png');
+          link.style.display = 'none';
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          showToast('Teacher schedule saved as PNG', 'SUCCESS');
+      } catch {
+          showToast('Failed to export teacher schedule PNG', 'ALERT');
+      } finally {
+          setIsExportingTeacherPng(false);
       }
   };
 
@@ -1071,12 +1122,17 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
           const cleanPassword = typeof entityForm.password === 'string' && entityForm.password.trim()
             ? entityForm.password.trim()
             : undefined;
+          if (!existing && (!cleanPassword || cleanPassword.length < 4)) {
+              showToast('Please enter a password (at least 4 characters) for the new teacher.', 'ALERT');
+              return;
+          }
+          const randomRecovery = Array.from({ length: 6 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join('');
           const teacherData: Teacher = {
               ...(existing || {
                   id, 
                   username: entityForm.username || trimmedName.toLowerCase().replace(/\s+/g, ''),
-                  password: cleanPassword || 'password',
-                  recoveryCode: '123456',
+                  password: cleanPassword!,
+                  recoveryCode: randomRecovery,
                   isCompleted: false,
                   subjectsTaught: [],
                   assignedClasses: [],
@@ -1148,10 +1204,17 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
           });
       }
       else if (modalType === 'ADMIN') {
+          const existingAdmin = admins.find(a => a.id === entityForm.id);
+          const cleanAdminPass = typeof entityForm.password === 'string' ? entityForm.password.trim() : '';
+          if (!existingAdmin && cleanAdminPass.length < 8) {
+              showToast('New administrator password must be at least 8 characters.', 'ALERT');
+              return;
+          }
           const adminData: AdminUser = {
+             ...(existingAdmin || {}),
              id,
              username: entityForm.username || trimmedName.toLowerCase().replace(/\s+/g, ''),
-             password: entityForm.password || 'admin123',
+             password: cleanAdminPass || existingAdmin?.password || '',
              name: trimmedName,
              tier: entityForm.tier || 'SUPPORT_ADMIN',
              department: entityForm.department
@@ -1173,7 +1236,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
               return;
           }
       }
-      const res = storage.updateRequest({ ...req, status: action });
+      const res = storage.updateRequest({ ...req, status: action }, (errMsg) => {
+          showToast(errMsg, 'ALERT');
+          loadData();
+      });
       if (!res.applied) {
           showToast(res.error || 'Could not update request.', 'ALERT');
           return;
@@ -1437,7 +1503,6 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   });
   const [adminPassStatus, setAdminPassStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [isUpdatingAdminPass, setIsUpdatingAdminPass] = useState(false);
-  const [confirmResetDefault, setConfirmResetDefault] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
 
   const handleUpdateAdminPassword = async (e: React.FormEvent) => {
@@ -1454,7 +1519,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
     setIsUpdatingAdminPass(true);
     try {
       const token = storage.getAuthToken();
-      const currentAdminId = storage.getLoggedInAdminId() || 'admin1';
+      const currentAdminId = storage.getLoggedInAdminId() || '';
       const res = await fetch('/api/auth/change-password', {
         method: 'POST',
         headers: {
@@ -1482,44 +1547,6 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       setAdminPassForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
     } catch (err: any) {
       setAdminPassStatus({ type: 'error', message: err?.message || 'Network error while updating password.' });
-    } finally {
-      setIsUpdatingAdminPass(false);
-    }
-  };
-
-  const handleResetAdminPasswordToDefault = async () => {
-    setConfirmResetDefault(false);
-    setIsUpdatingAdminPass(true);
-    setAdminPassStatus(null);
-    try {
-      const token = storage.getAuthToken();
-      const currentAdminId = storage.getLoggedInAdminId() || 'admin1';
-      const res = await fetch('/api/auth/change-password', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({
-          adminId: currentAdminId,
-          role: 'ADMIN',
-          newPassword: 'admin123'
-        })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setAdminPassStatus({ type: 'error', message: data.error || 'Failed to reset password.' });
-        return;
-      }
-      storage.updateAdmin(currentAdminId, {
-        password: 'admin123',
-        mustChangePassword: false
-      });
-      setAdminPassStatus({ type: 'success', message: 'Password successfully reset to default "admin123"!' });
-      showToast('Password reset to default "admin123"!', 'SUCCESS');
-      setAdminPassForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
-    } catch (err: any) {
-      setAdminPassStatus({ type: 'error', message: err?.message || 'Network error.' });
     } finally {
       setIsUpdatingAdminPass(false);
     }
@@ -2891,16 +2918,22 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         <ChevronDown size={16} className={showExportMenu ? 'rotate-180 transition-transform' : 'transition-transform'} />
                                     </button>
 
-                                    {showExportMenu && (
+                                    {showExportMenu && (() => {
+                                        const exportGrid = currentDisplayGrid || {};
+                                        const activeSourceLabel = activeScheduleTab === 'DRAFT' ? 'Draft Preview' : 'Published';
+                                        return (
                                         <div className="absolute left-0 sm:left-auto right-0 mt-2 w-full sm:w-80 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-200 dark:border-slate-700 py-3 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
-                                            <div className="px-4 py-2 border-b border-slate-100 dark:border-slate-800">
-                                                <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">Complete School Export (All Classes)</div>
+                                            <div className="px-4 py-2 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                                                <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">Complete School Export</div>
+                                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${activeScheduleTab === 'DRAFT' ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300'}`}>
+                                                    {activeSourceLabel}
+                                                </span>
                                             </div>
                                             
                                             <button
                                                 onClick={() => {
                                                     setShowExportMenu(false);
-                                                    generateMasterPDFBooklet(grid || {}, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                    generateMasterPDFBooklet(exportGrid, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
                                                 }}
                                                 className="w-full px-4 py-3 text-left hover:bg-indigo-50/80 dark:hover:bg-slate-800 transition-colors flex items-start gap-3 group"
                                             >
@@ -2919,7 +2952,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <button
                                                 onClick={() => {
                                                     setShowExportMenu(false);
-                                                    generateExcelWorkbook(grid || {}, 'CLASSES', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                    generateExcelWorkbook(exportGrid, 'CLASSES', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
                                                 }}
                                                 className="w-full px-4 py-3 text-left hover:bg-emerald-50/80 dark:hover:bg-slate-800 transition-colors flex items-start gap-3 group"
                                             >
@@ -2931,14 +2964,71 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                         <span>Excel Workbook (.xlsx)</span>
                                                         <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 font-bold">All Classes</span>
                                                     </div>
-                                                    <p className="text-xs text-slate-500 dark:text-slate-400">Full multi-sheet workbook with all classes & master grid</p>
+                                                    <p className="text-xs text-slate-500 dark:text-slate-400">Full multi-sheet workbook with all classes &amp; master grid</p>
                                                 </div>
                                             </button>
 
                                             <button
                                                 onClick={() => {
                                                     setShowExportMenu(false);
-                                                    generateAllClassesCSV(grid || {}, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                    generateMasterTeacherPDFBooklet(exportGrid, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                }}
+                                                className="w-full px-4 py-3 text-left hover:bg-purple-50/80 dark:hover:bg-slate-800 transition-colors flex items-start gap-3 group"
+                                            >
+                                                <div className="p-2 rounded-lg bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400 group-hover:bg-purple-100 dark:group-hover:bg-purple-900/60 transition-colors mt-0.5">
+                                                    <FileText size={18} />
+                                                </div>
+                                                <div>
+                                                    <div className="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                                                        <span>Faculty PDF Booklet</span>
+                                                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300 font-bold">All Teachers</span>
+                                                    </div>
+                                                    <p className="text-xs text-slate-500 dark:text-slate-400">Every teacher&apos;s personal timetable in one paginated PDF</p>
+                                                </div>
+                                            </button>
+
+                                            <button
+                                                onClick={() => {
+                                                    setShowExportMenu(false);
+                                                    generateExcelWorkbook(exportGrid, 'TEACHERS', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                }}
+                                                className="w-full px-4 py-3 text-left hover:bg-purple-50/80 dark:hover:bg-slate-800 transition-colors flex items-start gap-3 group"
+                                            >
+                                                <div className="p-2 rounded-lg bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400 group-hover:bg-purple-100 dark:group-hover:bg-purple-900/60 transition-colors mt-0.5">
+                                                    <Users size={18} />
+                                                </div>
+                                                <div>
+                                                    <div className="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                                                        <span>Faculty Excel (.xlsx)</span>
+                                                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300 font-bold">All Teachers</span>
+                                                    </div>
+                                                    <p className="text-xs text-slate-500 dark:text-slate-400">Individual teaching schedules for every staff member</p>
+                                                </div>
+                                            </button>
+
+                                            <button
+                                                onClick={() => {
+                                                    setShowExportMenu(false);
+                                                    generateAllTeachersCSV(exportGrid, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                }}
+                                                className="w-full px-4 py-3 text-left hover:bg-purple-50/80 dark:hover:bg-slate-800 transition-colors flex items-start gap-3 group"
+                                            >
+                                                <div className="p-2 rounded-lg bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400 group-hover:bg-purple-100 dark:group-hover:bg-purple-900/60 transition-colors mt-0.5">
+                                                    <ClipboardList size={18} />
+                                                </div>
+                                                <div>
+                                                    <div className="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                                                        <span>Faculty CSV Spreadsheet</span>
+                                                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300 font-bold">All Teachers</span>
+                                                    </div>
+                                                    <p className="text-xs text-slate-500 dark:text-slate-400">Universal spreadsheet containing every teacher&apos;s timetable</p>
+                                                </div>
+                                            </button>
+
+                                            <button
+                                                onClick={() => {
+                                                    setShowExportMenu(false);
+                                                    generateAllClassesCSV(exportGrid, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
                                                 }}
                                                 className="w-full px-4 py-3 text-left hover:bg-blue-50/80 dark:hover:bg-slate-800 transition-colors flex items-start gap-3 group"
                                             >
@@ -2963,12 +3053,23 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             <button
                                                 onClick={() => {
                                                     setShowExportMenu(false);
-                                                    generatePDF(grid || {}, selectedClassId, 'CLASS', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                    generatePDF(exportGrid, selectedClassId, 'CLASS', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
                                                 }}
                                                 className="w-full px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors flex items-center gap-3 text-slate-700 dark:text-slate-200"
                                             >
                                                 <Printer size={16} className="text-indigo-600 dark:text-indigo-400" />
                                                 <span className="text-xs font-semibold">Print / PDF (Current Class Only)</span>
+                                            </button>
+
+                                            <button
+                                                onClick={() => {
+                                                    setShowExportMenu(false);
+                                                    generateEntityCSV(exportGrid, selectedClassId, 'CLASS', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                }}
+                                                className="w-full px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors flex items-center gap-3 text-slate-700 dark:text-slate-200"
+                                            >
+                                                <ClipboardList size={16} className="text-blue-600 dark:text-blue-400" />
+                                                <span className="text-xs font-semibold">Download CSV (Current Class Only)</span>
                                             </button>
 
                                             <button
@@ -2982,7 +3083,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 <span className="text-xs font-semibold">Save Image (PNG Snapshot)</span>
                                             </button>
                                         </div>
-                                    )}
+                                        );
+                                    })()}
                                 </div>
                                 {generationLogs.length > 0 && (
                                     <button 
@@ -3664,6 +3766,70 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         onChange={e=>setSearchTerm(e.target.value)}
                                     />
                                 </div>
+                                {teachers.length > 0 && (
+                                    <div className="relative w-full sm:w-auto" ref={facultyExportMenuRef}>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const facultyGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : (grid || draftGrid);
+                                                if (!facultyGrid) {
+                                                    showToast('Generate or publish a timetable first before downloading.', 'INFO');
+                                                    return;
+                                                }
+                                                setShowFacultyExportMenu(prev => !prev);
+                                            }}
+                                            className="px-5 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm transition-all whitespace-nowrap w-full sm:w-auto"
+                                            title="Download All Teachers' Timetables"
+                                        >
+                                            <Download size={18} />
+                                            <span>Download Timetables</span>
+                                            <ChevronDown size={15} className={showFacultyExportMenu ? 'rotate-180 transition-transform' : 'transition-transform'} />
+                                        </button>
+                                        {showFacultyExportMenu && (() => {
+                                            const facultyGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : (grid || draftGrid) || {};
+                                            return (
+                                                <div className="absolute left-0 sm:left-auto right-0 mt-2 w-full sm:w-64 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-200 dark:border-slate-700 py-2 z-50">
+                                                    <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-slate-800 text-[10px] font-black uppercase tracking-wider text-slate-400">
+                                                        All Faculty Export
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setShowFacultyExportMenu(false);
+                                                            generateMasterTeacherPDFBooklet(facultyGrid, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                        }}
+                                                        className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                                                    >
+                                                        <FileText size={15} className="text-rose-500 shrink-0" />
+                                                        <span>Faculty PDF Booklet</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setShowFacultyExportMenu(false);
+                                                            generateExcelWorkbook(facultyGrid, 'TEACHERS', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                        }}
+                                                        className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                                                    >
+                                                        <Download size={15} className="text-emerald-500 shrink-0" />
+                                                        <span>Faculty Excel (.xlsx)</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setShowFacultyExportMenu(false);
+                                                            generateAllTeachersCSV(facultyGrid, settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                        }}
+                                                        className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                                                    >
+                                                        <ClipboardList size={15} className="text-blue-500 shrink-0" />
+                                                        <span>Faculty CSV (All Teachers)</span>
+                                                    </button>
+                                                </div>
+                                            );
+                                        })()}
+                                    </div>
+                                )}
                                 <button onClick={() => { setModalType('TEACHER'); setEntityForm({}); }} className="px-6 py-3 bg-blue-600 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm hover:bg-blue-700 transition-all whitespace-nowrap w-full sm:w-auto"><Plus size={18}/> Add Teacher</button>
                                 <button 
                                     onClick={handleClearTeachers} 
@@ -3749,7 +3915,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 <div className="absolute bottom-0 right-0 w-4 h-4 bg-emerald-500 border-2 border-white dark:border-slate-800 rounded-full shadow-sm" title="Online now"></div>
                                             )}
                                         </div>
-                                        <div className="flex-1 min-w-0 pr-16 sm:pr-0">
+                                        <div className="flex-1 min-w-0 pr-28 sm:pr-0">
                                             <h3 className="font-bold text-lg text-slate-800 dark:text-slate-100 truncate group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">{t.name}</h3>
                                             <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mb-3">@{t.username}</p>
                                             <div className="flex flex-wrap gap-2">
@@ -3764,6 +3930,21 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                      </div>
 
                                      <div className="absolute top-4 right-4 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity flex gap-1 z-20">
+                                        <button
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                const targetGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : (grid || draftGrid);
+                                                if (!targetGrid) {
+                                                    showToast('Generate or publish a timetable first.', 'INFO');
+                                                    return;
+                                                }
+                                                generatePDF(targetGrid, t.id, 'TEACHER', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                            }}
+                                            className="p-2 bg-white dark:bg-slate-800 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-slate-700 rounded-lg transition-colors shadow-sm border border-slate-100 dark:border-slate-700"
+                                            title="Download Teacher Timetable (PDF)"
+                                        >
+                                            <Download size={16}/>
+                                        </button>
                                         <button onClick={(e) => { e.stopPropagation(); openEditModal('TEACHER', t); }} className="p-2 bg-white dark:bg-slate-800 text-blue-500 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-lg transition-colors shadow-sm border border-slate-100 dark:border-slate-700" title="Edit"><Pencil size={16}/></button>
                                         <button onClick={(e) => { e.stopPropagation(); requestDelete('TEACHER', t.id, t.name); }} className="p-2 bg-white dark:bg-slate-800 text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 rounded-lg transition-colors shadow-sm border border-slate-100 dark:border-slate-700" title="Delete"><Trash size={16}/></button>
                                      </div>
@@ -3939,16 +4120,16 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </div>
                                 <div className="flex items-center gap-3">
                                     <div className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 border ${
-                                        !currentUser?.mustChangePassword && currentUser?.password !== 'admin123'
+                                        !currentUser?.mustChangePassword
                                             ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
                                             : 'bg-amber-500/20 text-amber-300 border-amber-500/30'
                                     }`}>
                                         <span className={`w-2 h-2 rounded-full ${
-                                            !currentUser?.mustChangePassword && currentUser?.password !== 'admin123' ? 'bg-emerald-400' : 'bg-amber-400'
+                                            !currentUser?.mustChangePassword ? 'bg-emerald-400' : 'bg-amber-400'
                                         }`}></span>
-                                        {!currentUser?.mustChangePassword && currentUser?.password !== 'admin123'
+                                        {!currentUser?.mustChangePassword
                                             ? 'Custom Password Secured'
-                                            : 'Default Password Active'}
+                                            : 'Password Update Required'}
                                     </div>
                                 </div>
                             </div>
@@ -4064,35 +4245,6 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             {isUpdatingAdminPass ? <Loader2 size={18} className="animate-spin" /> : <Save size={18} />}
                                             <span>Save New Password</span>
                                         </button>
-                                        {confirmResetDefault ? (
-                                            <div className="w-full sm:w-auto flex items-center gap-2">
-                                                <button
-                                                    type="button"
-                                                    onClick={handleResetAdminPasswordToDefault}
-                                                    disabled={isUpdatingAdminPass}
-                                                    className="py-3.5 px-4 bg-red-600 hover:bg-red-700 text-white rounded-2xl font-bold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
-                                                >
-                                                    <RotateCcw size={15} /> Confirm Reset
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setConfirmResetDefault(false)}
-                                                    className="py-3.5 px-3 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-2xl font-bold text-xs transition cursor-pointer"
-                                                >
-                                                    Cancel
-                                                </button>
-                                            </div>
-                                        ) : (
-                                            <button 
-                                                type="button"
-                                                onClick={() => setConfirmResetDefault(true)}
-                                                disabled={isUpdatingAdminPass}
-                                                className="w-full sm:w-auto py-3.5 px-5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-2xl font-bold text-xs transition flex items-center justify-center gap-2 cursor-pointer"
-                                                title="Reset administrator password back to default credentials"
-                                            >
-                                                <RotateCcw size={16} /> Reset to Default
-                                            </button>
-                                        )}
                                     </div>
                                 </form>
                             </div>
@@ -4122,13 +4274,13 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         <div className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-slate-600 dark:text-slate-400">
                                             <span>Password Security</span>
                                             <span className={`font-bold ${
-                                                !currentUser?.mustChangePassword && currentUser?.password !== 'admin123'
+                                                !currentUser?.mustChangePassword
                                                     ? 'text-emerald-600 dark:text-emerald-400'
                                                     : 'text-amber-600 dark:text-amber-400'
                                             }`}>
-                                                {!currentUser?.mustChangePassword && currentUser?.password !== 'admin123'
+                                                {!currentUser?.mustChangePassword
                                                     ? 'Custom Password Active'
-                                                    : 'Default Password Needs Change'}
+                                                    : 'Password Update Required'}
                                             </span>
                                         </div>
                                         <div className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-slate-600 dark:text-slate-400">
@@ -4367,6 +4519,20 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </div>
                              </>
                         )}
+
+                        {/* ADMIN SPECIFIC FIELDS */}
+                        {modalType === 'ADMIN' && (
+                             <>
+                                <input className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-xl border outline-none" placeholder="Username (e.g. principal)" value={entityForm.username||''} onChange={e=>setEntityForm({...entityForm, username: e.target.value})} />
+                                <input type="password" className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-xl border outline-none" placeholder={entityForm.id ? 'New Password (optional, min. 8 chars)' : 'Set Password (min. 8 characters)'} value={entityForm.password||''} onChange={e=>setEntityForm({...entityForm, password: e.target.value})} />
+                                <select className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl border outline-none font-bold text-sm" value={entityForm.tier || 'SUPPORT_ADMIN'} onChange={e=>setEntityForm({...entityForm, tier: e.target.value})}>
+                                    <option value="SUPPORT_ADMIN">Support Admin</option>
+                                    <option value="ACADEMIC_ADMIN">Academic Admin</option>
+                                    <option value="SUPER_ADMIN">Super Admin</option>
+                                </select>
+                                <input className="w-full p-4 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-xl border outline-none" placeholder="Department (optional)" value={entityForm.department||''} onChange={e=>setEntityForm({...entityForm, department: e.target.value})} />
+                             </>
+                        )}
                         
                         {/* CLASS SPECIFIC FIELDS */}
                         {modalType === 'CLASS' && (
@@ -4528,13 +4694,16 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         <div className="grid grid-cols-2 gap-2">
                                             <button
                                                 type="button"
-                                                onClick={() => setEntityForm({
-                                                    ...entityForm,
-                                                    level: 'JUNIOR',
-                                                    stream: 'ALL',
-                                                    eligibleClassIds: undefined,
-                                                    targetScopeMode: 'ALL'
-                                                })}
+                                                onClick={() => {
+                                                    if (selectedLevel === 'JUNIOR') return;
+                                                    setEntityForm({
+                                                        ...entityForm,
+                                                        level: 'JUNIOR',
+                                                        stream: 'ALL',
+                                                        eligibleClassIds: undefined,
+                                                        targetScopeMode: 'ALL'
+                                                    });
+                                                }}
                                                 className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
                                                     selectedLevel === 'JUNIOR'
                                                         ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
@@ -4545,13 +4714,16 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             </button>
                                             <button
                                                 type="button"
-                                                onClick={() => setEntityForm({
-                                                    ...entityForm,
-                                                    level: 'SENIOR',
-                                                    stream: entityForm.stream || 'ALL',
-                                                    eligibleClassIds: undefined,
-                                                    targetScopeMode: 'ALL'
-                                                })}
+                                                onClick={() => {
+                                                    if (selectedLevel === 'SENIOR') return;
+                                                    setEntityForm({
+                                                        ...entityForm,
+                                                        level: 'SENIOR',
+                                                        stream: entityForm.stream || 'ALL',
+                                                        eligibleClassIds: undefined,
+                                                        targetScopeMode: 'ALL'
+                                                    });
+                                                }}
                                                 className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
                                                     selectedLevel === 'SENIOR'
                                                         ? 'bg-purple-600 text-white border-purple-600 shadow-xs'
@@ -4581,7 +4753,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                     setEntityForm({ ...entityForm, stream: nextStream, eligibleClassIds: filteredIds });
                                                 }}
                                             >
-                                                <option value="ALL">🌐 Common (Both Science & BC Streams)</option>
+                                                <option value="ALL">🌐 Common (Both Science &amp; BC Streams)</option>
                                                 <option value="SCIENCE">🔬 A / Science Streams Only (SS1A1–SS3A2)</option>
                                                 <option value="BC">📊 Combined BC Streams Only (SS1BC–SS3BC)</option>
                                             </select>
@@ -4654,6 +4826,28 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                             <button type="button" onClick={() => applyClassPreset(c => /^(SS|SSS)\s*3/i.test(c.name || c.id))} className="px-2 py-1 rounded-lg bg-purple-50 dark:bg-purple-950/60 border border-purple-200 dark:border-purple-800 text-[11px] font-bold text-purple-700 dark:text-purple-300 hover:border-purple-400">
                                                                 {selectedStream === 'SCIENCE' ? 'SS3 Science' : selectedStream === 'BC' ? 'SS3 BC' : 'All SS3 (JAMB)'}
                                                             </button>
+                                                            {selectedStream !== 'ALL' && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => {
+                                                                        const allSs3 = classes
+                                                                            .filter(c => {
+                                                                                const cLevel: AcademicLevel = c.level || (c.category === 'JSS' || c.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR');
+                                                                                return cLevel === 'SENIOR' && /^(SS|SSS)\s*3/i.test(c.name || c.id);
+                                                                            })
+                                                                            .map(c => c.id);
+                                                                        setEntityForm({
+                                                                            ...entityForm,
+                                                                            stream: 'ALL',
+                                                                            targetScopeMode: 'SPECIFIC',
+                                                                            eligibleClassIds: allSs3
+                                                                        });
+                                                                    }}
+                                                                    className="px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 hover:border-indigo-400"
+                                                                >
+                                                                    All SS3 (Sci + BC)
+                                                                </button>
+                                                            )}
                                                         </>
                                                     )}
                                                     <button type="button" onClick={() => setEntityForm({ ...entityForm, targetScopeMode: 'SPECIFIC', eligibleClassIds: [] })} className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-400 hover:text-rose-500">
@@ -4861,6 +5055,21 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                     </div>
 
                     <div className="flex-1 overflow-y-auto p-4 sm:p-8 custom-scrollbar bg-slate-50/30 dark:bg-slate-950/40">
+                        {(() => {
+                            const modalGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : (grid || draftGrid);
+                            const isShowingDraft = !!(modalGrid && draftGrid && modalGrid === draftGrid && (!grid || activeScheduleTab === 'DRAFT'));
+                            const teacherScheduleSummary = modalGrid
+                                ? buildPersonalTeacherTimetable({
+                                      teacherId: viewTeacher.id,
+                                      grid: modalGrid,
+                                      configuredSubjects: subjects,
+                                      configuredClasses: classes,
+                                      allTeachers: teachers,
+                                      settings,
+                                  })
+                                : null;
+
+                            return (
                         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
                             {/* Left Column: Stats & Bio */}
                             <div className="space-y-6">
@@ -4881,8 +5090,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 <span className="font-bold text-slate-900 dark:text-slate-100">
                                                     {(() => {
                                                         let count = 0;
-                                                        if (grid) {
-                                                            Object.values(grid).forEach(days => {
+                                                        if (modalGrid) {
+                                                            Object.values(modalGrid).forEach(days => {
                                                                 Object.values(days).forEach(periods => {
                                                                     Object.values(periods).forEach((cell: any) => {
                                                                         if (cell && (cell.teacherId === viewTeacher.id || cell.teacherIds?.includes(viewTeacher.id))) {
@@ -4929,10 +5138,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             </thead>
                                             <tbody className="divide-y divide-slate-50 dark:divide-slate-800">
                                                 {(() => {
-                                                    // Calculate load per class/subject
                                                     const loadMap: Record<string, number> = {};
-                                                    if (grid) {
-                                                        Object.entries(grid).forEach(([cId, days]) => {
+                                                    if (modalGrid) {
+                                                        Object.entries(modalGrid).forEach(([cId, days]) => {
                                                             Object.values(days).forEach(periods => {
                                                                 Object.values(periods).forEach((cell: any) => {
                                                                     if (cell && (cell.teacherId === viewTeacher.id || cell.teacherIds?.includes(viewTeacher.id))) {
@@ -4984,44 +5192,105 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
                                 {/* Personal Schedule Grid */}
                                 <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm space-y-4">
-                                    <h3 className="font-bold text-slate-800 dark:text-slate-100">Personal Schedule</h3>
-                                    {(() => {
-                                        if (!grid) return <div className="text-center py-10 text-slate-400">Timetable not generated.</div>;
-
-                                        const {
-                                            personalDayGrid,
-                                            clashes: personalClashes,
-                                            hasClasses,
-                                        } = buildPersonalTeacherTimetable({
-                                            teacherId: viewTeacher.id,
-                                            grid,
-                                            configuredSubjects: subjects,
-                                            configuredClasses: classes,
-                                            allTeachers: teachers,
-                                            settings,
-                                        });
-
-                                        if (!hasClasses) return <div className="text-center py-10 text-slate-400">No classes scheduled for this teacher.</div>;
-
-                                        return (
-                                            <div className="space-y-4">
-                                                {personalClashes.length > 0 && (
-                                                    <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-100 space-y-1.5">
-                                                        <div className="flex items-center gap-2 text-xs font-extrabold">
-                                                            <AlertTriangle size={15} className="text-rose-600 dark:text-rose-400 shrink-0" />
-                                                            <span>{personalClashes.length} Personal Timetable {personalClashes.length === 1 ? 'Clash' : 'Clashes'} Highlighted Below</span>
+                                    <div className="flex flex-wrap items-center justify-between gap-3">
+                                        <div className="flex items-center gap-2">
+                                            <h3 className="font-bold text-slate-800 dark:text-slate-100">Personal Schedule</h3>
+                                            {modalGrid && (
+                                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${isShowingDraft ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300'}`}>
+                                                    {isShowingDraft ? 'Draft Preview' : 'Published'}
+                                                </span>
+                                            )}
+                                        </div>
+                                        {modalGrid && teacherScheduleSummary?.hasClasses && (
+                                            <div className="relative" ref={teacherModalDownloadRef}>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setShowTeacherModalDownloadMenu(prev => !prev)}
+                                                    disabled={isExportingTeacherPng}
+                                                    className="flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl transition shadow-sm cursor-pointer disabled:opacity-60"
+                                                >
+                                                    <Download size={14} />
+                                                    <span>{isExportingTeacherPng ? 'Saving...' : 'Download Schedule'}</span>
+                                                    <ChevronDown size={14} className={showTeacherModalDownloadMenu ? 'rotate-180 transition-transform' : 'transition-transform'} />
+                                                </button>
+                                                {showTeacherModalDownloadMenu && (
+                                                    <div className="absolute right-0 mt-2 w-56 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-200 dark:border-slate-700 py-2 z-50">
+                                                        <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-slate-800 text-[10px] font-black uppercase tracking-wider text-slate-400">
+                                                            Teacher Schedule Export
                                                         </div>
-                                                        <ul className="space-y-1 text-xs pl-5 list-disc">
-                                                            {personalClashes.map(c => (
-                                                                <li key={`${c.dayIndex}-${c.periodIndex}`}>
-                                                                    <strong>{c.dayName} {c.periodLabel}:</strong> {c.messages.join(' ')}
-                                                                </li>
-                                                            ))}
-                                                        </ul>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setShowTeacherModalDownloadMenu(false);
+                                                                generatePDF(modalGrid, viewTeacher.id, 'TEACHER', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                            }}
+                                                            className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                                                        >
+                                                            <FileText size={15} className="text-rose-500 shrink-0" />
+                                                            <span>Download PDF</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setShowTeacherModalDownloadMenu(false);
+                                                                generateEntityCSV(modalGrid, viewTeacher.id, 'TEACHER', settings.schoolName, settings.currentTerm, classes, subjects, teachers, rooms, settings);
+                                                            }}
+                                                            className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                                                        >
+                                                            <ClipboardList size={15} className="text-blue-500 shrink-0" />
+                                                            <span>Download CSV</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setShowTeacherModalDownloadMenu(false);
+                                                                generateExcelWorkbook(modalGrid, 'TEACHERS', settings.schoolName, settings.currentTerm, classes, subjects, [viewTeacher], rooms, settings);
+                                                            }}
+                                                            className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                                                        >
+                                                            <Download size={15} className="text-emerald-500 shrink-0" />
+                                                            <span>Download Excel (.xlsx)</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setShowTeacherModalDownloadMenu(false);
+                                                                handleDownloadTeacherModalPNG(viewTeacher.name);
+                                                            }}
+                                                            className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                                                        >
+                                                            <Image size={15} className="text-indigo-500 shrink-0" />
+                                                            <span>Save PNG Image</span>
+                                                        </button>
                                                     </div>
                                                 )}
+                                            </div>
+                                        )}
+                                    </div>
+                                    {!modalGrid ? (
+                                        <div className="text-center py-10 text-slate-400">Timetable not generated.</div>
+                                    ) : !teacherScheduleSummary?.hasClasses ? (
+                                        <div className="text-center py-10 text-slate-400">No classes scheduled for this teacher.</div>
+                                    ) : (
+                                        <div className="space-y-4">
+                                            {teacherScheduleSummary.clashes.length > 0 && (
+                                                <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-100 space-y-1.5">
+                                                    <div className="flex items-center gap-2 text-xs font-extrabold">
+                                                        <AlertTriangle size={15} className="text-rose-600 dark:text-rose-400 shrink-0" />
+                                                        <span>{teacherScheduleSummary.clashes.length} Personal Timetable {teacherScheduleSummary.clashes.length === 1 ? 'Clash' : 'Clashes'} Highlighted Below</span>
+                                                    </div>
+                                                    <ul className="space-y-1 text-xs pl-5 list-disc">
+                                                        {teacherScheduleSummary.clashes.map(c => (
+                                                            <li key={`${c.dayIndex}-${c.periodIndex}`}>
+                                                                <strong>{c.dayName} {c.periodLabel}:</strong> {c.messages.join(' ')}
+                                                            </li>
+                                                        ))}
+                                                    </ul>
+                                                </div>
+                                            )}
+                                            <div ref={teacherModalGridRef} className="bg-white dark:bg-slate-900 rounded-xl p-1">
                                                 <TimetableGrid 
-                                                    timetable={{ 'MY_SCHEDULE': personalDayGrid }} 
+                                                    timetable={{ 'MY_SCHEDULE': teacherScheduleSummary.personalDayGrid }} 
                                                     classId="MY_SCHEDULE" 
                                                     isEditable={false} 
                                                     teachers={teachers}
@@ -5031,11 +5300,13 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                     themeVariant={isDark ? 'dark_cyan' : 'light'}
                                                 />
                                             </div>
-                                        );
-                                    })()}
+                                        </div>
+                                    )}
                                 </div>
                             </div>
                         </div>
+                            );
+                        })()}
                     </div>
                     
                     <div className="p-4 sm:p-6 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/90 flex flex-wrap justify-end gap-3">
@@ -5507,7 +5778,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 <span>Action Required Before Continuing</span>
                             </div>
                             <p>
-                                Your administrative account is currently secured with the factory default password (<code className="px-1.5 py-0.5 bg-amber-100 dark:bg-amber-900/60 rounded text-[11px] font-mono font-bold text-amber-900 dark:text-amber-100">admin123</code>), which leaves school timetables and faculty records vulnerable to unauthorized access.
+                                Your administrative account is required to use a strong personal password before accessing school timetables and faculty records.
                             </p>
                             <p className="font-semibold text-amber-950 dark:text-amber-100">
                                 You must create a unique, strong administrator password to proceed.
@@ -5571,11 +5842,6 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </span>
                             </div>
                             <div className="flex items-center gap-1.5">
-                                <span className={newAdminPassword && newAdminPassword !== 'admin123' ? "text-emerald-600 dark:text-emerald-400 font-bold" : "text-slate-400"}>
-                                    {newAdminPassword && newAdminPassword !== 'admin123' ? "✓" : "○"} Not the default "admin123"
-                                </span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
                                 <span className={newAdminPassword && newAdminPassword === confirmAdminPassword ? "text-emerald-600 dark:text-emerald-400 font-bold" : "text-slate-400"}>
                                     {newAdminPassword && newAdminPassword === confirmAdminPassword ? "✓" : "○"} Passwords match
                                 </span>
@@ -5585,7 +5851,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         <div className="pt-2 flex flex-col gap-2">
                             <button
                                 type="submit"
-                                disabled={isUpdatingAdminPassword || newAdminPassword.length < 8 || newAdminPassword === 'admin123' || newAdminPassword !== confirmAdminPassword}
+                                disabled={isUpdatingAdminPassword || newAdminPassword.length < 8 || newAdminPassword !== confirmAdminPassword}
                                 className="w-full py-3.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-sm rounded-xl transition shadow-lg shadow-rose-600/25 flex items-center justify-center gap-2"
                             >
                                 {isUpdatingAdminPassword ? (

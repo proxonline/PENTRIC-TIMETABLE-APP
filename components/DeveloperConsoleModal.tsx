@@ -159,7 +159,6 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
   onSystemResetCompleted,
 }) => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [devPasscode, setDevPasscode] = useState('');
   const [devToken, setDevToken] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -194,9 +193,9 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
   const [newTeacherPassword, setNewTeacherPassword] = useState('');
   const [confirmDeleteTeacherId, setConfirmDeleteTeacherId] = useState<string | null>(null);
 
-  // Email Diagnostic (always defaults to Developer Account, separate from school admins)
-  const [developerEmail, setDeveloperEmail] = useState('oyalowoprox@gmail.com');
-  const [testEmailTarget, setTestEmailTarget] = useState('oyalowoprox@gmail.com');
+  // Email Diagnostic (populated from server configuration on developer login)
+  const [developerEmail, setDeveloperEmail] = useState('');
+  const [testEmailTarget, setTestEmailTarget] = useState('');
   const [emailDiagnosticResult, setEmailDiagnosticResult] = useState<{
     success: boolean;
     message: string;
@@ -271,13 +270,11 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
   const [confirmRestoreBackupId, setConfirmRestoreBackupId] = useState<string | null>(null);
   const [backupVerifyMap, setBackupVerifyMap] = useState<Record<string, { valid: boolean; errors: string[] }>>({});
 
-  const devHeaders = (includeJson = true, override?: { token?: string; pass?: string }): Record<string, string> => {
+  const devHeaders = (includeJson = true, override?: { token?: string }): Record<string, string> => {
     const token = override?.token ?? devToken;
-    const pass = override?.pass ?? devPasscode;
     return {
       ...(includeJson ? { 'Content-Type': 'application/json' } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(pass ? { 'x-developer-password': pass } : {}),
     };
   };
 
@@ -287,7 +284,6 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
       if (jsonValidationTimerRef.current) clearTimeout(jsonValidationTimerRef.current);
       firebaseDocCacheRef.current.clear();
       setPassword('');
-      setDevPasscode('');
       setDevToken('');
       setErrorMsg('');
       setSuccessMsg('');
@@ -341,10 +337,10 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     }
   };
 
-  const loadTeachers = async (passOverride?: string, tokenOverride?: string) => {
+  const loadTeachers = async (tokenOverride?: string) => {
     try {
       const res = await fetch('/api/developer/teachers', {
-        headers: devHeaders(false, { pass: passOverride, token: tokenOverride }),
+        headers: devHeaders(false, { token: tokenOverride }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -361,10 +357,10 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     setTeachersList(storage.getTeachers());
   };
 
-  const fetchTelemetry = async (passOverride?: string, tokenOverride?: string) => {
+  const fetchTelemetry = async (tokenOverride?: string) => {
     try {
       const res = await fetch('/api/developer/telemetry', {
-        headers: devHeaders(false, { pass: passOverride, token: tokenOverride }),
+        headers: devHeaders(false, { token: tokenOverride }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -634,12 +630,15 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
         const token = typeof data.developerToken === 'string' ? data.developerToken : '';
-        setDevPasscode(candidate);
+        if (!token) {
+          setErrorMsg('Developer session token was not issued.');
+          return;
+        }
         setDevToken(token);
         setPassword('');
         setIsAuthenticated(true);
-        fetchTelemetry(candidate, token);
-        loadTeachers(candidate, token);
+        fetchTelemetry(token);
+        loadTeachers(token);
       } else {
         setErrorMsg('Incorrect developer password.');
       }
@@ -1187,7 +1186,7 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
           body: JSON.stringify({}),
         });
       }
-      await storage.resetSystem(devPasscode);
+      await storage.resetSystem(devToken);
       showSuccess('All application data wiped from Cloud Firestore. Reloading...', 0);
       if (onSystemResetCompleted) onSystemResetCompleted();
       setTimeout(() => window.location.reload(), 1200);

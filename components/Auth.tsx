@@ -38,6 +38,8 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
   const [copied, setCopied] = useState(false);
   const [showPass, setShowPass] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [needsInitialSetup, setNeedsInitialSetup] = useState(false);
+  const [setupForm, setSetupForm] = useState({ name: '', username: '', email: '', password: '', confirmPassword: '' });
 
   const currentSchool = storage.getCurrentSchool() || {
     id: 'ota_total_academy',
@@ -68,6 +70,22 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
     }, 1000);
     return () => clearInterval(timer);
   }, [resendCooldown]);
+
+  // Check if system needs one-time initial administrator setup
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/auth/setup-status')
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => {
+        if (!cancelled && data && data.needsInitialSetup === true) {
+          setNeedsInitialSetup(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Forced password change modal
   const [mustChangePassUser, setMustChangePassUser] = useState<{ id: string; role: 'TEACHER' | 'ADMIN'; token: string } | null>(null);
@@ -569,9 +587,133 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
       }
   };
 
+  const handleFirstRunSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (!setupForm.name.trim() || !setupForm.username.trim() || !setupForm.password) {
+      setError('Full name, username, and password are required.');
+      return;
+    }
+    if (setupForm.password.length < 8) {
+      setError('Administrator password must be at least 8 characters.');
+      return;
+    }
+    if (setupForm.password !== setupForm.confirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/auth/first-run-setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: setupForm.name.trim(),
+          username: setupForm.username.trim().toLowerCase(),
+          email: setupForm.email.trim().toLowerCase(),
+          password: setupForm.password
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        setError(data.error || 'Could not complete initial administrator setup.');
+        return;
+      }
+      if (data.token) storage.setAuthToken(data.token);
+      if (data.customToken) storage.setFirebaseCustomToken(data.customToken);
+      if (data.user?.id) storage.setAdminSession(data.user.id);
+      setNeedsInitialSetup(false);
+      onLogin('ADMIN');
+    } catch {
+      setError('Unable to reach server for initial administrator setup.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const cleanBackdrop = (
     <div className="pointer-events-none absolute inset-0 bg-[var(--surface-canvas)] bg-studio-grid transition-colors duration-200" />
   );
+
+  if (needsInitialSetup) {
+    return (
+      <div className="min-h-screen text-slate-900 dark:text-slate-100 flex items-center justify-center p-4 pt-16 sm:p-6 font-teacher-ui relative overflow-hidden">
+        {cleanBackdrop}
+        <ThemeToggle className="fixed top-4 right-4 z-50" />
+        <form onSubmit={handleFirstRunSetup} className="max-w-md w-full studio-bento rounded-3xl p-6 sm:p-9 relative z-10 space-y-4">
+          <div className="w-14 h-14 bg-gradient-to-br from-blue-600 to-indigo-600 text-white rounded-2xl flex items-center justify-center mx-auto shadow-md shadow-blue-600/20">
+            <ShieldCheck size={28} />
+          </div>
+          <div className="text-center">
+            <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-blue-600 dark:text-blue-400 mb-1">
+              One-Time First-Run Setup
+            </p>
+            <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight font-display">
+              Create Super Admin
+            </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              No administrator account exists yet for {currentSchool.name}. Create your primary administrator credentials to initialize the workspace.
+            </p>
+          </div>
+
+          {error && (
+            <div className="p-3 bg-red-50/90 dark:bg-red-950/50 text-red-600 dark:text-red-300 text-xs font-semibold rounded-2xl flex items-center gap-2 border border-red-200/80 dark:border-red-800/50">
+              <AlertCircle size={15} className="shrink-0" /> <span>{error}</span>
+            </div>
+          )}
+
+          <div className="space-y-3">
+            <input
+              className="w-full studio-input rounded-xl py-3 px-4 text-sm font-medium"
+              placeholder="Administrator Full Name"
+              value={setupForm.name}
+              onChange={e => setSetupForm({ ...setupForm, name: e.target.value })}
+              required
+            />
+            <input
+              className="w-full studio-input rounded-xl py-3 px-4 text-sm font-medium"
+              placeholder="Admin Username (e.g. principal)"
+              value={setupForm.username}
+              onChange={e => setSetupForm({ ...setupForm, username: e.target.value })}
+              required
+            />
+            <input
+              type="email"
+              className="w-full studio-input rounded-xl py-3 px-4 text-sm font-medium"
+              placeholder="Admin Email (optional)"
+              value={setupForm.email}
+              onChange={e => setSetupForm({ ...setupForm, email: e.target.value })}
+            />
+            <input
+              type="password"
+              className="w-full studio-input rounded-xl py-3 px-4 text-sm font-medium"
+              placeholder="Strong Password (min 8 characters)"
+              value={setupForm.password}
+              onChange={e => setSetupForm({ ...setupForm, password: e.target.value })}
+              required
+            />
+            <input
+              type="password"
+              className="w-full studio-input rounded-xl py-3 px-4 text-sm font-medium"
+              placeholder="Confirm Password"
+              value={setupForm.confirmPassword}
+              onChange={e => setSetupForm({ ...setupForm, confirmPassword: e.target.value })}
+              required
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={isLoading}
+            className="studio-btn-primary w-full py-3.5 rounded-xl text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+          >
+            {isLoading ? <Loader2 size={16} className="animate-spin" /> : <ShieldCheck size={16} />}
+            <span>{isLoading ? 'Creating Super Admin...' : 'Initialize Workspace & Sign In'}</span>
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   // --- COMPONENT: Anti-Imposter Verification Pending State ---
   if (pendingVerification) {

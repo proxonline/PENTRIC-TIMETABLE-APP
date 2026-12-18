@@ -5,18 +5,12 @@ Welcome to **OTA Smart**, an advanced academic scheduling platform designed for 
 
 ---
 
-## 🔐 Default Credentials
+## 🔐 First-Run Setup & Access
 
-To access the system immediately for testing:
+When launching a fresh installation with no administrator account configured, the login screen presents a one-time **Create Super Admin** setup flow where the first administrator configures their username and password securely.
 
-### **Administrator**
-*   **Username:** `admin`
-*   **Password:** `admin123`
-
-### **Teacher (Sample)**
-*   **Username:** `teacher1`
-*   **Password:** `password`
-*   *(Note: The system auto-generates sample teachers `teacher1` through `teacherX` if the database is empty).*
+* **Administrators** log in with their configured username and password and can create additional administrators or teachers from the Admin Dashboard.
+* **Teachers** log in using the credentials provisioned by their school administrator.
 
 ---
 

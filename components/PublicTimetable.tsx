@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { storage } from '../services/storage';
 import { buildBellSchedule } from '../services/bellSchedule';
-import { AppSettings, Class, Subject, TimetableGrid as TGridType } from '../types';
+import { generatePDF, generateEntityCSV } from '../services/export_utils';
+import { AppSettings, Class, Room, Subject, Teacher, TimetableGrid as TGridType } from '../types';
 import { ALL_SUBJECTS, DAYS } from '../constants';
-import { Calendar, School, ArrowLeft, Search, Clock, Sparkles, UserCheck, ShieldCheck, QrCode, X, Download } from 'lucide-react';
+import { Calendar, School, ArrowLeft, Search, Clock, Sparkles, UserCheck, ShieldCheck, QrCode, X, Download, FileText, ClipboardList, Image as ImageIcon, ChevronDown } from 'lucide-react';
 import QRCode from 'qrcode';
+import html2canvas from 'html2canvas';
 import { ThemeToggle } from './ThemeToggle';
 
 interface Props {
@@ -27,17 +29,25 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
   const currentSchool = storage.getCurrentSchool() || { name: 'OTA Total Academy', code: 'OTA' };
   const [classes, setClasses] = useState<Class[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>(() => storage.getSubjects());
+  const [teachers, setTeachers] = useState<Teacher[]>(() => storage.getTeachers());
+  const [rooms, setRooms] = useState<Room[]>(() => storage.getRooms());
   const [settings, setSettings] = useState<AppSettings>(() => storage.getSettings());
   const [selectedClassId, setSelectedClassId] = useState<string>('');
   const [grid, setGrid] = useState<TGridType | null>(null);
   const [meta, setMeta] = useState(() => storage.getTimetableMetadata());
   const [showQRModal, setShowQRModal] = useState(false);
+  const [showDownloadMenu, setShowDownloadMenu] = useState(false);
+  const [isExportingPng, setIsExportingPng] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const timetableTableRef = useRef<HTMLDivElement>(null);
+  const downloadMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const K = storage.KEYS;
     let vClasses = storage.getKeyVersion(K.CLASSES);
     let vSubjects = storage.getKeyVersion(K.SUBJECTS);
+    let vTeachers = storage.getKeyVersion(K.TEACHERS);
+    let vRooms = storage.getKeyVersion(K.ROOMS);
     let vGrid = storage.getKeyVersion(K.TIMETABLE);
     let vMeta = storage.getKeyVersion(K.TIMETABLE_METADATA);
     let vSettings = storage.getKeyVersion(K.SETTINGS);
@@ -45,6 +55,8 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
     const clsList = storage.getClasses();
     setClasses(clsList);
     setSubjects(storage.getSubjects());
+    setTeachers(storage.getTeachers());
+    setRooms(storage.getRooms());
     setSettings(storage.getSettings());
     if (clsList && clsList.length > 0 && clsList[0]?.id) {
       setSelectedClassId(clsList[0].id);
@@ -56,6 +68,8 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
       const nextGrid = storage.getKeyVersion(K.TIMETABLE);
       const nextClasses = storage.getKeyVersion(K.CLASSES);
       const nextSubjects = storage.getKeyVersion(K.SUBJECTS);
+      const nextTeachers = storage.getKeyVersion(K.TEACHERS);
+      const nextRooms = storage.getKeyVersion(K.ROOMS);
       const nextMeta = storage.getKeyVersion(K.TIMETABLE_METADATA);
       const nextSettings = storage.getKeyVersion(K.SETTINGS);
       if (nextGrid !== vGrid) {
@@ -70,6 +84,14 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
         vSubjects = nextSubjects;
         setSubjects(storage.getSubjects());
       }
+      if (nextTeachers !== vTeachers) {
+        vTeachers = nextTeachers;
+        setTeachers(storage.getTeachers());
+      }
+      if (nextRooms !== vRooms) {
+        vRooms = nextRooms;
+        setRooms(storage.getRooms());
+      }
       if (nextMeta !== vMeta) {
         vMeta = nextMeta;
         setMeta(storage.getTimetableMetadata());
@@ -81,6 +103,17 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
     });
     return () => { unsub(); };
   }, []);
+
+  useEffect(() => {
+    if (!showDownloadMenu) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (downloadMenuRef.current && !downloadMenuRef.current.contains(e.target as Node)) {
+        setShowDownloadMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showDownloadMenu]);
 
   useEffect(() => {
     if (showQRModal && canvasRef.current) {
@@ -107,6 +140,62 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
   const bellSchedule = useMemo(() => buildBellSchedule(settings), [settings]);
   const gridColumns = bellSchedule.columns;
   const displaySchoolName = settings.schoolName || currentSchool.name;
+
+  const handleDownloadPDF = () => {
+    if (!grid || !selectedClassId) return;
+    setShowDownloadMenu(false);
+    generatePDF(
+      grid,
+      selectedClassId,
+      'CLASS',
+      displaySchoolName,
+      settings.currentTerm || '',
+      classes,
+      subjects,
+      teachers,
+      rooms,
+      settings
+    );
+  };
+
+  const handleDownloadCSV = () => {
+    if (!grid || !selectedClassId) return;
+    setShowDownloadMenu(false);
+    generateEntityCSV(
+      grid,
+      selectedClassId,
+      'CLASS',
+      displaySchoolName,
+      settings.currentTerm || '',
+      classes,
+      subjects,
+      teachers,
+      rooms,
+      settings
+    );
+  };
+
+  const handleDownloadPNG = async () => {
+    if (!timetableTableRef.current || !selectedClassId) return;
+    setShowDownloadMenu(false);
+    setIsExportingPng(true);
+    try {
+      const canvas = await html2canvas(timetableTableRef.current, { scale: 2 });
+      const dataUrl = canvas.toDataURL('image/png');
+      const link = document.createElement('a');
+      const classLabel = (selectedClass?.name || selectedClassId).replace(/[^a-zA-Z0-9_-]/g, '_');
+      link.download = `Timetable_${classLabel}_${Date.now()}.png`;
+      link.href = dataUrl;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch {
+      // Silently ignore snapshot errors
+    } finally {
+      setIsExportingPng(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#f4f6fb] dark:bg-[#050814] bg-studio-grid text-slate-900 dark:text-slate-100 font-sans p-3 sm:p-4 md:p-8 transition-colors duration-200">
@@ -146,8 +235,56 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
           </div>
         </div>
 
-        {/* Class Selection Dropdown, QR Code & Top-Right Theme Toggle */}
+        {/* Class Selection Dropdown, Download Menu, QR Code & Top-Right Theme Toggle */}
         <div className="flex items-center gap-2 sm:gap-3 flex-wrap w-full md:w-auto md:justify-end">
+          {classData && (
+            <div className="relative" ref={downloadMenuRef}>
+              <button
+                type="button"
+                onClick={() => setShowDownloadMenu(prev => !prev)}
+                disabled={isExportingPng}
+                className="flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+                title="Download Class Timetable"
+              >
+                <Download className="w-4 h-4" />
+                <span>{isExportingPng ? 'Saving...' : 'Download'}</span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showDownloadMenu ? 'rotate-180' : ''}`} />
+              </button>
+
+              {showDownloadMenu && (
+                <div className="absolute left-0 md:left-auto md:right-0 mt-2 w-56 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-200 dark:border-slate-700 py-2 z-50">
+                  <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-slate-800 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                    {selectedClass?.name || selectedClassId} Export
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDownloadPDF}
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    <FileText className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                    <span>Download PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadCSV}
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    <ClipboardList className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <span>Download CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadPNG}
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    <ImageIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>Save PNG Image</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           <button
             onClick={() => setShowQRModal(true)}
             className="flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-blue-500/15 dark:to-indigo-500/15 text-blue-700 dark:text-blue-300 hover:from-blue-100 hover:to-indigo-100 font-bold text-xs rounded-xl border border-blue-200 dark:border-blue-400/30 transition cursor-pointer whitespace-nowrap shrink-0"
@@ -198,7 +335,7 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
             <p className="text-xs text-slate-500 dark:text-slate-400">A timetable has not yet been published for this class.</p>
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs custom-scrollbar">
+          <div ref={timetableTableRef} className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs custom-scrollbar">
             <table className="w-full border-collapse text-left">
               <thead>
                 <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
@@ -248,14 +385,14 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
                             <div className={`min-h-20 h-full w-full rounded-lg p-2 border flex flex-col justify-between gap-1 ${
                               cell.subjectId === 'FREE' ? 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500' : styleClass
                             }`}>
-                              {(cell.isDouble || cell.isManual) && (
+                              {(cell.isDouble || (cell.isSubstitute && cell.subjectId !== 'FREE' && cell.subjectId !== 'WORSHIP')) && (
                                 <div className="flex items-center justify-between gap-1 min-h-[16px]">
                                   {cell.isDouble ? (
                                     <span className="bg-blue-600 text-white text-[8px] font-bold px-1 rounded shrink-0">
                                       2X
                                     </span>
                                   ) : <span />}
-                                  {cell.isManual && (
+                                  {cell.isSubstitute && cell.subjectId !== 'FREE' && cell.subjectId !== 'WORSHIP' && (
                                     <span className="inline-flex items-center gap-0.5 bg-amber-500 text-white text-[8px] font-bold px-1.5 py-0.5 rounded-md truncate max-w-full" title="Substitute Assigned">
                                       <UserCheck className="w-2.5 h-2.5 shrink-0" /> substitute today
                                     </span>

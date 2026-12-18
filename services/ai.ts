@@ -18,11 +18,16 @@ import {
   LearnFromReferenceResult,
   TimetableAuditResult,
 } from './aiContracts';
+import { storage } from './storage';
 
 async function postAIJson<T>(url: string, payload: unknown): Promise<T> {
+  const token = storage.getAuthToken();
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
     body: JSON.stringify(payload),
   });
   const data = await res.json().catch(() => null);

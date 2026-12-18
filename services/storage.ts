@@ -211,6 +211,10 @@ class CloudSync {
   public lastFirestoreTimestamps: Record<string, number> = {};
   public lastLocalTimetableMutation = 0;
 
+  public isKeyWriteActive(key: string): boolean {
+    return this.keyWriteQueues.has(key);
+  }
+
   private enqueueKeyOp(key: string, fn: () => Promise<void>): Promise<void> {
     const prev = this.keyWriteQueues.get(key) || Promise.resolve();
     const next = prev.then(fn, fn);
@@ -307,6 +311,7 @@ class CloudSync {
 
     keysToProcess.forEach(k => {
       if (!SYNC_KEYS.includes(k)) return;
+      if (this.isKeyWriteActive(k)) return;
       const payload = keysData[k];
       if (payload === undefined) return;
 
@@ -801,19 +806,23 @@ class CloudSync {
 
     const keysToSync = new Set<string>();
     Object.keys(updates).forEach(pathKey => {
-      const rootKey = pathKey.split('.')[0];
+      const dotIdx = pathKey.indexOf('.');
+      const rootKey = dotIdx >= 0 ? pathKey.slice(0, dotIdx) : pathKey;
       if (SYNC_KEYS.includes(rootKey)) {
         keysToSync.add(rootKey);
       }
     });
 
-    const apiOk = await this.pushToServerApi({ updates: safeUpdates });
-    if (apiOk) {
-      const now = Date.now();
-      keysToSync.forEach(k => { this.lastFirestoreTimestamps[k] = now; });
-    } else {
-      this.logSyncError('pushUpdates', new Error('Server API bulk update failed'));
-    }
+    const primaryQueueKey = keysToSync.size === 1 ? Array.from(keysToSync)[0] : '__bulk_updates__';
+    return this.enqueueKeyOp(primaryQueueKey, async () => {
+      const apiOk = await this.pushToServerApi({ updates: safeUpdates });
+      if (apiOk) {
+        const now = Date.now();
+        keysToSync.forEach(k => { this.lastFirestoreTimestamps[k] = now; });
+      } else {
+        this.logSyncError('pushUpdates', new Error('Server API bulk update failed'));
+      }
+    });
   }
 
   async resetServer() {
@@ -1367,10 +1376,10 @@ export const storage = {
     const idx = teachers.findIndex(t => t.id === id);
     if (idx !== -1) {
       const now = Date.now();
-      if (!teachers[idx].lastActive || now - teachers[idx].lastActive > 30000) {
+      if (!teachers[idx].lastActive || now - teachers[idx].lastActive > 5 * 60 * 1000) {
         teachers[idx] = { ...teachers[idx], lastActive: now };
         memSet(KEYS.TEACHERS, JSON.stringify(teachers));
-        cloud.pushItem(KEYS.TEACHERS, id, teachers[idx], true);
+        cloud.pushItem(KEYS.TEACHERS, id, sanitizeTeacherForFirestore(teachers[idx]), true);
       }
     }
   },
@@ -1383,16 +1392,7 @@ export const storage = {
       return [...cached.value];
     }
     const data = memGet(KEYS.ADMINS);
-    const admins = safeParseArray<AdminUser>(data, []);
-    const result = admins.length === 0
-      ? [{
-          id: 'admin1',
-          username: 'admin',
-          password: '',
-          name: 'Super Admin',
-          tier: 'SUPER_ADMIN' as const
-        }]
-      : admins;
+    const result = safeParseArray<AdminUser>(data, []);
     parsedCache.set(KEYS.ADMINS, { sig, value: result });
     return [...result];
   },
@@ -1475,10 +1475,14 @@ export const storage = {
     const idx = admins.findIndex(a => a.id === id);
     if (idx !== -1) {
       const now = Date.now();
-      if (!admins[idx].lastActive || now - admins[idx].lastActive > 30000) {
-        admins[idx] = { ...admins[idx], lastActive: now };
+      if (!admins[idx].lastActive || now - admins[idx].lastActive > 5 * 60 * 1000) {
+        const safeAdmin = { ...admins[idx], lastActive: now };
+        delete (safeAdmin as any).password;
+        delete (safeAdmin as any).recoveryCode;
+        delete (safeAdmin as any).calendarToken;
+        admins[idx] = safeAdmin;
         memSet(KEYS.ADMINS, JSON.stringify(admins));
-        cloud.pushItem(KEYS.ADMINS, id, admins[idx], true);
+        cloud.pushItem(KEYS.ADMINS, id, safeAdmin, true);
       }
     }
   },
@@ -1684,6 +1688,7 @@ export const storage = {
   },
 
   saveLessonNote: async (classId: string, day: number, period: number, note: string, link: string) => {
+    const previousRawGrid = memGet(KEYS.TIMETABLE);
     const currentGrid = storage.getTimetable();
     if (currentGrid && currentGrid[classId]?.[day]?.[period]) {
       const nextGrid: TimetableGrid = {
@@ -1704,15 +1709,25 @@ export const storage = {
       cloud.notify(false);
     }
     const token = storage.getAuthToken();
-    if (token) {
-      await fetch('/api/timetable/lesson-note', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({ classId, day, period, note, link })
-      }).catch(() => {});
+    if (!token) {
+      if (previousRawGrid !== null) memSet(KEYS.TIMETABLE, previousRawGrid);
+      throw new Error('Authentication required to save lesson notes.');
+    }
+    const res = await fetch('/api/timetable/lesson-note', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`
+      },
+      body: JSON.stringify({ classId, day, period, note, link })
+    });
+    if (!res.ok) {
+      if (previousRawGrid !== null) {
+        memSet(KEYS.TIMETABLE, previousRawGrid);
+        cloud.notify(false);
+      }
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody?.error || 'Failed to persist lesson note to server.');
     }
   },
 
@@ -1820,10 +1835,11 @@ export const storage = {
       category: 'REQUEST'
     });
   },
-  updateRequest: (req: SwapRequest): { applied: boolean; error?: string } => {
+  updateRequest: (req: SwapRequest, onAsyncError?: (msg: string) => void): { applied: boolean; error?: string } => {
     const reqs = storage.getRequests();
     const idx = reqs.findIndex(r => r.id === req.id);
     if (idx !== -1) {
+      const previousRequest = reqs[idx];
       if (req.status === 'APPROVED' && req.type === 'AUTOMATED_SWAP' && req.requestData) {
         const grid = storage.getTimetable();
         const swapValidation = validateAutomatedSwap(
@@ -1876,16 +1892,29 @@ export const storage = {
               }
             };
 
-            storage.publishTimetable(nextGrid, 'Swap Approval System', undefined, true).catch(() => {});
-
-            const newHistory: HistoryEntry = {
-              id: crypto.randomUUID(),
-              timestamp: Date.now(),
-              action: 'Swap Approved',
-              user: 'System',
-              snapshot: nextGrid
-            };
-            storage.addHistory(newHistory);
+            storage.publishTimetable(nextGrid, 'Swap Approval System', undefined, true)
+              .then(() => {
+                const newHistory: HistoryEntry = {
+                  id: crypto.randomUUID(),
+                  timestamp: Date.now(),
+                  action: 'Swap Approved',
+                  user: 'System',
+                  snapshot: nextGrid
+                };
+                storage.addHistory(newHistory);
+              })
+              .catch((err: any) => {
+                const latestReqs = storage.getRequests();
+                const rIdx = latestReqs.findIndex(r => r.id === req.id);
+                if (rIdx !== -1) {
+                  latestReqs[rIdx] = previousRequest;
+                  memSet(KEYS.REQUESTS, JSON.stringify(latestReqs));
+                  cloud.pushItem(KEYS.REQUESTS, req.id, previousRequest);
+                }
+                const errMsg = err?.message || 'Failed to publish swap to server.';
+                if (onAsyncError) onAsyncError(errMsg);
+                cloud.notify(true);
+              });
           }
         }
       }
@@ -2481,7 +2510,7 @@ export const storage = {
     cloud.notify();
   },
 
-  resetSystem: async (devPasscode?: string) => {
+  resetSystem: async (devToken?: string) => {
     const keepKeys = new Set([KEYS.AUTH_TOKEN, KEYS.ADMIN_SESSION, KEYS.TEACHER_SESSION]);
     for (const k of Object.values(KEYS)) {
       if (!keepKeys.has(k)) {
@@ -2490,15 +2519,14 @@ export const storage = {
     }
 
     try {
-      const token = storage.getAuthToken();
+      const token = devToken || storage.getAuthToken();
       await fetch('/api/sync/reset', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(devPasscode ? { 'x-developer-password': devPasscode } : {}),
           ...(token ? { 'Authorization': `Bearer ${token}` } : {})
         },
-        body: JSON.stringify(devPasscode ? { password: devPasscode } : {})
+        body: JSON.stringify({})
       });
     } catch {}
 
@@ -2513,6 +2541,15 @@ export const storage = {
   cloudSync: cloud,
   getRecentErrors: () => cloud.getRecentErrors(),
   fetchLatestFromApi: (forceFull?: boolean) => cloud.fetchLatestFromApi(forceFull),
+
+  fetchMyCalendarLink: async (): Promise<{ calendarPath: string; token?: string }> => {
+    const headers: Record<string, string> = {};
+    const token = memGet(KEYS.AUTH_TOKEN);
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch('/api/calendar/my-link', { headers });
+    if (!res.ok) throw new Error('Unable to load personal calendar feed URL');
+    return res.json();
+  },
 
   // --- VERSIONING, WHAT'S NEW & SYSTEM HEALTH (Zero local storage; server-authoritative) ---
   fetchReleaseHistory: async () => {
