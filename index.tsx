@@ -27,6 +27,8 @@ const OTA_ACADEMY_SCHOOL: School = {
   createdAt: 1700000000000
 };
 
+const SPLASH_WORDS = ['OTA', 'Total', 'Academy'] as const;
+
 const App = () => {
   const [role, setRole] = useState<'TEACHER' | 'ADMIN' | null>(null);
 
@@ -99,11 +101,11 @@ const App = () => {
 
     const fadeTimer = setTimeout(() => {
       setIsSplashFading(true);
-    }, 1000);
+    }, 2150);
     const hideTimer = setTimeout(() => {
       setShowOtaSplash(false);
       setIsSplashFading(false);
-    }, 1350);
+    }, 2550);
     splashTimersRef.current = [fadeTimer, hideTimer];
 
     const onReadyCallback = () => {
@@ -206,6 +208,17 @@ const App = () => {
     return () => clearInterval(interval);
   }, [isOnline]);
 
+  useEffect(() => {
+    if (!showOtaSplash) return;
+    const onSkipKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') {
+        handleDismissSplash();
+      }
+    };
+    window.addEventListener('keydown', onSkipKey);
+    return () => window.removeEventListener('keydown', onSkipKey);
+  }, [showOtaSplash]);
+
   const handleDismissSplash = () => {
     splashTimersRef.current.forEach(t => clearTimeout(t));
     splashTimersRef.current = [];
@@ -213,7 +226,7 @@ const App = () => {
     const quickHide = setTimeout(() => {
       setShowOtaSplash(false);
       setIsSplashFading(false);
-    }, 260);
+    }, 320);
     splashTimersRef.current = [quickHide];
   };
 
@@ -226,12 +239,17 @@ const App = () => {
   const renderContent = () => {
     if (!isStorageReady) {
         return (
-            <div className="min-h-screen flex items-center justify-center bg-studio-grid text-slate-900 dark:text-slate-100 transition-colors">
-                <div className="studio-bento rounded-3xl px-8 py-6 flex flex-col items-center gap-3.5">
-                    <div className="w-11 h-11 rounded-2xl bg-blue-600/10 dark:bg-blue-500/15 border border-blue-600/20 dark:border-blue-400/25 flex items-center justify-center text-blue-600 dark:text-blue-400">
-                        <RefreshCw className="w-5 h-5 animate-spin" />
+            <div className="min-h-screen flex items-center justify-center bg-studio-grid text-slate-900 dark:text-slate-100 transition-colors px-6">
+                <div className="flex flex-col items-center gap-4 text-center max-w-xs w-full">
+                    <span className="text-lg font-bold tracking-tight font-display text-slate-900 dark:text-slate-100">
+                        OTA Total Academy
+                    </span>
+                    <div className="w-40 h-0.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden relative">
+                        <div className="absolute inset-y-0 left-0 w-2/5 rounded-full bg-gradient-to-r from-blue-600/30 via-sky-500 to-blue-600/30 ota-loader-sweep" />
                     </div>
-                    <p className="text-xs font-semibold tracking-wide text-slate-600 dark:text-slate-300">Synchronizing workspace...</p>
+                    <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        Preparing your workspace
+                    </p>
                 </div>
             </div>
         );
@@ -275,16 +293,56 @@ const App = () => {
         {showOtaSplash && (
             <div
                 onClick={handleDismissSplash}
-                className={`fixed inset-0 z-[10000] ota-splash-canvas flex flex-col items-center justify-center overflow-hidden cursor-pointer transition-opacity duration-300 px-5 ${isSplashFading ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
+                role="presentation"
+                className={`fixed inset-0 z-[10000] ota-splash-canvas flex flex-col items-center justify-center overflow-hidden cursor-pointer transition-[opacity,transform] duration-400 ease-out px-5 select-none ${
+                  isSplashFading ? 'opacity-0 scale-[1.015] pointer-events-none' : 'opacity-100 scale-100'
+                }`}
             >
-                <div className="ota-splash-content flex flex-col items-center text-center max-w-4xl w-full">
-                    <h1 className="ota-splash-title text-4xl sm:text-6xl md:text-7xl lg:text-8xl font-extrabold leading-[1.02] tracking-tight uppercase font-display mb-4">
-                        OTA Total Academy
+                <div aria-hidden="true" className="absolute inset-0 ota-splash-atmosphere pointer-events-none" />
+                <div aria-hidden="true" className="absolute inset-0 ota-splash-grid pointer-events-none" />
+
+                <div className="relative z-10 flex flex-col items-center text-center max-w-5xl w-full">
+                    <h1 className="text-4xl sm:text-6xl md:text-7xl lg:text-8xl font-extrabold leading-[1.08] tracking-tight font-display mb-5">
+                        <span className="sr-only">OTA Total Academy</span>
+                        <span aria-hidden="true" className="inline-flex flex-wrap items-center justify-center gap-x-[0.28em] gap-y-1">
+                            {SPLASH_WORDS.map((word, wordIdx) => {
+                                const priorLetters = SPLASH_WORDS.slice(0, wordIdx).reduce((sum, w) => sum + w.length, 0);
+                                return (
+                                    <span key={word} className="inline-flex whitespace-nowrap">
+                                        {word.split('').map((char, charIdx) => {
+                                            const letterIndex = priorLetters + charIdx;
+                                            return (
+                                                <span key={`${word}-${charIdx}`} className="ota-splash-letter-slot">
+                                                    <span
+                                                        className="ota-splash-letter"
+                                                        style={{ animationDelay: `${120 + letterIndex * 44}ms` }}
+                                                    >
+                                                        {char}
+                                                    </span>
+                                                </span>
+                                            );
+                                        })}
+                                    </span>
+                                );
+                            })}
+                        </span>
                     </h1>
-                    <div className="w-24 sm:w-36 h-0.5 rounded-full bg-gradient-to-r from-slate-400/30 via-sky-300/70 to-slate-400/30 mb-4" />
-                    <p className="text-sm sm:text-xl md:text-2xl font-medium tracking-wide text-slate-300">
+
+                    <div
+                        aria-hidden="true"
+                        className="ota-splash-rule w-28 sm:w-44 h-px bg-gradient-to-r from-transparent via-sky-300/80 to-transparent mb-5"
+                    />
+
+                    <p className="ota-splash-subtitle text-sm sm:text-lg md:text-xl font-medium tracking-wide text-slate-300/95 max-w-xl">
                         Strictly for the Serious Minded
                     </p>
+
+                    <div
+                        aria-hidden="true"
+                        className="ota-splash-progress-track mt-10 w-36 sm:w-48 h-px rounded-full bg-slate-400/20 overflow-hidden"
+                    >
+                        <div className="ota-splash-progress-bar h-full w-full bg-gradient-to-r from-slate-300/40 via-sky-300/90 to-slate-300/40" />
+                    </div>
                 </div>
             </div>
         )}

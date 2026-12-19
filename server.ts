@@ -125,14 +125,37 @@ if (!resolvedJwtSecret || (process.env.NODE_ENV === 'production' && INSECURE_JWT
 const JWT_SECRET = resolvedJwtSecret;
 const DEVELOPER_PASSPHRASE = (process.env.DEVELOPER_PASSPHRASE || '').trim();
 const DEVELOPER_EMAIL = (process.env.DEVELOPER_EMAIL || '').trim().toLowerCase();
-const isDeveloperPortalEnabled =
-  process.env.NODE_ENV === 'production'
+const DEFAULT_DEVELOPER_ADMIN_USERNAME = (process.env.DEVELOPER_ADMIN_USERNAME || 'proxonline26').trim();
+
+interface StoredDeveloperAuth {
+  username: string;
+  passwordHash: string;
+  claimedAt: number;
+  updatedAt: number;
+}
+let storedDeveloperAuth: StoredDeveloperAuth | null = null;
+let devSetupInFlight = false;
+
+function isEnvDeveloperPassphraseActive(): boolean {
+  return process.env.NODE_ENV === 'production'
     ? DEVELOPER_PASSPHRASE.length >= 16
     : DEVELOPER_PASSPHRASE.length > 0;
-if (process.env.NODE_ENV === 'production' && !isDeveloperPortalEnabled) {
-  console.warn('[Security] DEVELOPER_PASSPHRASE is missing or shorter than 16 characters in production. All developer routes are disabled.');
-} else if (process.env.NODE_ENV !== 'production' && !isDeveloperPortalEnabled) {
-  console.warn('[Security] DEVELOPER_PASSPHRASE is not set in environment variables. Developer console login is disabled.');
+}
+
+function getDeveloperAuthMode(): 'env' | 'stored' | 'none' {
+  if (isEnvDeveloperPassphraseActive()) return 'env';
+  if (storedDeveloperAuth && typeof storedDeveloperAuth.passwordHash === 'string' && storedDeveloperAuth.passwordHash.length > 0) {
+    return 'stored';
+  }
+  return 'none';
+}
+
+function isDeveloperPortalReady(): boolean {
+  return getDeveloperAuthMode() !== 'none';
+}
+
+if (!isEnvDeveloperPassphraseActive()) {
+  console.info('[Developer Console] DEVELOPER_PASSPHRASE env is unset; using one-time persisted developer admin claim (default username: proxonline26) when first unlocked.');
 }
 
 function timingSafeEqualStrings(a: string, b: string): boolean {
@@ -178,7 +201,7 @@ function requireAdmin(req: express.Request, res: express.Response, next: express
 }
 
 function verifyDeveloperAccess(req: express.Request): boolean {
-  if (!isDeveloperPortalEnabled) return false;
+  if (!isDeveloperPortalReady()) return false;
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.substring(7).trim();
@@ -195,8 +218,8 @@ function verifyDeveloperAccess(req: express.Request): boolean {
 }
 
 function requireDeveloper(req: express.Request, res: express.Response, next: express.NextFunction) {
-  if (!isDeveloperPortalEnabled) {
-    return res.status(503).json({ success: false, error: 'Developer routes are disabled until DEVELOPER_PASSPHRASE is configured.' });
+  if (!isDeveloperPortalReady()) {
+    return res.status(503).json({ success: false, error: 'Developer console has not been initialized yet. Open the Developer Console to claim access or configure DEVELOPER_PASSPHRASE.' });
   }
   if (!verifyDeveloperAccess(req)) {
     return res.status(401).json({ success: false, error: 'Unauthorized: Developer authorization required' });
@@ -703,6 +726,19 @@ async function hydrateStoreFromFirestore(): Promise<HydrationResult> {
       if (!data || data.payload === undefined) return;
       hydratedDocIds.add(key);
 
+      if (key === 'ota_developer_auth_v1') {
+        const p = data.payload;
+        if (p && typeof p === 'object' && typeof p.passwordHash === 'string' && p.passwordHash.length > 0) {
+          storedDeveloperAuth = {
+            username: typeof p.username === 'string' && p.username.trim() ? p.username.trim() : DEFAULT_DEVELOPER_ADMIN_USERNAME,
+            passwordHash: p.passwordHash,
+            claimedAt: Number(p.claimedAt) || Date.now(),
+            updatedAt: Number(p.updatedAt) || Date.now(),
+          };
+        }
+        return;
+      }
+
       if (key === 'ota_pending_verifications_v1') {
         if (Array.isArray(data.payload)) {
           const now = Date.now();
@@ -854,6 +890,7 @@ function sanitizeAdminRecord(admin: any) {
 const INTERNAL_SERVER_ONLY_KEYS = new Set([
   'app_state',
   'ota_server_vault_v1',
+  'ota_developer_auth_v1',
   'ota_backup_index_v1',
   'ota_recovery_logs_v1',
   'ota_schema_state_v1',
@@ -5333,12 +5370,127 @@ app.post('/api/sync/reset', (req, res, next) => {
   res.json({ success: true, version: store.version, message: 'System cleanly reset to factory defaults.' });
 });
 
-// Developer API Endpoints (Protected by server-side DEVELOPER_PASSPHRASE env & signed 30m Developer JWT)
-app.post('/api/developer/verify', (req, res) => {
-  if (!isDeveloperPortalEnabled) {
+// Developer API Endpoints (Server-side DEVELOPER_PASSPHRASE env override, or permanent bcrypt-hashed Firestore claim)
+app.get('/api/developer/status', (_req, res) => {
+  const mode = getDeveloperAuthMode();
+  return res.json({
+    success: true,
+    enabled: mode !== 'none',
+    setupRequired: mode === 'none',
+    configuredSource: mode,
+    adminUsername: mode === 'stored'
+      ? (storedDeveloperAuth?.username || DEFAULT_DEVELOPER_ADMIN_USERNAME)
+      : DEFAULT_DEVELOPER_ADMIN_USERNAME,
+  });
+});
+
+app.post('/api/developer/setup', async (req, res) => {
+  if (isEnvDeveloperPassphraseActive()) {
+    return res.status(409).json({
+      success: false,
+      error: 'Developer access is already managed by the server DEVELOPER_PASSPHRASE setting.',
+    });
+  }
+  if (storedDeveloperAuth && storedDeveloperAuth.passwordHash) {
+    return res.status(409).json({
+      success: false,
+      error: 'Default developer admin is already claimed. Sign in with your developer passphrase.',
+    });
+  }
+  if (devSetupInFlight) {
+    return res.status(409).json({
+      success: false,
+      error: 'Developer admin setup is already in progress. Please wait a moment.',
+    });
+  }
+
+  const ipKey = getClientIp(req);
+  const rateLimit = checkLoginRateLimit(`dev_setup_${ipKey}`);
+  if (!rateLimit.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: 'Too many setup attempts. Please wait before trying again.',
+    });
+  }
+
+  const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+  const username = rawUsername || DEFAULT_DEVELOPER_ADMIN_USERNAME;
+  const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+
+  if (!/^[a-zA-Z0-9._-]{3,40}$/.test(username)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Developer admin username must be 3–40 characters (letters, numbers, dots, underscores, or hyphens).',
+    });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({
+      success: false,
+      error: 'Choose a developer passphrase of at least 8 characters.',
+    });
+  }
+
+  devSetupInFlight = true;
+  try {
+    // Double-check Firestore before claiming so concurrent restarts cannot overwrite an existing claim
+    const existingDoc = await getOtaStoreDocFromFirestore('ota_developer_auth_v1').catch(() => null);
+    if (existingDoc && typeof existingDoc.passwordHash === 'string' && existingDoc.passwordHash.length > 0) {
+      storedDeveloperAuth = {
+        username: typeof existingDoc.username === 'string' && existingDoc.username.trim() ? existingDoc.username.trim() : DEFAULT_DEVELOPER_ADMIN_USERNAME,
+        passwordHash: existingDoc.passwordHash,
+        claimedAt: Number(existingDoc.claimedAt) || Date.now(),
+        updatedAt: Number(existingDoc.updatedAt) || Date.now(),
+      };
+      return res.status(409).json({
+        success: false,
+        error: 'Default developer admin is already claimed. Sign in with your developer passphrase.',
+      });
+    }
+
+    const now = Date.now();
+    const passwordHash = await bcrypt.hash(password, 10);
+    const record: StoredDeveloperAuth = {
+      username,
+      passwordHash,
+      claimedAt: now,
+      updatedAt: now,
+    };
+
+    const synced = await syncOtaStoreDocToFirestore('ota_developer_auth_v1', record);
+    storedDeveloperAuth = record;
+    recordLoginSuccess(`dev_setup_${ipKey}`);
+
+    const developerToken = jwt.sign(
+      { role: 'DEVELOPER', username: record.username, email: DEVELOPER_EMAIL || undefined, issuedAt: now },
+      JWT_SECRET,
+      { expiresIn: '30m' }
+    );
+    return res.json({
+      success: true,
+      authorized: true,
+      developerToken,
+      adminUsername: record.username,
+      persistedToFirestore: Boolean(synced),
+      expiresInSeconds: 1800,
+    });
+  } catch (err: any) {
+    recordLoginFailure(`dev_setup_${ipKey}`);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Could not complete developer admin setup.',
+    });
+  } finally {
+    devSetupInFlight = false;
+  }
+});
+
+app.post('/api/developer/verify', async (req, res) => {
+  const mode = getDeveloperAuthMode();
+  if (mode === 'none') {
     return res.status(503).json({
       success: false,
-      error: 'Developer login is disabled. Configure DEVELOPER_PASSPHRASE on the server.'
+      setupRequired: true,
+      error: 'No developer passphrase has been set yet. Complete the one-time setup for the default developer admin.',
     });
   }
   const ipKey = getClientIp(req);
@@ -5349,18 +5501,43 @@ app.post('/api/developer/verify', (req, res) => {
       error: 'Too many developer login attempts. Please wait before trying again.'
     });
   }
-  const { password } = req.body || {};
-  if (typeof password === 'string' && password.length > 0 && timingSafeEqualStrings(password, DEVELOPER_PASSPHRASE)) {
+  const { password, username } = req.body || {};
+  if (typeof password !== 'string' || password.length === 0) {
+    recordLoginFailure(`dev_${ipKey}`);
+    return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
+  }
+
+  let authorized = false;
+  let resolvedUsername = DEFAULT_DEVELOPER_ADMIN_USERNAME;
+
+  if (mode === 'env') {
+    authorized = timingSafeEqualStrings(password, DEVELOPER_PASSPHRASE);
+  } else if (mode === 'stored' && storedDeveloperAuth) {
+    resolvedUsername = storedDeveloperAuth.username || DEFAULT_DEVELOPER_ADMIN_USERNAME;
+    const suppliedUsername = typeof username === 'string' ? username.trim().toLowerCase() : '';
+    const usernameOk = !suppliedUsername || suppliedUsername === resolvedUsername.toLowerCase();
+    if (usernameOk) {
+      authorized = await bcrypt.compare(password, storedDeveloperAuth.passwordHash).catch(() => false);
+    }
+  }
+
+  if (authorized) {
     recordLoginSuccess(`dev_${ipKey}`);
     const developerToken = jwt.sign(
-      { role: 'DEVELOPER', email: DEVELOPER_EMAIL || undefined, issuedAt: Date.now() },
+      { role: 'DEVELOPER', username: resolvedUsername, email: DEVELOPER_EMAIL || undefined, issuedAt: Date.now() },
       JWT_SECRET,
       { expiresIn: '30m' }
     );
-    return res.json({ success: true, authorized: true, developerToken, expiresInSeconds: 1800 });
+    return res.json({
+      success: true,
+      authorized: true,
+      developerToken,
+      adminUsername: resolvedUsername,
+      expiresInSeconds: 1800,
+    });
   }
   recordLoginFailure(`dev_${ipKey}`);
-  return res.status(401).json({ success: false, error: 'Unauthorized developer passphrase' });
+  return res.status(401).json({ success: false, error: 'Unauthorized developer credentials' });
 });
 
 app.post('/api/developer/reset-all', requireDeveloper, async (req, res) => {
@@ -6261,6 +6438,9 @@ app.post('/api/developer/firebase/set-doc', requireDeveloper, async (req, res) =
   try {
     const now = Date.now();
     if (collectionName === 'ota_app_store') {
+      if (cleanId === 'ota_developer_auth_v1') {
+        return res.status(403).json({ success: false, error: 'The default developer admin record is protected and cannot be overwritten here.' });
+      }
       const payload = parsedData && typeof parsedData === 'object' && 'payload' in parsedData && 'updatedAt' in parsedData && Object.keys(parsedData).length <= 2
         ? parsedData.payload
         : parsedData;
@@ -6374,6 +6554,9 @@ app.post('/api/developer/firebase/delete-doc', requireDeveloper, async (req, res
 
   try {
     if (collectionName === 'ota_app_store') {
+      if (cleanId === 'ota_developer_auth_v1') {
+        return res.status(403).json({ success: false, error: 'The default developer admin record is protected and cannot be deleted.' });
+      }
       const ok = await deleteOtaStoreDocFromFirestore(cleanId);
       if (!ok) return res.status(500).json({ success: false, error: 'Failed deleting Firestore document.' });
       if (cleanId === 'ota_pending_verifications_v1') {

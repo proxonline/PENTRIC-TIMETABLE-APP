@@ -160,6 +160,11 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
 }) => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [devToken, setDevToken] = useState('');
+  const [devAdminUsername, setDevAdminUsername] = useState('proxonline26');
+  const [devStatusLoaded, setDevStatusLoaded] = useState(false);
+  const [devSetupRequired, setDevSetupRequired] = useState(false);
+  const [setupUsername, setSetupUsername] = useState('proxonline26');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -324,8 +329,23 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
       setPreservationData(null);
       setConfirmRestoreBackupId(null);
       setBackupVerifyMap({});
+      setConfirmPassword('');
+      setDevStatusLoaded(false);
     } else {
       setTeachersList(storage.getTeachers());
+      fetch('/api/developer/status')
+        .then(r => r.json())
+        .then(data => {
+          if (data?.success) {
+            setDevSetupRequired(Boolean(data.setupRequired));
+            if (typeof data.adminUsername === 'string' && data.adminUsername.trim()) {
+              setDevAdminUsername(data.adminUsername.trim());
+              setSetupUsername(data.adminUsername.trim());
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => setDevStatusLoaded(true));
     }
   }, [isOpen]);
 
@@ -612,6 +632,50 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
     }
   };
 
+  const handleClaimDeveloperAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    const cleanUser = setupUsername.trim() || 'proxonline26';
+    const candidate = password.trim();
+    if (candidate.length < 8) {
+      setErrorMsg('Choose a developer passphrase of at least 8 characters.');
+      return;
+    }
+    if (candidate !== confirmPassword.trim()) {
+      setErrorMsg('Passphrases do not match.');
+      return;
+    }
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/developer/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: cleanUser, password: candidate }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.developerToken) {
+        setDevToken(data.developerToken);
+        setDevAdminUsername(data.adminUsername || cleanUser);
+        setDevSetupRequired(false);
+        setPassword('');
+        setConfirmPassword('');
+        setIsAuthenticated(true);
+        showSuccess(`Permanent default dev admin set to ${data.adminUsername || cleanUser}.`);
+        fetchTelemetry(data.developerToken);
+        loadTeachers(data.developerToken);
+      } else {
+        if (res.status === 409) {
+          setDevSetupRequired(false);
+        }
+        setErrorMsg(data?.error || 'Could not claim developer admin account.');
+      }
+    } catch {
+      setErrorMsg('Could not reach server to save developer admin credentials.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
@@ -625,7 +689,7 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
       const res = await fetch('/api/developer/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: candidate })
+        body: JSON.stringify({ username: devAdminUsername, password: candidate })
       });
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -634,13 +698,20 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
           setErrorMsg('Developer session token was not issued.');
           return;
         }
+        if (typeof data.adminUsername === 'string' && data.adminUsername.trim()) {
+          setDevAdminUsername(data.adminUsername.trim());
+        }
         setDevToken(token);
         setPassword('');
         setIsAuthenticated(true);
         fetchTelemetry(token);
         loadTeachers(token);
       } else {
-        setErrorMsg('Incorrect developer password.');
+        const errData = await res.json().catch(() => ({}));
+        if (errData?.setupRequired) {
+          setDevSetupRequired(true);
+        }
+        setErrorMsg(errData?.error || 'Incorrect developer password.');
       }
     } catch {
       setErrorMsg('Could not verify developer credentials with server.');
@@ -1407,7 +1478,7 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
                 <span>Developer Maintenance Console</span>
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Release lifecycle, data preservation, live Firestore editor &amp; integrity · {CURRENT_VERSION_NAME} {CURRENT_APP_VERSION}
+                Admin: {devAdminUsername} · Release lifecycle, data preservation, live Firestore editor · {CURRENT_VERSION_NAME} {CURRENT_APP_VERSION}
               </p>
             </div>
           </div>
@@ -1422,52 +1493,124 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
 
         {/* Auth Gate */}
         {!isAuthenticated ? (
-          <form onSubmit={handleVerify} className="p-6 space-y-4">
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Enter the developer master passphrase to unlock maintenance, account overrides, email diagnostics, and Firestore inspector tools.
-            </p>
+          devSetupRequired && devStatusLoaded ? (
+            <form onSubmit={handleClaimDeveloperAdmin} className="p-6 space-y-4">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Claim the permanent default developer admin account for this app. Your passphrase is hashed on the server and saved securely so it survives resets and restarts.
+              </p>
 
-            <div className="relative">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">
+                  Default Developer Admin Username
+                </label>
+                <input
+                  type="text"
+                  value={setupUsername}
+                  onChange={e => setSetupUsername(e.target.value)}
+                  placeholder="proxonline26"
+                  className="studio-input w-full px-3.5 py-2.5 rounded-xl text-sm outline-none font-mono"
+                />
+              </div>
+
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  onChange={e => setPassword(e.target.value)}
+                  placeholder="Create developer passphrase (min. 8 characters)"
+                  autoFocus
+                  className="studio-input w-full px-3.5 py-2.5 pr-10 rounded-xl text-sm outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                >
+                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+
               <input
                 type={showPassword ? 'text' : 'password'}
-                value={password}
-                onChange={e => setPassword(e.target.value)}
-                placeholder="Developer passphrase"
-                autoFocus
-                className="studio-input w-full px-3.5 py-2.5 pr-10 rounded-xl text-sm outline-none"
+                value={confirmPassword}
+                onChange={e => setConfirmPassword(e.target.value)}
+                placeholder="Confirm developer passphrase"
+                className="studio-input w-full px-3.5 py-2.5 rounded-xl text-sm outline-none"
               />
-              <button
-                type="button"
-                onClick={() => setShowPassword(!showPassword)}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-              >
-                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-              </button>
-            </div>
 
-            {errorMsg && (
-              <div className="p-3 rounded-xl bg-rose-50/90 dark:bg-rose-950/50 border border-rose-200/80 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 text-xs font-medium flex items-center gap-2">
-                <AlertTriangle size={14} />
-                <span>{errorMsg}</span>
+              {errorMsg && (
+                <div className="p-3 rounded-xl bg-rose-50/90 dark:bg-rose-950/50 border border-rose-200/80 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 text-xs font-medium flex items-center gap-2">
+                  <AlertTriangle size={14} />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="studio-btn-ghost px-4 py-2 rounded-xl text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="studio-btn-primary px-5 py-2 rounded-xl text-xs font-bold disabled:opacity-60"
+                >
+                  {isLoading ? 'Saving...' : 'Claim Dev Admin'}
+                </button>
               </div>
-            )}
+            </form>
+          ) : (
+            <form onSubmit={handleVerify} className="p-6 space-y-4">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Sign in as <span className="font-semibold text-slate-900 dark:text-slate-100">{devAdminUsername}</span> using your developer passphrase to unlock maintenance, account overrides, email diagnostics, and Firestore inspector tools.
+              </p>
 
-            <div className="flex justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="studio-btn-ghost px-4 py-2 rounded-xl text-xs font-semibold"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="studio-btn-primary px-5 py-2 rounded-xl text-xs font-bold"
-              >
-                Unlock Console
-              </button>
-            </div>
-          </form>
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  onChange={e => setPassword(e.target.value)}
+                  placeholder="Developer passphrase"
+                  autoFocus
+                  className="studio-input w-full px-3.5 py-2.5 pr-10 rounded-xl text-sm outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                >
+                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+
+              {errorMsg && (
+                <div className="p-3 rounded-xl bg-rose-50/90 dark:bg-rose-950/50 border border-rose-200/80 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 text-xs font-medium flex items-center gap-2">
+                  <AlertTriangle size={14} />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="studio-btn-ghost px-4 py-2 rounded-xl text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="studio-btn-primary px-5 py-2 rounded-xl text-xs font-bold disabled:opacity-60"
+                >
+                  {isLoading ? 'Verifying...' : 'Unlock Console'}
+                </button>
+              </div>
+            </form>
+          )
         ) : (
           <div className="flex-1 overflow-y-auto p-3.5 sm:p-6 space-y-5 custom-scrollbar bg-slate-50/40 dark:bg-slate-950/40">
             {/* Navigation Tabs */}
