@@ -126,20 +126,20 @@ test('bindTeacherToTimetableGrid respects UNAVAILABLE periods and per-class clas
   assert.equal(res.grid.SS1A1[0][3]?.teacherId, 'tch_new_1');
 });
 
-test('bindTeacherToTimetableGrid protects ALL occupied slots (including parallel subjects) from Extraclash while claiming unassigned slots', () => {
+test('bindTeacherToTimetableGrid protects occupied single-teacher slots from Extraclash while claiming unassigned slots', () => {
   const publishedGrid: TimetableGrid = {
     SS1A1: {
       2: {
         0: { subjectId: 'phy_sci', teacherId: 'other_teacher', teacherIds: ['other_teacher'] },
-        1: { subjectId: 'fur_sci', teacherId: 'other_teacher', teacherIds: ['other_teacher'] },
-        2: { subjectId: 'fur_sci', teacherId: '', teacherIds: [] },
+        1: { subjectId: 'chem_sci', teacherId: 'other_teacher', teacherIds: ['other_teacher'] },
+        2: { subjectId: 'chem_sci', teacherId: '', teacherIds: [] },
       },
     },
   };
 
   const teacher = makeTeacher({
     assignedClasses: ['SS1A1'],
-    subjectsTaught: ['phy_sci', 'fur_sci'],
+    subjectsTaught: ['phy_sci', 'chem_sci'],
   });
 
   const res = bindTeacherToTimetableGrid({
@@ -154,10 +154,10 @@ test('bindTeacherToTimetableGrid protects ALL occupied slots (including parallel
   // Occupied Physics slot keeps existing teacher exclusively
   assert.equal(res.grid.SS1A1[2][0]?.teacherId, 'other_teacher');
   assert.deepEqual(res.grid.SS1A1[2][0]?.teacherIds, ['other_teacher']);
-  // Occupied Further Maths slot ALSO keeps existing teacher exclusively (prevents 2-teacher Extraclash)
+  // Occupied Chemistry slot ALSO keeps existing teacher exclusively (prevents 2-teacher Extraclash)
   assert.equal(res.grid.SS1A1[2][1]?.teacherId, 'other_teacher');
   assert.deepEqual(res.grid.SS1A1[2][1]?.teacherIds, ['other_teacher']);
-  // Unassigned Further Maths slot is cleanly claimed by the new teacher
+  // Unassigned Chemistry slot is cleanly claimed by the new teacher
   assert.equal(res.grid.SS1A1[2][2]?.teacherId, 'tch_new_1');
   assert.deepEqual(res.grid.SS1A1[2][2]?.teacherIds, ['tch_new_1']);
 });
@@ -176,4 +176,53 @@ test('bindTeacherToTimetableGrid skips unapproved or incomplete teachers', () =>
 
   assert.equal(bindTeacherToTimetableGrid({ teacher: pendingTeacher, grid: publishedGrid }).updated, false);
   assert.equal(bindTeacherToTimetableGrid({ teacher: incompleteTeacher, grid: publishedGrid }).updated, false);
+});
+
+test('bindTeacherToTimetableGrid claims manual TBD (SYSTEM) subject slots while leaving WORSHIP and FREE untouched', () => {
+  const manualGrid: TimetableGrid = {
+    JS1B: {
+      0: {
+        0: { subjectId: 'math_jss', teacherId: 'SYSTEM', teacherIds: ['SYSTEM'], classId: 'JS1B' },
+        1: { subjectId: 'WORSHIP', teacherId: 'SYSTEM', teacherIds: ['SYSTEM'], classId: 'JS1B' },
+        2: { subjectId: 'FREE', teacherId: 'SYSTEM', teacherIds: ['SYSTEM'], classId: 'JS1B' },
+      },
+      1: {
+        0: { subjectId: 'math_jss', teacherId: 'SYSTEM', teacherIds: ['SYSTEM'], classId: 'JS1B' },
+      },
+    },
+  };
+
+  const teacher = makeTeacher({
+    id: 'tch_math_1',
+    name: 'Mr. Adewale',
+    assignedClasses: ['JS1B'],
+    subjectsTaught: ['math_jss'],
+    classSubjects: { JS1B: ['math_jss'] },
+  });
+
+  const res = bindTeacherToTimetableGrid({
+    teacher,
+    grid: manualGrid,
+    subjects: ALL_SUBJECTS,
+    classes: ALL_CLASSES,
+  });
+
+  assert.equal(res.updated, true);
+  assert.equal(res.boundSlotsCount, 2);
+  // SYSTEM replaced cleanly with real teacher ID
+  assert.equal(res.grid.JS1B[0][0]?.teacherId, 'tch_math_1');
+  assert.deepEqual(res.grid.JS1B[0][0]?.teacherIds, ['tch_math_1']);
+  assert.equal(res.grid.JS1B[1][0]?.teacherId, 'tch_math_1');
+  assert.deepEqual(res.grid.JS1B[1][0]?.teacherIds, ['tch_math_1']);
+  // WORSHIP and FREE stay SYSTEM untouched
+  assert.equal(res.grid.JS1B[0][1]?.teacherId, 'SYSTEM');
+  assert.equal(res.grid.JS1B[0][2]?.teacherId, 'SYSTEM');
+
+  const summary = buildTeacherScheduleSummary({
+    teacher,
+    grid: res.grid,
+    configuredSubjects: ALL_SUBJECTS,
+    configuredClasses: ALL_CLASSES,
+  });
+  assert.equal(summary.totalPeriods, 2);
 });

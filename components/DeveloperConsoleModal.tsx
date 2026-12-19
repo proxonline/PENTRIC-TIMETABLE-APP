@@ -2275,8 +2275,8 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
                       onClick={() => {
                         setReleaseForm({
                           id: `PENTRIC-REL-${CURRENT_BUILD_NUMBER + 1}`,
-                          version: '3.1.1',
-                          versionName: 'Sentinel Patch',
+                          version: '3.3.1',
+                          versionName: 'Vanguard Patch',
                           buildNumber: String(CURRENT_BUILD_NUMBER + 1),
                           channel: 'Stable',
                           description: '',

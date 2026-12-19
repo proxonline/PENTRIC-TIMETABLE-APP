@@ -1,5 +1,6 @@
 import { DAYS } from '../constants';
 import { Class, Subject, Teacher, TimetableGrid } from '../types';
+import { getMaxTeachersPerSubjectSlot } from './curriculum_eligibility';
 
 export interface GridClashDetail {
   kind: 'INTER_CLASH' | 'EXTRA_CLASH_MULTI_TEACHER' | 'EXTRA_CLASH_MULTI_SUBJECT';
@@ -122,7 +123,8 @@ export function checkTeacherBusyAtSlot(
   day: number,
   period: number,
   excludeClassId?: string,
-  classes?: Class[]
+  classes?: Class[],
+  excludeJambAssignmentId?: string
 ): { busy: boolean; conflictingClassIds: string[]; conflictingClassNames: string[] } {
   if (!grid || typeof grid !== 'object' || isPlaceholderOrSystemTeacherId(teacherId)) {
     return { busy: false, conflictingClassIds: [], conflictingClassNames: [] };
@@ -136,6 +138,9 @@ export function checkTeacherBusyAtSlot(
     const cell = grid[cId]?.[day]?.[period];
     if (!cell) continue;
     if (typeof cell.subjectId === 'string' && (cell.subjectId === '' || cell.subjectId === 'FREE' || cell.subjectId === 'WORSHIP')) {
+      continue;
+    }
+    if (excludeJambAssignmentId && cell.jambAssignmentId === excludeJambAssignmentId) {
       continue;
     }
     const tids = extractUniqueCellTeacherIds(cell);
@@ -171,10 +176,20 @@ export function findTimetableClashes(
     };
   }
 
-  // teacherSlotUsage: Map<teacherId, Map<day, Map<period, Set<classId>>>>
-  const teacherSlotUsage = new Map<string, Map<number, Map<number, Set<string>>>>();
+  // teacherSlotUsage: tracks both distinct classIds and distinct logical assignment unitKeys.
+  // Shared JAMB lessons carrying the same jambAssignmentId share a single unitKey so they do NOT self-clash.
+  const teacherSlotUsage = new Map<
+    string,
+    Map<number, Map<number, { classIds: Set<string>; unitKeys: Set<string> }>>
+  >();
 
-  const recordTeacherSlot = (tid: string, day: number, period: number, classId: string) => {
+  const recordTeacherSlot = (
+    tid: string,
+    day: number,
+    period: number,
+    classId: string,
+    jambAssignmentId?: string
+  ) => {
     let byDay = teacherSlotUsage.get(tid);
     if (!byDay) {
       byDay = new Map();
@@ -185,12 +200,13 @@ export function findTimetableClashes(
       byPeriod = new Map();
       byDay.set(day, byPeriod);
     }
-    let classSet = byPeriod.get(period);
-    if (!classSet) {
-      classSet = new Set();
-      byPeriod.set(period, classSet);
+    let entry = byPeriod.get(period);
+    if (!entry) {
+      entry = { classIds: new Set(), unitKeys: new Set() };
+      byPeriod.set(period, entry);
     }
-    classSet.add(classId);
+    entry.classIds.add(classId);
+    entry.unitKeys.add(jambAssignmentId ? `jamb:${jambAssignmentId}` : `class:${classId}`);
   };
 
   for (const classId of Object.keys(grid)) {
@@ -228,32 +244,50 @@ export function findTimetableClashes(
         const cellsToInspect = Array.isArray(cell) ? cell : [cell];
         const cellTeacherSet = new Set<string>();
         let activeLessonSubjectId = '';
+        let isJambSlot = false;
 
         for (const item of cellsToInspect) {
           if (!item || typeof item !== 'object') continue;
           const sid = typeof item.subjectId === 'string' ? item.subjectId.trim() : '';
           if (!sid || sid === 'FREE' || sid === 'WORSHIP') continue;
           if (!activeLessonSubjectId) activeLessonSubjectId = sid;
+          const jambId =
+            typeof item.jambAssignmentId === 'string' && item.jambAssignmentId.trim()
+              ? item.jambAssignmentId.trim()
+              : undefined;
+          if (item.isJamb || jambId) isJambSlot = true;
 
           const tids = extractUniqueCellTeacherIds(item);
           for (const tid of tids) {
             cellTeacherSet.add(tid);
-            recordTeacherSlot(tid, d, p, classId);
+            recordTeacherSlot(tid, d, p, classId, jambId);
           }
         }
 
-        const uniqueCellTeachers = Array.from(cellTeacherSet);
-        if (uniqueCellTeachers.length > 1) {
-          const teacherNames = uniqueCellTeachers.map(tid => resolveTeacherName(tid, teachers));
-          const subjectLabel = activeLessonSubjectId ? resolveSubjectName(activeLessonSubjectId, subjects) : 'Lesson';
-          extraclashMultiTeacher.push({
-            kind: 'EXTRA_CLASH_MULTI_TEACHER',
-            classId,
-            teacherIds: uniqueCellTeachers,
-            day: d,
-            period: p,
-            message: `Extraclash: Class ${classLabel} has ${uniqueCellTeachers.length} teachers (${teacherNames.join(', ')}) scheduled simultaneously for ${subjectLabel} on ${dayLabel} ${periodLabel}.`
-          });
+        // JAMB lessons permit multiple co-teachers without an arbitrary max-teacher cap
+        if (!isJambSlot) {
+          const uniqueCellTeachers = Array.from(cellTeacherSet);
+          const activeSubObj = activeLessonSubjectId
+            ? subjects?.find(
+                s =>
+                  s.id === activeLessonSubjectId ||
+                  s.code?.toUpperCase() === activeLessonSubjectId.toUpperCase() ||
+                  s.name?.toUpperCase() === activeLessonSubjectId.toUpperCase()
+              )
+            : undefined;
+          const maxTeachersForSlot = getMaxTeachersPerSubjectSlot(activeSubObj, activeLessonSubjectId);
+          if (uniqueCellTeachers.length > maxTeachersForSlot) {
+            const teacherNames = uniqueCellTeachers.map(tid => resolveTeacherName(tid, teachers));
+            const subjectLabel = activeLessonSubjectId ? resolveSubjectName(activeLessonSubjectId, subjects) : 'Lesson';
+            extraclashMultiTeacher.push({
+              kind: 'EXTRA_CLASH_MULTI_TEACHER',
+              classId,
+              teacherIds: uniqueCellTeachers,
+              day: d,
+              period: p,
+              message: `Extraclash: Class ${classLabel} has ${uniqueCellTeachers.length} teachers (${teacherNames.join(', ')}) scheduled simultaneously for ${subjectLabel} on ${dayLabel} ${periodLabel} (max ${maxTeachersForSlot}).`
+            });
+          }
         }
       }
     }
@@ -261,9 +295,9 @@ export function findTimetableClashes(
 
   for (const [tid, byDay] of teacherSlotUsage.entries()) {
     for (const [d, byPeriod] of byDay.entries()) {
-      for (const [p, classIdSet] of byPeriod.entries()) {
-        if (classIdSet.size > 1) {
-          const classIds = Array.from(classIdSet);
+      for (const [p, entry] of byPeriod.entries()) {
+        if (entry.unitKeys.size > 1) {
+          const classIds = Array.from(entry.classIds);
           const classNames = classIds.map(cId => resolveClassName(cId, classes));
           const teacherName = resolveTeacherName(tid, teachers);
           const dayLabel = DAYS[d] || `Day ${d + 1}`;

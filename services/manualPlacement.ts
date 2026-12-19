@@ -1,7 +1,7 @@
 import { Availability, Class, Room, Subject, Teacher, TimetableCell, TimetableGrid } from '../types';
 import { DAYS, TIMETABLE_CONFIG } from '../constants';
 import { checkTeacherBusyAtSlot, extractUniqueCellTeacherIds, findTimetableClashes } from './clashDetection';
-import { getEligibleSubjectsForClass, isSubjectEligibleForClass, isTeacherQualifiedForSubject, resolveMaxPerDay } from './curriculum_eligibility';
+import { getEligibleSubjectsForClass, isDualTeacherReligiousSubject, isSubjectEligibleForClass, isTeacherQualifiedForSubject, resolveMaxPerDay } from './curriculum_eligibility';
 
 export type PlacementSeverity = 'CRITICAL' | 'WARNING' | 'INFO';
 
@@ -60,6 +60,8 @@ export interface PlacementEvaluationInput {
   period: number;
   subjectId: string; // '' = clear, 'FREE' = free period, else subject.id
   teacherId?: string;
+  coTeacherId?: string;
+  teacherIds?: string[];
   roomId?: string;
   isDouble?: boolean;
   classes: Class[];
@@ -390,6 +392,25 @@ export function evaluateManualPlacement(input: PlacementEvaluationInput): Placem
   const classObj = classes.find(c => c.id === classId);
   const subject = subjects.find(s => s.id === subjectId);
   const teacher = teacherId && teacherId !== 'SYSTEM' ? teachers.find(t => t.id === teacherId) : undefined;
+  const allowCoTeaching = isDualTeacherReligiousSubject(subject, subjectId);
+  const rawCoTeacherIds: string[] = [];
+  if (allowCoTeaching) {
+    if (Array.isArray(input.teacherIds)) {
+      for (const id of input.teacherIds) {
+        if (id && id !== 'SYSTEM' && id !== teacherId && !rawCoTeacherIds.includes(id)) {
+          rawCoTeacherIds.push(id);
+        }
+      }
+    }
+    if (input.coTeacherId && input.coTeacherId !== 'SYSTEM' && input.coTeacherId !== teacherId && !rawCoTeacherIds.includes(input.coTeacherId)) {
+      rawCoTeacherIds.push(input.coTeacherId);
+    }
+  }
+  const coTeachers = rawCoTeacherIds
+    .slice(0, 1)
+    .map(id => teachers.find(t => t.id === id))
+    .filter((t): t is Teacher => Boolean(t));
+  const evaluatedTeachers = [teacher, ...coTeachers].filter((t): t is Teacher => Boolean(t));
   const room = roomId ? rooms.find(r => r.id === roomId) : undefined;
   const isClearOrFree = !subjectId || subjectId === 'FREE';
   const isEffectiveDouble = Boolean(isDouble && !isClearOrFree);
@@ -512,8 +533,8 @@ export function evaluateManualPlacement(input: PlacementEvaluationInput): Placem
     });
   }
 
-  // 4. Teacher Clashes, Availability, Qualification, Fatigue
-  if (!teacher) {
+  // 4. Teacher Clashes, Availability, Qualification, Fatigue (supports primary + co-teacher on IRS/CRS)
+  if (evaluatedTeachers.length === 0) {
     issues.push({
       code: 'TEACHER_UNASSIGNED',
       severity: 'WARNING',
@@ -523,107 +544,109 @@ export function evaluateManualPlacement(input: PlacementEvaluationInput): Placem
       period
     });
   } else {
-    for (const p of affectedPeriods) {
-      if (p < 0 || p >= periodsPerDay) continue;
-      if (day === TIMETABLE_CONFIG.WORSHIP_DAY && p >= worshipStart) continue;
+    for (const evaluatedTeacher of evaluatedTeachers) {
+      for (const p of affectedPeriods) {
+        if (p < 0 || p >= periodsPerDay) continue;
+        if (day === TIMETABLE_CONFIG.WORSHIP_DAY && p >= worshipStart) continue;
 
-      const busyCheck = checkTeacherBusyAtSlot(grid, teacher.id, day, p, classId, classes);
-      if (busyCheck.busy) {
-        issues.push({
-          code: 'TEACHER_INTERCLASH',
-          severity: 'CRITICAL',
-          title: 'Teacher Interclash Detected',
-          message: `${teacher.name} is already scheduled in ${busyCheck.conflictingClassNames.join(', ')} at ${getSlotLabel(day, p)}.`,
-          day,
-          period: p,
-          conflictingClassNames: busyCheck.conflictingClassNames
-        });
+        const busyCheck = checkTeacherBusyAtSlot(grid, evaluatedTeacher.id, day, p, classId, classes);
+        if (busyCheck.busy) {
+          issues.push({
+            code: 'TEACHER_INTERCLASH',
+            severity: 'CRITICAL',
+            title: 'Teacher Interclash Detected',
+            message: `${evaluatedTeacher.name} is already scheduled in ${busyCheck.conflictingClassNames.join(', ')} at ${getSlotLabel(day, p)}.`,
+            day,
+            period: p,
+            conflictingClassNames: busyCheck.conflictingClassNames
+          });
+        }
+
+        const avail = evaluatedTeacher.availability?.[day]?.[p] || Availability.AVAILABLE;
+        if (avail === Availability.UNAVAILABLE) {
+          issues.push({
+            code: 'TEACHER_UNAVAILABLE',
+            severity: 'CRITICAL',
+            title: 'Teacher Marked Unavailable',
+            message: `${evaluatedTeacher.name} set ${getSlotLabel(day, p)} as UNAVAILABLE.`,
+            day,
+            period: p
+          });
+        } else if (avail === Availability.AVOID) {
+          issues.push({
+            code: 'TEACHER_AVOID',
+            severity: 'WARNING',
+            title: 'Teacher Preference: Avoid Slot',
+            message: `${evaluatedTeacher.name} prefers to AVOID teaching at ${getSlotLabel(day, p)}.`,
+            day,
+            period: p
+          });
+        } else if (avail === Availability.PREFER) {
+          issues.push({
+            code: 'TEACHER_PREFERRED',
+            severity: 'INFO',
+            title: 'Preferred Teaching Slot',
+            message: `${evaluatedTeacher.name} marked ${getSlotLabel(day, p)} as PREFERRED.`,
+            day,
+            period: p
+          });
+        }
       }
 
-      const avail = teacher.availability?.[day]?.[p] || Availability.AVAILABLE;
-      if (avail === Availability.UNAVAILABLE) {
+      if (subject && !isTeacherQualifiedForSubject(evaluatedTeacher, subject)) {
         issues.push({
-          code: 'TEACHER_UNAVAILABLE',
-          severity: 'CRITICAL',
-          title: 'Teacher Marked Unavailable',
-          message: `${teacher.name} set ${getSlotLabel(day, p)} as UNAVAILABLE.`,
-          day,
-          period: p
-        });
-      } else if (avail === Availability.AVOID) {
-        issues.push({
-          code: 'TEACHER_AVOID',
+          code: 'TEACHER_UNQUALIFIED',
           severity: 'WARNING',
-          title: 'Teacher Preference: Avoid Slot',
-          message: `${teacher.name} prefers to AVOID teaching at ${getSlotLabel(day, p)}.`,
-          day,
-          period: p
-        });
-      } else if (avail === Availability.PREFER) {
-        issues.push({
-          code: 'TEACHER_PREFERRED',
-          severity: 'INFO',
-          title: 'Preferred Teaching Slot',
-          message: `${teacher.name} marked ${getSlotLabel(day, p)} as PREFERRED.`,
-          day,
-          period: p
-        });
-      }
-    }
-
-    if (subject && !isTeacherQualifiedForSubject(teacher, subject)) {
-      issues.push({
-        code: 'TEACHER_UNQUALIFIED',
-        severity: 'WARNING',
-        title: 'Teacher Subject Mismatch',
-        message: `${teacher.name} does not list ${subject.name} in their taught subjects.`,
-        day,
-        period
-      });
-    }
-
-    if (classObj && Array.isArray(teacher.assignedClasses) && teacher.assignedClasses.length > 0) {
-      const assignedViaClassSubjects = Boolean(teacher.classSubjects?.[classObj.id]?.includes(subjectId));
-      if (!teacher.assignedClasses.includes(classObj.id) && !assignedViaClassSubjects) {
-        issues.push({
-          code: 'TEACHER_CLASS_MISMATCH',
-          severity: 'WARNING',
-          title: 'Outside Assigned Classes',
-          message: `${teacher.name} is not assigned to ${classObj.name} in faculty profile.`,
+          title: 'Teacher Subject Mismatch',
+          message: `${evaluatedTeacher.name} does not list ${subject.name} in their taught subjects.`,
           day,
           period
         });
       }
-    }
 
-    const validAffected = affectedPeriods.filter(p => p >= 0 && p < periodsPerDay);
-    const { dailyLoad, maxConsecutiveStreak } = computeTeacherDayMetrics(
-      grid,
-      teacher.id,
-      day,
-      classId,
-      validAffected,
-      true
-    );
-    if (maxConsecutiveStreak >= 3) {
-      issues.push({
-        code: 'TEACHER_CONSECUTIVE_FATIGUE',
-        severity: 'WARNING',
-        title: 'Consecutive Period Fatigue',
-        message: `${teacher.name} would teach ${maxConsecutiveStreak} consecutive periods on ${DAYS[day]}.`,
+      if (classObj && Array.isArray(evaluatedTeacher.assignedClasses) && evaluatedTeacher.assignedClasses.length > 0) {
+        const assignedViaClassSubjects = Boolean(evaluatedTeacher.classSubjects?.[classObj.id]?.includes(subjectId));
+        if (!evaluatedTeacher.assignedClasses.includes(classObj.id) && !assignedViaClassSubjects) {
+          issues.push({
+            code: 'TEACHER_CLASS_MISMATCH',
+            severity: 'WARNING',
+            title: 'Outside Assigned Classes',
+            message: `${evaluatedTeacher.name} is not assigned to ${classObj.name} in faculty profile.`,
+            day,
+            period
+          });
+        }
+      }
+
+      const validAffected = affectedPeriods.filter(p => p >= 0 && p < periodsPerDay);
+      const { dailyLoad, maxConsecutiveStreak } = computeTeacherDayMetrics(
+        grid,
+        evaluatedTeacher.id,
         day,
-        period
-      });
-    }
-    if (dailyLoad >= 6) {
-      issues.push({
-        code: 'TEACHER_HEAVY_DAY_LOAD',
-        severity: 'WARNING',
-        title: 'Heavy Daily Teaching Load',
-        message: `${teacher.name} would teach ${dailyLoad} periods on ${DAYS[day]}.`,
-        day,
-        period
-      });
+        classId,
+        validAffected,
+        true
+      );
+      if (maxConsecutiveStreak >= 3) {
+        issues.push({
+          code: 'TEACHER_CONSECUTIVE_FATIGUE',
+          severity: 'WARNING',
+          title: 'Consecutive Period Fatigue',
+          message: `${evaluatedTeacher.name} would teach ${maxConsecutiveStreak} consecutive periods on ${DAYS[day]}.`,
+          day,
+          period
+        });
+      }
+      if (dailyLoad >= 6) {
+        issues.push({
+          code: 'TEACHER_HEAVY_DAY_LOAD',
+          severity: 'WARNING',
+          title: 'Heavy Daily Teaching Load',
+          message: `${evaluatedTeacher.name} would teach ${dailyLoad} periods on ${DAYS[day]}.`,
+          day,
+          period
+        });
+      }
     }
   }
 
@@ -748,6 +771,8 @@ export function applyManualSlotPlacement(
     period: number;
     subjectId: string;
     teacherId?: string;
+    coTeacherId?: string;
+    teacherIds?: string[];
     roomId?: string;
     isDouble?: boolean;
     classes: Class[];
@@ -760,6 +785,8 @@ export function applyManualSlotPlacement(
     period,
     subjectId,
     teacherId,
+    coTeacherId,
+    teacherIds,
     roomId,
     isDouble = false,
     classes,
@@ -790,7 +817,20 @@ export function applyManualSlotPlacement(
     return nextGrid;
   }
 
-  const resolvedTeacherId = teacherId && teacherId !== '' ? teacherId : 'SYSTEM';
+  const orderedIds: string[] = [];
+  const pushClean = (raw?: string) => {
+    if (!raw || raw === '' || raw === 'SYSTEM') return;
+    if (!orderedIds.includes(raw)) orderedIds.push(raw);
+  };
+  if (Array.isArray(teacherIds) && teacherIds.length > 0) {
+    teacherIds.forEach(pushClean);
+  } else {
+    pushClean(teacherId);
+    pushClean(coTeacherId);
+  }
+  const resolvedTeacherIds = orderedIds.length > 0 ? orderedIds : ['SYSTEM'];
+  const resolvedTeacherId = resolvedTeacherIds[0];
+
   const canPlaceDouble =
     isDouble &&
     period + 1 < periodsPerDay &&
@@ -799,7 +839,7 @@ export function applyManualSlotPlacement(
   nextGrid[classId][day][period] = {
     subjectId,
     teacherId: resolvedTeacherId,
-    teacherIds: [resolvedTeacherId],
+    teacherIds: resolvedTeacherIds,
     roomId: roomId || undefined,
     isDouble: canPlaceDouble,
     isManual: true,
@@ -810,7 +850,7 @@ export function applyManualSlotPlacement(
     nextGrid[classId][day][period + 1] = {
       subjectId,
       teacherId: resolvedTeacherId,
-      teacherIds: [resolvedTeacherId],
+      teacherIds: resolvedTeacherIds,
       roomId: roomId || undefined,
       isDouble: true,
       isManual: true,

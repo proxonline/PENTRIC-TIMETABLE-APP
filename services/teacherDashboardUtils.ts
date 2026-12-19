@@ -361,6 +361,7 @@ export function buildPersonalTeacherTimetable(params: {
 
   const slotBuckets = new Map<string, InternalOccurrence[]>();
   const activeClassIdSet = new Set<string>();
+  const countedUnitKeys = new Set<string>();
   let totalPeriods = 0;
 
   for (const cId of Object.keys(grid)) {
@@ -384,6 +385,7 @@ export function buildPersonalTeacherTimetable(params: {
         const cellsToInspect: any[] = Array.isArray(rawCell) ? rawCell : [rawCell];
         for (const item of cellsToInspect) {
           if (!item || typeof item !== 'object') continue;
+          if (item.isViewOnly === true) continue;
           const sid = typeof item.subjectId === 'string' ? item.subjectId.trim() : '';
           if (!sid || sid === 'FREE' || sid === 'WORSHIP') continue;
 
@@ -394,16 +396,28 @@ export function buildPersonalTeacherTimetable(params: {
             (Array.isArray(item.teacherIds) && item.teacherIds.includes(teacherId));
           if (!isMine) continue;
 
-          totalPeriods += 1;
+          const jambId =
+            typeof item.jambAssignmentId === 'string' && item.jambAssignmentId.trim()
+              ? item.jambAssignmentId.trim()
+              : undefined;
+          const unitKey = `${d}::${p}::${jambId ? `jamb:${jambId}` : `class:${cId}::${sid}`}`;
+          if (!countedUnitKeys.has(unitKey)) {
+            countedUnitKeys.add(unitKey);
+            totalPeriods += 1;
+          }
           activeClassIdSet.add(cId);
           const matchedSubject = findSubjectMatch(sid, subjectCatalog);
+          const displaySubjectName =
+            typeof item._displaySubject === 'string' && item._displaySubject.trim()
+              ? item._displaySubject.trim()
+              : matchedSubject?.name || sid;
           const bucketKey = `${d}::${p}`;
           const existing = slotBuckets.get(bucketKey) || [];
           existing.push({
             classId: cId,
             className,
             subjectId: sid,
-            subjectName: matchedSubject?.name || sid,
+            subjectName: displaySubjectName,
             subjectCode: matchedSubject?.code,
             rawCell: item as TimetableCell,
           });
@@ -442,20 +456,26 @@ export function buildPersonalTeacherTimetable(params: {
       const clashKinds = new Set<PersonalSlotClashKind>();
       const clashMessages: string[] = [];
       const uniqueClassNames = Array.from(new Set(occs.map(o => o.className)));
-      const uniqueClassIds = Array.from(new Set(occs.map(o => o.classId)));
+      const uniqueUnitKeys = Array.from(
+        new Set(
+          occs.map(o =>
+            o.rawCell.jambAssignmentId ? `jamb:${o.rawCell.jambAssignmentId}` : `class:${o.classId}`
+          )
+        )
+      );
       const uniqueSubjectNames = Array.from(new Set(occs.map(o => o.subjectName)));
       const dayLabel = DAYS[d] || `Day ${d + 1}`;
       const periodMeta = bellPeriods[p] || PERIODS[p];
       const periodLabel = periodMeta?.label || `P${p + 1}`;
 
-      if (uniqueClassIds.length > 1) {
+      if (uniqueUnitKeys.length > 1) {
         clashKinds.add('INTER_CLASH');
         clashMessages.push(
           `Interclash (${dayLabel} ${periodLabel}): Scheduled in ${occs
             .map(o => `${o.subjectName} (${o.className})`)
             .join(' & ')} simultaneously.`
         );
-      } else if (occs.length > 1) {
+      } else if (occs.length > 1 && uniqueUnitKeys[0] && !uniqueUnitKeys[0].startsWith('jamb:')) {
         clashKinds.add('EXTRA_CLASH_MULTI_SUBJECT');
         clashMessages.push(
           `Extraclash (${dayLabel} ${periodLabel}): Double-booked in ${uniqueClassNames[0]} with ${uniqueSubjectNames.join(' & ')}.`

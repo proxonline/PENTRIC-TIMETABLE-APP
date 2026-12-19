@@ -1,6 +1,6 @@
 import { ALL_CLASSES, ALL_SUBJECTS } from '../constants';
 import { Class, Subject, Teacher, TimetableCell, TimetableGrid } from '../types';
-import { isSubjectEligibleForClass, isTeacherQualifiedForSubject } from './curriculum_eligibility';
+import { getMaxTeachersPerSubjectSlot, isSubjectEligibleForClass, isTeacherQualifiedForSubject } from './curriculum_eligibility';
 
 export interface AutoBindResult {
   updated: boolean;
@@ -82,7 +82,7 @@ function matchesSubjectTokens(
 function isPlaceholderTeacherId(id?: string): boolean {
   if (!id) return true;
   const clean = id.trim().toLowerCase();
-  return clean === '' || clean === 'unassigned' || clean === 'none' || clean === 'null';
+  return clean === '' || clean === 'unassigned' || clean === 'none' || clean === 'null' || clean === 'system';
 }
 
 function extractAssignedTeacherIds(cell: TimetableCell): string[] {
@@ -203,7 +203,7 @@ export function bindTeacherToTimetableGrid(params: {
       for (const p of periodIndices) {
         const cell = periods[p];
         if (!cell || !cell.subjectId) continue;
-        if (cell.subjectId === 'FREE' || cell.subjectId === 'WORSHIP' || cell.teacherId === 'SYSTEM') continue;
+        if (cell.subjectId === 'FREE' || cell.subjectId === 'WORSHIP' || cell.isJamb === true) continue;
 
         // Respect teacher unavailability
         if (teacher.availability?.[d]?.[p] === 'UNAVAILABLE') continue;
@@ -234,8 +234,9 @@ export function bindTeacherToTimetableGrid(params: {
         const existingIds = extractAssignedTeacherIds(cell);
         if (existingIds.includes(teacher.id)) continue;
 
-        // Strict Extraclash Prevention: never assign a 2nd teacher to a class slot that already has a teacher
-        if (existingIds.length > 0) continue;
+        const maxTeachersForSlot = getMaxTeachersPerSubjectSlot(resolvedSubject, cell.subjectId);
+        // Enforce single-teacher cap on standard subjects and 2-teacher co-teaching cap on IRS/CRS
+        if (existingIds.length >= maxTeachersForSlot) continue;
 
         if (!nextGrid) {
           nextGrid = JSON.parse(JSON.stringify(grid)) as TimetableGrid;
@@ -244,10 +245,14 @@ export function bindTeacherToTimetableGrid(params: {
         const targetCell = nextGrid[classId]?.[d]?.[p];
         if (!targetCell) continue;
 
-        targetCell.teacherIds = [teacher.id];
-        targetCell.teacherId = teacher.id;
+        const nextTeacherIds = [...existingIds, teacher.id];
+        targetCell.teacherIds = nextTeacherIds;
+        targetCell.teacherId = nextTeacherIds[0];
         if (teacher.name) {
-          (targetCell as any).teacherName = teacher.name;
+          const existingName = typeof (targetCell as any).teacherName === 'string' ? (targetCell as any).teacherName.trim() : '';
+          (targetCell as any).teacherName = existingIds.length > 0 && existingName
+            ? `${existingName} / ${teacher.name}`
+            : teacher.name;
         }
 
         occupiedSlots.add(`${d}:${p}`);

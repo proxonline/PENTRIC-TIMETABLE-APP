@@ -5,8 +5,10 @@ import {
   CURRENT_BUILD_NUMBER,
   CURRENT_VERSION_NAME,
   DEFAULT_RELEASE_MANIFEST,
+  HARMONY_RELEASE,
   LEGACY_BASELINE_RELEASE,
   SENTINEL_RELEASE,
+  VANGUARD_RELEASE,
   compareReleases,
   compareSemVer,
   formatReleaseDate,
@@ -25,9 +27,11 @@ test('SemVer comparison and descending release sorting order accurately', () => 
 
   const sorted = sortReleasesDescending(DEFAULT_RELEASE_MANIFEST);
   assert.equal(sorted[0].version, CURRENT_APP_VERSION);
-  assert.equal(sorted[1].version, '3.0.0');
-  assert.equal(CURRENT_VERSION_NAME, 'Sentinel');
-  assert.equal(CURRENT_BUILD_NUMBER, 310);
+  assert.equal(sorted[1].version, '3.2.0');
+  assert.equal(sorted[2].version, '3.1.0');
+  assert.equal(sorted[3].version, '3.0.0');
+  assert.equal(CURRENT_VERSION_NAME, 'Vanguard');
+  assert.equal(CURRENT_BUILD_NUMBER, 330);
 });
 
 test('Honest historical baseline preserves incomplete status and never fabricates release date', () => {
@@ -50,28 +54,49 @@ test('What\'s New filters out historical baselines and already-acknowledged rele
       acknowledgedAt: Date.now(),
       action: 'DISMISSED',
     },
+    {
+      id: `${HARMONY_RELEASE.id}__${userA}`,
+      releaseId: HARMONY_RELEASE.id,
+      version: HARMONY_RELEASE.version,
+      userId: userA,
+      userRole: 'TEACHER',
+      acknowledgedAt: Date.now(),
+      action: 'DISMISSED',
+    },
+    {
+      id: `${VANGUARD_RELEASE.id}__${userA}`,
+      releaseId: VANGUARD_RELEASE.id,
+      version: VANGUARD_RELEASE.version,
+      userId: userA,
+      userRole: 'TEACHER',
+      acknowledgedAt: Date.now(),
+      action: 'DISMISSED',
+    },
   ];
 
-  // User A already acknowledged Sentinel -> nothing pending
+  // User A already acknowledged Sentinel, Harmony & Vanguard -> nothing pending
   assert.equal(getPendingWhatsNewReleases(DEFAULT_RELEASE_MANIFEST, userA, acks).length, 0);
 
-  // User B has NOT acknowledged Sentinel -> gets Sentinel (but NOT incomplete 3.0.0 baseline)
+  // User B has NOT acknowledged -> gets Vanguard (latest first), Harmony, and Sentinel (NOT incomplete 3.0.0 baseline)
   const pendingForB = getPendingWhatsNewReleases(DEFAULT_RELEASE_MANIFEST, userB, acks);
-  assert.equal(pendingForB.length, 1);
-  assert.equal(pendingForB[0].id, SENTINEL_RELEASE.id);
+  assert.equal(pendingForB.length, 3);
+  assert.equal(pendingForB[0].id, VANGUARD_RELEASE.id);
+  assert.equal(pendingForB[1].id, HARMONY_RELEASE.id);
+  assert.equal(pendingForB[2].id, SENTINEL_RELEASE.id);
 });
 
 test('Release comparison calculates deltas and intermediate migrations accurately', () => {
   const comparison = compareReleases(
-    LEGACY_BASELINE_RELEASE,
     SENTINEL_RELEASE,
+    VANGUARD_RELEASE,
     DEFAULT_RELEASE_MANIFEST
   );
   assert.equal(comparison.versionDirection, 'UPGRADE');
-  assert.equal(comparison.buildDelta, 10);
-  assert.equal(comparison.schemaVersionDelta, 1);
+  assert.equal(comparison.buildDelta, 20);
+  assert.equal(comparison.schemaVersionDelta, 2);
   assert.equal(comparison.backwardCompatible, true);
-  assert.ok(comparison.requiredMigrations.includes('002_preserve_settings_and_test_metadata'));
+  assert.ok(comparison.requiredMigrations.includes('003_curriculum_preservation_and_coteach'));
+  assert.ok(comparison.requiredMigrations.includes('004_jamb_timetable_support'));
   assert.ok(comparison.combinedNewFeatures.length > 0);
 });
 
@@ -94,13 +119,13 @@ test('Release lifecycle transition & readiness guards block incomplete/conflicti
   assert.ok(conflictCheck.errors.some((e) => /already published/i.test(e)));
 
   const validCandidate: Partial<ReleaseRecord> = {
-    id: 'PENTRIC-NEXT-320',
-    version: '3.2.0',
+    id: 'PENTRIC-NEXT-340',
+    version: '3.4.0',
     versionName: 'Horizon',
-    buildNumber: 320,
+    buildNumber: 340,
     description: 'Next additive release with verified compatibility.',
     improvements: ['Additive scheduling polish'],
   };
   assert.equal(validateReleaseReadiness(validCandidate, DEFAULT_RELEASE_MANIFEST).ready, true);
-  assert.equal(getPublishedReleases(DEFAULT_RELEASE_MANIFEST).length, 2);
+  assert.equal(getPublishedReleases(DEFAULT_RELEASE_MANIFEST).length, 4);
 });

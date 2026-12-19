@@ -209,6 +209,8 @@ export interface Subject {
   defaultPeriodCount: number; // Number of times this subject appears per week (frequency)
   maxPerDay?: number; // Times in a day (e.g. 1 per day, 2 for double period)
   periodsPerWeek?: number; // Normalized alias
+  allowCoTeaching?: boolean; // Allows 2 concurrent teachers (e.g. IRS / CRS, Agric / FM)
+  maxTeachers?: number; // Maximum simultaneous teachers allowed for a single class slot (default 1; 2 for IRS / CRS and Agric / FM)
   preferredTeacherId?: string;
   assignedTeacherIds?: string[];
   color?: string;
@@ -312,6 +314,7 @@ export interface Teacher {
   subjectsTaught: string[];
   assignedClasses: string[];
   classSubjects?: Record<string, string[]>;
+  jambSubjectIds?: string[];
   availability: Record<number, Record<number, Availability>>;
   maxPeriodsPerWeek?: number;
   isCompleted: boolean;
@@ -369,6 +372,15 @@ export interface TimetableCell {
   _clashMessages?: string[];
   _interclashClasses?: PersonalSlotOccurrence[];
   classId?: string;
+  isJamb?: boolean;
+  isJambShared?: boolean;
+  jambAssignmentId?: string;
+  jambSubjectId?: string;
+  isViewOnly?: boolean;
+  sharedClassIds?: string[];
+  sharedClassNames?: string[];
+  jambDurationMinutes?: number;
+  jambTimeLabel?: string;
 }
 
 export interface TeacherAbsence {
@@ -631,4 +643,50 @@ export interface IntegrityReport {
   issues: IntegrityIssue[];
   recentSyncErrorCount: number;
 }
+
+// --- JAMB TIMETABLE INTEGRATION (Additive Layer) ---
+
+export interface JambConfig {
+  enabled: boolean;
+  days: number[]; // 0-indexed days (0 = Monday, ..., 4 = Friday)
+  periods: number[]; // 0-indexed periods (0 = P1, ...)
+  startTime?: string; // Optional custom start time override (HH:mm)
+  periodDuration?: number; // Optional custom duration override in minutes
+  allowNonAssociatedTeacherView?: boolean; // Explicit admin permission for teachers not linked to participating classes
+  updatedAt?: number;
+  updatedBy?: string;
+}
+
+export interface JambSubject {
+  id: string;
+  name: string;
+  code?: string;
+  isShared: boolean; // True = shared across multiple selected classes as a single lesson
+  participatingClassIds: string[];
+  assignedTeacherIds: string[]; // Unlimited teachers supported (no arbitrary cap)
+  defaultPeriodsPerWeek?: number;
+  color?: string;
+  notes?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface JambAssignment {
+  id: string;
+  jambSubjectId: string;
+  isShared: boolean;
+  classIds: string[]; // Single authoritative list; shared = 1 record linked to all participating classes
+  teacherIds: string[]; // Teachers specifically assigned to conduct this lesson (no arbitrary cap)
+  day: number; // 0-indexed
+  period: number; // 0-indexed
+  durationMinutes?: number; // Optional per-lesson duration override
+  startTimeLabel?: string; // Optional display start time override (e.g. "08:00")
+  endTimeLabel?: string; // Optional display end time override (e.g. "09:20")
+  roomId?: string;
+  notes?: string;
+  createdAt: number;
+  updatedAt: number;
+  createdBy?: string;
+}
+
 

@@ -1,7 +1,8 @@
-import { Teacher, TimetableGrid, Subject, HistoryEntry, SwapRequest, AppNotification, AppSettings, ChatMessage, AdminUser, Class, Room, ExamSession, TeacherAbsence, AuditLogEntry, School, AcademicLevel, SlotBudgetInfo, TimetableMetadata } from '../types';
+import { Teacher, TimetableGrid, Subject, HistoryEntry, SwapRequest, AppNotification, AppSettings, ChatMessage, AdminUser, Class, Room, ExamSession, TeacherAbsence, AuditLogEntry, School, AcademicLevel, SlotBudgetInfo, TimetableMetadata, JambConfig, JambSubject, JambAssignment } from '../types';
 import { ALL_SUBJECTS, ALL_CLASSES } from '../constants';
 import { getSubjectStream, getClassStream } from './curriculum_eligibility';
 import { validateAutomatedSwap } from './clashDetection';
+import { DEFAULT_JAMB_CONFIG, normalizeJambConfig, normalizeJambSubject, normalizeJambAssignment } from './jamb';
 import bcrypt from 'bcryptjs';
 import { auth, signInWithCustomToken } from './firebase';
 import { enforceListRetentionAndBudget, MAX_PROFILE_PICTURE_CHARS } from './retention';
@@ -31,7 +32,10 @@ const KEYS = {
   TUTORIAL_SEEN: 'ota_tutorial_seen_v1',
   APP_WALKTHROUGH: 'ota_app_walkthrough_complete',
   SCHOOLS: 'ota_schools_v1',
-  CURRENT_SCHOOL: 'ota_current_school'
+  CURRENT_SCHOOL: 'ota_current_school',
+  JAMB_CONFIG: 'ota_jamb_config_v1',
+  JAMB_SUBJECTS: 'ota_jamb_subjects_v1',
+  JAMB_ASSIGNMENTS: 'ota_jamb_assignments_v1'
 };
 
 const SYNC_KEYS = [
@@ -52,7 +56,10 @@ const SYNC_KEYS = [
   KEYS.ABSENCES,
   KEYS.AUDIT_LOGS,
   KEYS.THEME,
-  KEYS.SCHOOLS
+  KEYS.SCHOOLS,
+  KEYS.JAMB_CONFIG,
+  KEYS.JAMB_SUBJECTS,
+  KEYS.JAMB_ASSIGNMENTS
 ];
 
 const INTERNAL_FIRESTORE_KEYS = new Set([
@@ -409,7 +416,7 @@ class CloudSync {
             changed = true;
           }
         }
-      } else if (k === KEYS.TIMETABLE_DRAFT || k === KEYS.SETTINGS || k === KEYS.THEME) {
+      } else if (k === KEYS.TIMETABLE_DRAFT || k === KEYS.SETTINGS || k === KEYS.THEME || k === KEYS.JAMB_CONFIG) {
         const valStr = typeof payload === 'string' && k !== KEYS.THEME ? payload : JSON.stringify(payload);
         if (valStr !== memGet(k)) {
           memSet(k, valStr);
@@ -910,6 +917,8 @@ export const storage = {
       defaultPeriodCount: periodsPerWeek,
       periodsPerWeek,
       maxPerDay: typeof sub.maxPerDay === 'number' && sub.maxPerDay > 0 ? sub.maxPerDay : (periodsPerWeek >= 4 && sub.isCore ? 2 : 1),
+      ...(sub.allowCoTeaching !== undefined ? { allowCoTeaching: Boolean(sub.allowCoTeaching) } : {}),
+      ...(typeof sub.maxTeachers === 'number' && sub.maxTeachers > 0 ? { maxTeachers: sub.maxTeachers } : {}),
       preferredTeacherId: sub.preferredTeacherId,
       assignedTeacherIds: Array.isArray(sub.assignedTeacherIds) ? sub.assignedTeacherIds : [],
       color: sub.color
@@ -948,11 +957,10 @@ export const storage = {
     const data = memGet(KEYS.CLASSES);
     const rawClasses = safeParseArray<any>(data, []);
     let result: Class[];
-    if (rawClasses.length > 0) {
+    if (data !== null) {
       result = rawClasses.map(c => storage.normalizeClass(c));
     } else {
       result = ALL_CLASSES.map(c => storage.normalizeClass(c));
-      memSet(KEYS.CLASSES, JSON.stringify(result));
     }
     parsedCache.set(KEYS.CLASSES, { sig: getKeySig(KEYS.CLASSES), value: result });
     return [...result];
@@ -993,7 +1001,7 @@ export const storage = {
     const rawSubjects = safeParseArray<any>(data, []);
     let result: Subject[];
 
-    if (rawSubjects.length > 0) {
+    if (data !== null) {
       const normalized = rawSubjects
         .filter(s => s && (s.id || s.name))
         .filter(s => s.id !== 'eco_sci' && s.id !== 'yor_sci')
@@ -1010,7 +1018,6 @@ export const storage = {
       }
     } else {
       result = ALL_SUBJECTS.map(s => storage.normalizeSubject(s));
-      memSet(KEYS.SUBJECTS, JSON.stringify(result));
     }
 
     parsedCache.set(KEYS.SUBJECTS, { sig: `${getKeySig(KEYS.SUBJECTS)}:${isOta ? 1 : 0}`, value: result });
@@ -1235,19 +1242,19 @@ export const storage = {
     cloud.notify(false);
   },
 
-  saveTeacher: (teacher: Teacher) => {
+  saveTeacher: (teacher: Teacher): Promise<void> => {
     const teachers = storage.getTeachers();
     const formatted: Teacher = {
       ...teacher,
       updatedAt: Date.now(),
-      password: teacher.password ? (/^\$2[aby]\$/.test(teacher.password) ? teacher.password : bcrypt.hashSync(teacher.password, 10)) : undefined
     };
+    delete (formatted as any).password;
     const index = teachers.findIndex(t => t.id === formatted.id);
-    if (index >= 0) teachers[index] = formatted;
+    if (index >= 0) teachers[index] = { ...teachers[index], ...formatted };
     else teachers.push(formatted);
 
     memSet(KEYS.TEACHERS, JSON.stringify(teachers));
-    cloud.pushItem(KEYS.TEACHERS, formatted.id, formatted);
+    const syncPromise = cloud.pushItem(KEYS.TEACHERS, formatted.id, formatted);
 
     if (formatted.id && typeof window !== 'undefined') {
       const token = memGet(KEYS.AUTH_TOKEN);
@@ -1293,6 +1300,7 @@ export const storage = {
         })
         .catch(() => {});
     }
+    return syncPromise;
   },
 
   replaceAllTeachers: (teachersList: Teacher[]) => {
@@ -1355,19 +1363,104 @@ export const storage = {
     cloud.deleteItem(KEYS.TEACHERS, id);
   },
 
-  updateTeacherPassword: (id: string, newPass: string) => {
-    const teachers = storage.getTeachers();
-    const index = teachers.findIndex(t => t.id === id);
-    if (index !== -1) {
-      const updatedTeacher = {
-        ...teachers[index],
-        password: /^\$2[aby]\$/.test(newPass) ? newPass : bcrypt.hashSync(newPass, 10),
-        mustChangePassword: false,
-        recoveryCode: Math.random().toString(36).substring(2, 8).toUpperCase()
+  updateTeacherPassword: async (id: string, newPass: string): Promise<{ ok: boolean; error?: string }> => {
+    if (!id || typeof newPass !== 'string' || newPass.length < 4) {
+      return { ok: false, error: 'New password must be at least 4 characters long.' };
+    }
+    try {
+      const token = memGet(KEYS.AUTH_TOKEN);
+      const res = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({
+          id,
+          teacherId: id,
+          role: 'TEACHER',
+          newPassword: newPass
+        })
+      });
+      let data: any = null;
+      try { data = await res.json(); } catch {}
+      if (!res.ok || !data?.success) {
+        return { ok: false, error: data?.error || 'Could not update teacher password.' };
+      }
+      const teachers = storage.getTeachers();
+      const index = teachers.findIndex(t => t.id === id);
+      if (index !== -1) {
+        teachers[index] = {
+          ...teachers[index],
+          mustChangePassword: false,
+          updatedAt: Date.now(),
+        };
+        delete (teachers[index] as any).password;
+        memSet(KEYS.TEACHERS, JSON.stringify(teachers));
+      }
+      cloud.notify(false);
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error while updating password.' };
+    }
+  },
+
+  updateTeacherJambSubjects: async (
+    teacherId: string,
+    jambSubjectIds: string[]
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    skippedConflicts?: Array<{ assignmentId: string; jambSubjectId: string; day: number; period: number; reason: string }>;
+  }> => {
+    if (!teacherId) {
+      return { ok: false, error: 'Teacher ID is required.' };
+    }
+    const cleanIds = Array.from(new Set((jambSubjectIds || []).filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map(id => id.trim())));
+    try {
+      const token = memGet(KEYS.AUTH_TOKEN);
+      const res = await fetch(`/api/teachers/${encodeURIComponent(teacherId)}/jamb-subjects`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({ jambSubjectIds: cleanIds })
+      });
+      let data: any = null;
+      try { data = await res.json(); } catch {}
+      if (!res.ok || !data?.success) {
+        return { ok: false, error: data?.error || 'Could not save JAMB subject selection.' };
+      }
+      if (Array.isArray(data.jambSubjects)) {
+        const normalizedSubjects = data.jambSubjects
+          .map((s: any) => normalizeJambSubject(s))
+          .filter((s: any): s is JambSubject => Boolean(s));
+        memSet(KEYS.JAMB_SUBJECTS, JSON.stringify(normalizedSubjects));
+      }
+      if (Array.isArray(data.jambAssignments)) {
+        const normalizedAssignments = data.jambAssignments
+          .map((a: any) => normalizeJambAssignment(a))
+          .filter((a: any): a is JambAssignment => Boolean(a));
+        memSet(KEYS.JAMB_ASSIGNMENTS, JSON.stringify(normalizedAssignments));
+      }
+      const teachers = storage.getTeachers();
+      const idx = teachers.findIndex(t => t.id === teacherId);
+      if (idx !== -1) {
+        teachers[idx] = {
+          ...teachers[idx],
+          jambSubjectIds: Array.isArray(data.jambSubjectIds) ? data.jambSubjectIds : cleanIds,
+          updatedAt: Date.now(),
+        };
+        memSet(KEYS.TEACHERS, JSON.stringify(teachers));
+      }
+      cloud.notify(false);
+      return {
+        ok: true,
+        skippedConflicts: Array.isArray(data.skippedConflicts) ? data.skippedConflicts : [],
       };
-      teachers[index] = updatedTeacher;
-      memSet(KEYS.TEACHERS, JSON.stringify(teachers));
-      cloud.pushItem(KEYS.TEACHERS, id, updatedTeacher);
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error while saving JAMB subjects.' };
     }
   },
 
@@ -1994,6 +2087,124 @@ export const storage = {
     const updated = exams.filter(e => e.id !== id);
     memSet(KEYS.EXAMS, JSON.stringify(updated));
     cloud.deleteItem(KEYS.EXAMS, id);
+  },
+
+  // --- JAMB TIMETABLE MANAGEMENT (Additive Layer) ---
+  getJambConfig: (): JambConfig => {
+    const sig = getKeySig(KEYS.JAMB_CONFIG);
+    const cached = parsedCache.get(KEYS.JAMB_CONFIG);
+    if (cached && cached.sig === sig) {
+      return { ...cached.value, days: [...cached.value.days], periods: [...cached.value.periods] };
+    }
+    const raw = memGet(KEYS.JAMB_CONFIG);
+    let parsed: JambConfig = { ...DEFAULT_JAMB_CONFIG, days: [], periods: [] };
+    if (raw) {
+      try {
+        parsed = normalizeJambConfig(JSON.parse(raw));
+      } catch {}
+    }
+    parsedCache.set(KEYS.JAMB_CONFIG, { sig, value: parsed });
+    return { ...parsed, days: [...parsed.days], periods: [...parsed.periods] };
+  },
+  saveJambConfig: async (config: JambConfig) => {
+    const normalized = normalizeJambConfig({ ...config, updatedAt: Date.now() });
+    memSet(KEYS.JAMB_CONFIG, JSON.stringify(normalized));
+    await cloud.pushObject(KEYS.JAMB_CONFIG, normalized);
+  },
+  getJambSubjects: (): JambSubject[] => {
+    const sig = getKeySig(KEYS.JAMB_SUBJECTS);
+    const cached = parsedCache.get(KEYS.JAMB_SUBJECTS);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+    const result = safeParseArray<any>(memGet(KEYS.JAMB_SUBJECTS), [])
+      .map(s => normalizeJambSubject(s))
+      .filter((s): s is JambSubject => Boolean(s));
+    parsedCache.set(KEYS.JAMB_SUBJECTS, { sig, value: result });
+    return [...result];
+  },
+  saveJambSubject: async (subject: JambSubject) => {
+    const normalized = normalizeJambSubject({ ...subject, updatedAt: Date.now() });
+    if (!normalized) return;
+    const list = storage.getJambSubjects();
+    const idx = list.findIndex(s => s.id === normalized.id);
+    if (idx >= 0) list[idx] = normalized;
+    else list.push(normalized);
+    memSet(KEYS.JAMB_SUBJECTS, JSON.stringify(list));
+    await cloud.pushItem(KEYS.JAMB_SUBJECTS, normalized.id, normalized);
+  },
+  deleteJambSubject: async (id: string, cascadeAssignments: boolean = false) => {
+    const prevSubjects = storage.getJambSubjects();
+    const prevAssignments = storage.getJambAssignments();
+    const updatedSubjects = prevSubjects.filter(s => s.id !== id);
+    const removedIds = cascadeAssignments
+      ? prevAssignments.filter(a => a.jambSubjectId === id).map(a => a.id)
+      : [];
+    const remainingAssignments = cascadeAssignments
+      ? prevAssignments.filter(a => a.jambSubjectId !== id)
+      : prevAssignments;
+
+    // Optimistic local update
+    memSet(KEYS.JAMB_SUBJECTS, JSON.stringify(updatedSubjects));
+    if (cascadeAssignments && removedIds.length > 0) {
+      memSet(KEYS.JAMB_ASSIGNMENTS, JSON.stringify(remainingAssignments));
+    }
+
+    const beforeTs = Date.now();
+    if (removedIds.length > 0) {
+      const updates: Record<string, any> = {
+        [`${KEYS.JAMB_SUBJECTS}.${id}`]: null,
+      };
+      for (const aid of removedIds) {
+        updates[`${KEYS.JAMB_ASSIGNMENTS}.${aid}`] = null;
+      }
+      await cloud.pushUpdates(updates);
+      const latestErr = cloud.getRecentErrors()[0];
+      if (latestErr && latestErr.timestamp >= beforeTs && latestErr.operation === 'pushUpdates') {
+        await cloud.fetchLatestFromApi(true);
+        throw new Error('Server could not delete this JAMB subject. Please try again.');
+      }
+    } else {
+      await cloud.deleteItem(KEYS.JAMB_SUBJECTS, id);
+      const latestErr = cloud.getRecentErrors()[0];
+      if (latestErr && latestErr.timestamp >= beforeTs && latestErr.operation === `deleteItem(${KEYS.JAMB_SUBJECTS}, ${id})`) {
+        await cloud.fetchLatestFromApi(true);
+        throw new Error('Server could not delete this JAMB subject. Please try again.');
+      }
+    }
+  },
+  getJambAssignments: (): JambAssignment[] => {
+    const sig = getKeySig(KEYS.JAMB_ASSIGNMENTS);
+    const cached = parsedCache.get(KEYS.JAMB_ASSIGNMENTS);
+    if (cached && cached.sig === sig) {
+      return [...cached.value];
+    }
+    const result = safeParseArray<any>(memGet(KEYS.JAMB_ASSIGNMENTS), [])
+      .map(a => normalizeJambAssignment(a))
+      .filter((a): a is JambAssignment => Boolean(a));
+    parsedCache.set(KEYS.JAMB_ASSIGNMENTS, { sig, value: result });
+    return [...result];
+  },
+  saveJambAssignment: async (assignment: JambAssignment) => {
+    const normalized = normalizeJambAssignment({ ...assignment, updatedAt: Date.now() });
+    if (!normalized) return;
+    const list = storage.getJambAssignments();
+    const idx = list.findIndex(a => a.id === normalized.id);
+    if (idx >= 0) list[idx] = normalized;
+    else list.push(normalized);
+    memSet(KEYS.JAMB_ASSIGNMENTS, JSON.stringify(list));
+    await cloud.pushItem(KEYS.JAMB_ASSIGNMENTS, normalized.id, normalized);
+  },
+  deleteJambAssignment: async (id: string) => {
+    const beforeTs = Date.now();
+    const updated = storage.getJambAssignments().filter(a => a.id !== id);
+    memSet(KEYS.JAMB_ASSIGNMENTS, JSON.stringify(updated));
+    await cloud.deleteItem(KEYS.JAMB_ASSIGNMENTS, id);
+    const latestErr = cloud.getRecentErrors()[0];
+    if (latestErr && latestErr.timestamp >= beforeTs && latestErr.operation === `deleteItem(${KEYS.JAMB_ASSIGNMENTS}, ${id})`) {
+      await cloud.fetchLatestFromApi(true);
+      throw new Error('Server could not delete this JAMB lesson. Please try again.');
+    }
   },
 
   // --- EMAIL DISPATCH ---

@@ -6,6 +6,7 @@ import {
   MigrationDefinition,
   createVerifiedBackupPackage,
   isMarkedTestRecord,
+  resolveStartupSeedKeysToSync,
   runDatabaseIntegrityCheck,
   runSequentialMigrations,
   validateRestorePayload,
@@ -85,18 +86,27 @@ test('AES-256-GCM chunked backup package creates, verifies SHA-256, and detects 
 test('Sequential migrations preserve custom settings, prevent duplicates, and roll back cleanly on failure', () => {
   const keys = makeSampleStoreKeys();
 
-  // First run executes migrations 1 & 2
+  // First run executes migrations 1, 2, 3 & 4
   const firstRun = runSequentialMigrations({
     keys,
     actor: 'TestRunner',
   });
   assert.equal(firstRun.success, true);
-  assert.equal(firstRun.executedEntries.length, 2);
+  assert.equal(firstRun.executedEntries.length, 4);
   // Custom settings preserved, missing fields filled additively
   assert.equal(keys.ota_settings_v3.currentSession, '2026/2027');
   assert.equal(keys.ota_settings_v3.schoolStartTime, '07:55');
   assert.equal(keys.ota_settings_v3.periodDuration, 45);
   assert.equal((keys as any).ota_settings_v3.maxWeeklyPeriodsPerTeacher, 30);
+  // Migration 004 initializes JAMB containers additively with editable Mon–Fri & P1–P2 defaults
+  assert.deepEqual((keys as any).ota_jamb_config_v1, {
+    enabled: false,
+    days: [0, 1, 2, 3, 4],
+    periods: [0, 1],
+    allowNonAssociatedTeacherView: false,
+  });
+  assert.deepEqual((keys as any).ota_jamb_subjects_v1, []);
+  assert.deepEqual((keys as any).ota_jamb_assignments_v1, []);
 
   // Second run executes ZERO migrations (duplicate execution guard)
   const secondRun = runSequentialMigrations({
@@ -106,10 +116,10 @@ test('Sequential migrations preserve custom settings, prevent duplicates, and ro
   assert.equal(secondRun.success, true);
   assert.equal(secondRun.executedEntries.length, 0);
 
-  // Failing migration 3 must roll back keys to exact pre-migration state
+  // Failing migration 4 must roll back keys to exact pre-migration state
   const failingMigration: MigrationDefinition = {
-    migrationId: '003_simulated_failure',
-    version: 3,
+    migrationId: '004_simulated_failure',
+    version: 4,
     name: 'Simulated Partial Write Failure',
     description: 'Corrupts teachers then throws to test rollback.',
     affectedCollections: ['ota_teachers_v3'],
@@ -128,6 +138,50 @@ test('Sequential migrations preserve custom settings, prevent duplicates, and ro
   assert.equal(failedRun.rolledBack, true);
   assert.equal(keys.ota_teachers_v3.length, 1);
   assert.equal(keys.ota_teachers_v3[0].id, 't_real_1');
+});
+
+test('Migration 003 preserves deleted/custom subjects and startup seed guard blocks overwriting existing Firestore subjects', () => {
+  const keys: Record<string, any> = makeSampleStoreKeys();
+  keys.ota_subjects_v2 = [
+    { id: 'math_jss', name: 'Mathematics', code: 'MTH', category: 'JSS', level: 'JUNIOR', stream: 'ALL', isCore: true, defaultPeriodCount: 5 },
+    { id: 'pvs_custom_1', name: 'PVS', code: 'PVS', category: 'JSS', level: 'JUNIOR', stream: 'ALL', isCore: false, defaultPeriodCount: 2 },
+    { id: 'irs_crs_custom_2', name: 'IRS / CRS', code: 'REL', category: 'JSS', level: 'JUNIOR', stream: 'ALL', isCore: true, defaultPeriodCount: 2 },
+    { id: 'agric_fm_custom_3', name: 'Agric / FM', code: 'AF', category: 'SSS_SCIENCE', level: 'SENIOR', stream: 'SCIENCE', isCore: false, defaultPeriodCount: 4 },
+  ];
+
+  const migResult = runSequentialMigrations({ keys, actor: 'TestRunner' });
+  assert.equal(migResult.success, true);
+
+  // Deleted Yoruba ('yor_bc') must stay deleted, custom PVS untouched, IRS / CRS & Agric / FM upgraded cleanly
+  assert.equal(keys.ota_subjects_v2.length, 4);
+  assert.equal(keys.ota_subjects_v2.some((s: any) => s.id === 'yor_bc'), false);
+  assert.equal(keys.ota_subjects_v2.some((s: any) => s.id === 'pvs_custom_1'), true);
+  const irsCrs = keys.ota_subjects_v2.find((s: any) => s.id === 'irs_crs_custom_2');
+  assert.equal(irsCrs.allowCoTeaching, true);
+  assert.equal(irsCrs.maxTeachers, 2);
+  const agricFm = keys.ota_subjects_v2.find((s: any) => s.id === 'agric_fm_custom_3');
+  assert.equal(agricFm.allowCoTeaching, true);
+  assert.equal(agricFm.maxTeachers, 2);
+
+  // Startup seed guard: never sync if hydration failed
+  assert.deepEqual(
+    resolveStartupSeedKeysToSync({
+      hydrated: false,
+      hydratedDocIds: new Set(),
+      seededKeys: ['ota_subjects_v2', 'ota_classes'],
+    }),
+    []
+  );
+
+  // Startup seed guard: never overwrite existing Firestore ota_subjects_v2, only brand-new missing keys
+  assert.deepEqual(
+    resolveStartupSeedKeysToSync({
+      hydrated: true,
+      hydratedDocIds: new Set(['ota_subjects_v2', 'ota_teachers_v3']),
+      seededKeys: ['ota_subjects_v2', 'ota_rooms'],
+    }),
+    ['ota_rooms']
+  );
 });
 
 test('Explicit test-record detection avoids false positives on real teachers and validateRestorePayload blocks empty/corrupt restores', () => {

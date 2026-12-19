@@ -7,8 +7,10 @@ import {
 } from './clashDetection';
 import { detectGridConflicts, validateTimetable } from './generator';
 import { ConstraintSolver } from './constraint_solver';
+import { bindTeacherToTimetableGrid } from './teacherAutoBind';
+import { applyManualSlotPlacement, evaluateManualPlacement } from './manualPlacement';
 import { ALL_CLASSES, ALL_SUBJECTS } from '../constants';
-import { Teacher, TimetableGrid } from '../types';
+import { Subject, Teacher, TimetableGrid } from '../types';
 
 test('findTimetableClashes detects Interclash (teacher with 2+ classes at same time) including UUID hyphen IDs', () => {
   const uuidTeacherId = '11111111-2222-3333-4444-555555555555';
@@ -55,7 +57,7 @@ test('findTimetableClashes & validateTimetable detect Extraclash (2+ teachers or
     SS1A1: {
       1: {
         0: {
-          subjectId: 'fur_sci',
+          subjectId: 'math_sci',
           teacherId: 't_1',
           teacherIds: ['t_1', 't_2'],
         },
@@ -85,8 +87,8 @@ test('findTimetableClashes & validateTimetable detect Extraclash (2+ teachers or
   const ss1a1 = ALL_CLASSES.filter(c => c.id === 'SS1A1');
   const ssSciSubs = ALL_SUBJECTS.filter(s => s.category === 'SSS_SCIENCE');
   const teachers: Teacher[] = [
-    { id: 't_1', name: 'T1', username: 't1', recoveryCode: 'R1', subjectsTaught: ['fur_sci'], assignedClasses: ['SS1A1'], availability: {}, isCompleted: true },
-    { id: 't_2', name: 'T2', username: 't2', recoveryCode: 'R2', subjectsTaught: ['fur_sci'], assignedClasses: ['SS1A1'], availability: {}, isCompleted: true },
+    { id: 't_1', name: 'T1', username: 't1', recoveryCode: 'R1', subjectsTaught: ['math_sci'], assignedClasses: ['SS1A1'], availability: {}, isCompleted: true },
+    { id: 't_2', name: 'T2', username: 't2', recoveryCode: 'R2', subjectsTaught: ['math_sci'], assignedClasses: ['SS1A1'], availability: {}, isCompleted: true },
     { id: 't_3', name: 'T3', username: 't3', recoveryCode: 'R3', subjectsTaught: ['phy_sci'], assignedClasses: ['SS1A1'], availability: {}, isCompleted: true },
   ];
   const validation = validateTimetable(grid, ss1a1, ssSciSubs, teachers, false);
@@ -132,8 +134,8 @@ test('checkTeacherBusyAtSlot & validateAutomatedSwap block clashing manual edits
   assert.match(clashingSwap.error || '', /Interclash/);
 });
 
-test('ConstraintSolver enforces 0 Interclash & 0 Extraclash even on PARALLEL_SUBJECTS and clashing manual locks', async () => {
-  const parallelSub = ALL_SUBJECTS.find(s => s.id === 'fur_sci')!;
+test('ConstraintSolver enforces 0 Interclash & 0 Extraclash even on single-teacher subjects and clashing manual locks', async () => {
+  const parallelSub = ALL_SUBJECTS.find(s => s.id === 'phy_sci')!;
   const classes = ALL_CLASSES.filter(c => c.id === 'SS1A1' || c.id === 'SS1A2');
   const teachers: Teacher[] = [
     {
@@ -141,7 +143,7 @@ test('ConstraintSolver enforces 0 Interclash & 0 Extraclash even on PARALLEL_SUB
       name: 'Teacher Fur 1',
       username: 'fur1',
       recoveryCode: 'R1',
-      subjectsTaught: ['fur_sci'],
+      subjectsTaught: ['phy_sci'],
       assignedClasses: ['SS1A1', 'SS1A2'],
       availability: {},
       isCompleted: true,
@@ -151,7 +153,7 @@ test('ConstraintSolver enforces 0 Interclash & 0 Extraclash even on PARALLEL_SUB
       name: 'Teacher Fur 2',
       username: 'fur2',
       recoveryCode: 'R2',
-      subjectsTaught: ['fur_sci'],
+      subjectsTaught: ['phy_sci'],
       assignedClasses: ['SS1A1', 'SS1A2'],
       availability: {},
       isCompleted: true,
@@ -163,7 +165,7 @@ test('ConstraintSolver enforces 0 Interclash & 0 Extraclash even on PARALLEL_SUB
     SS1A1: {
       0: {
         0: {
-          subjectId: 'fur_sci',
+          subjectId: 'phy_sci',
           teacherId: 't_fur_1',
           teacherIds: ['t_fur_1', 't_fur_2'],
           isManual: true,
@@ -174,7 +176,7 @@ test('ConstraintSolver enforces 0 Interclash & 0 Extraclash even on PARALLEL_SUB
     SS1A2: {
       0: {
         0: {
-          subjectId: 'fur_sci',
+          subjectId: 'phy_sci',
           teacherId: 't_fur_1',
           teacherIds: ['t_fur_1'],
           isManual: true,
@@ -198,3 +200,280 @@ test('ConstraintSolver enforces 0 Interclash & 0 Extraclash even on PARALLEL_SUB
   assert.equal(clashReport.extraclashMultiSubject.length, 0, clashReport.summaryMessages.join('; '));
   assert.equal(clashReport.hasClashes, false);
 });
+
+test('Dual-teacher IRS / CRS slots allow 2 co-teachers cleanly while blocking 3rd teacher and enforcing Interclash', () => {
+  const customIrsCrs: Subject = {
+    id: 'irs_crs_custom',
+    name: 'IRS / CRS',
+    code: 'REL',
+    category: 'JSS',
+    level: 'JUNIOR',
+    stream: 'ALL',
+    isCore: true,
+    defaultPeriodCount: 2,
+    allowCoTeaching: true,
+    maxTeachers: 2,
+  };
+  const catalog = [...ALL_SUBJECTS, customIrsCrs];
+  const teachers: Teacher[] = [
+    {
+      id: 't_irs',
+      name: 'Mallam Ibrahim',
+      username: 'ibrahim',
+      recoveryCode: 'R1',
+      subjectsTaught: ['rel_jss', 'irs_crs_custom'],
+      assignedClasses: ['JS1A', 'JS1B'],
+      classSubjects: { JS1A: ['rel_jss', 'irs_crs_custom'], JS1B: ['irs_crs_custom'] },
+      availability: {},
+      isCompleted: true,
+    },
+    {
+      id: 't_crs',
+      name: 'Pastor Grace',
+      username: 'grace',
+      recoveryCode: 'R2',
+      subjectsTaught: ['rel_jss', 'irs_crs_custom'],
+      assignedClasses: ['JS1A', 'JS1B'],
+      classSubjects: { JS1A: ['rel_jss', 'irs_crs_custom'], JS1B: ['irs_crs_custom'] },
+      availability: {},
+      isCompleted: true,
+    },
+    {
+      id: 't_extra',
+      name: 'Extra Religious Teacher',
+      username: 'extra_rel',
+      recoveryCode: 'R3',
+      subjectsTaught: ['rel_jss'],
+      assignedClasses: ['JS1A'],
+      availability: {},
+      isCompleted: true,
+    },
+  ];
+
+  // 1. Both IRS & CRS co-teachers in JS1A (built-in rel_jss & custom irs_crs_custom) -> 0 clashes!
+  const validDualGrid: TimetableGrid = {
+    JS1A: {
+      0: {
+        0: { subjectId: 'rel_jss', teacherId: 't_irs', teacherIds: ['t_irs', 't_crs'] },
+        1: { subjectId: 'irs_crs_custom', teacherId: 't_irs', teacherIds: ['t_irs', 't_crs'] },
+      },
+    },
+  };
+  const validReport = findTimetableClashes(validDualGrid, ALL_CLASSES, teachers, catalog);
+  assert.equal(validReport.hasClashes, false, validReport.summaryMessages.join('; '));
+
+  // 2. Adding a 3rd teacher triggers EXTRA_CLASH_MULTI_TEACHER
+  const overbookedGrid: TimetableGrid = {
+    JS1A: {
+      0: {
+        0: { subjectId: 'irs_crs_custom', teacherId: 't_irs', teacherIds: ['t_irs', 't_crs', 't_extra'] },
+      },
+    },
+  };
+  const overbookedReport = findTimetableClashes(overbookedGrid, ALL_CLASSES, teachers, catalog);
+  assert.equal(overbookedReport.hasClashes, true);
+  assert.equal(overbookedReport.extraclashMultiTeacher.length, 1);
+
+  // 3. Co-teacher double-booked in another class at the same period triggers INTER_CLASH
+  const interclashGrid: TimetableGrid = {
+    JS1A: {
+      0: {
+        0: { subjectId: 'irs_crs_custom', teacherId: 't_irs', teacherIds: ['t_irs', 't_crs'] },
+      },
+    },
+    JS1B: {
+      0: {
+        0: { subjectId: 'irs_crs_custom', teacherId: 't_crs', teacherIds: ['t_crs'] },
+      },
+    },
+  };
+  const interclashReport = findTimetableClashes(interclashGrid, ALL_CLASSES, teachers, catalog);
+  assert.equal(interclashReport.hasClashes, true);
+  assert.equal(interclashReport.interclashes.length, 1);
+  assert.equal(interclashReport.interclashes[0].teacherId, 't_crs');
+
+  // 4. teacherAutoBind binds 2nd IRS / CRS co-teacher onto single-teacher slot, skips standard single-teacher slots
+  const singleSlotGrid: TimetableGrid = {
+    JS1A: {
+      0: {
+        2: { subjectId: 'irs_crs_custom', teacherId: 't_irs', teacherIds: ['t_irs'] },
+        3: { subjectId: 'math_jss', teacherId: 't_irs', teacherIds: ['t_irs'] },
+      },
+    },
+  };
+  const autoBindRes = bindTeacherToTimetableGrid({
+    grid: singleSlotGrid,
+    teacher: {
+      id: 't_crs',
+      name: 'Pastor Grace',
+      subjectsTaught: ['irs_crs_custom', 'math_jss'],
+      assignedClasses: ['JS1A'],
+      classSubjects: { JS1A: ['irs_crs_custom', 'math_jss'] },
+    },
+    classes: ALL_CLASSES,
+    subjects: catalog,
+  });
+  assert.equal(autoBindRes.updated, true);
+  assert.equal(autoBindRes.boundSlotsCount, 1);
+  assert.deepEqual(autoBindRes.grid.JS1A[0][2].teacherIds, ['t_irs', 't_crs']);
+  assert.deepEqual(autoBindRes.grid.JS1A[0][3].teacherIds, ['t_irs']);
+
+  // 5. manualPlacement evaluates & applies both primary and co-teacher cleanly
+  const js1a = ALL_CLASSES.filter(c => c.id === 'JS1A');
+  const evalClean = evaluateManualPlacement({
+    grid: {},
+    classId: 'JS1A',
+    day: 1,
+    period: 0,
+    subjectId: 'irs_crs_custom',
+    teacherId: 't_irs',
+    coTeacherId: 't_crs',
+    classes: js1a,
+    teachers,
+    subjects: catalog,
+    rooms: [],
+    periodsPerDay: 8,
+  });
+  assert.equal(evalClean.hasCritical, false);
+
+  const placedGrid = applyManualSlotPlacement({}, {
+    classId: 'JS1A',
+    day: 1,
+    period: 0,
+    subjectId: 'irs_crs_custom',
+    teacherId: 't_irs',
+    coTeacherId: 't_crs',
+    classes: js1a,
+    periodsPerDay: 8,
+  });
+  assert.deepEqual(placedGrid.JS1A[1][0]?.teacherIds, ['t_irs', 't_crs']);
+});
+
+test('Dual-teacher Agric / FM slots allow 2 co-teachers cleanly while blocking 3rd teacher and keeping standalone subjects at 1', () => {
+  const customAgricFm: Subject = {
+    id: 'agric_fm_custom',
+    name: 'Agric / FM',
+    code: 'AF',
+    category: 'SSS_SCIENCE',
+    level: 'SENIOR',
+    stream: 'SCIENCE',
+    isCore: false,
+    defaultPeriodCount: 4,
+  };
+  const standaloneAgric: Subject = {
+    id: 'agric_solo',
+    name: 'Agricultural Science',
+    code: 'AGR',
+    category: 'SSS_SCIENCE',
+    level: 'SENIOR',
+    stream: 'SCIENCE',
+    isCore: false,
+    defaultPeriodCount: 3,
+  };
+  const standaloneFm: Subject = {
+    id: 'fm_solo',
+    name: 'Further Mathematics',
+    code: 'FM',
+    category: 'SSS_SCIENCE',
+    level: 'SENIOR',
+    stream: 'SCIENCE',
+    isCore: false,
+    defaultPeriodCount: 3,
+  };
+  const catalog = [...ALL_SUBJECTS, customAgricFm, standaloneAgric, standaloneFm];
+  const teachers: Teacher[] = [
+    {
+      id: 't_agric',
+      name: 'Mr. Bello',
+      username: 'bello',
+      recoveryCode: 'R1',
+      subjectsTaught: ['fur_sci', 'agric_fm_custom', 'agric_solo'],
+      assignedClasses: ['SS1A1', 'SS1A2'],
+      classSubjects: { SS1A1: ['fur_sci', 'agric_fm_custom', 'agric_solo'], SS1A2: ['agric_fm_custom'] },
+      availability: {},
+      isCompleted: true,
+    },
+    {
+      id: 't_fm',
+      name: 'Mrs. Okafor',
+      username: 'okafor',
+      recoveryCode: 'R2',
+      subjectsTaught: ['fur_sci', 'agric_fm_custom', 'fm_solo'],
+      assignedClasses: ['SS1A1', 'SS1A2'],
+      classSubjects: { SS1A1: ['fur_sci', 'agric_fm_custom', 'fm_solo'], SS1A2: ['agric_fm_custom'] },
+      availability: {},
+      isCompleted: true,
+    },
+    {
+      id: 't_third',
+      name: 'Third Teacher',
+      username: 'third',
+      recoveryCode: 'R3',
+      subjectsTaught: ['fur_sci', 'agric_fm_custom'],
+      assignedClasses: ['SS1A1'],
+      availability: {},
+      isCompleted: true,
+    },
+  ];
+
+  // Built-in fur_sci & custom "Agric / FM" allow 2 teachers with 0 clashes
+  const validDualGrid: TimetableGrid = {
+    SS1A1: {
+      0: {
+        0: { subjectId: 'fur_sci', teacherId: 't_agric', teacherIds: ['t_agric', 't_fm'] },
+        1: { subjectId: 'agric_fm_custom', teacherId: 't_agric', teacherIds: ['t_agric', 't_fm'] },
+      },
+    },
+  };
+  assert.equal(findTimetableClashes(validDualGrid, ALL_CLASSES, teachers, catalog).hasClashes, false);
+
+  // 3 teachers on Agric / FM triggers EXTRA_CLASH_MULTI_TEACHER
+  const overbookedGrid: TimetableGrid = {
+    SS1A1: {
+      0: {
+        0: { subjectId: 'agric_fm_custom', teacherId: 't_agric', teacherIds: ['t_agric', 't_fm', 't_third'] },
+      },
+    },
+  };
+  const overbooked = findTimetableClashes(overbookedGrid, ALL_CLASSES, teachers, catalog);
+  assert.equal(overbooked.extraclashMultiTeacher.length, 1);
+
+  // Standalone Agricultural Science or Further Mathematics stays single-teacher only
+  const soloGrid: TimetableGrid = {
+    SS1A1: {
+      0: {
+        0: { subjectId: 'agric_solo', teacherId: 't_agric', teacherIds: ['t_agric', 't_fm'] },
+        1: { subjectId: 'fm_solo', teacherId: 't_agric', teacherIds: ['t_agric', 't_fm'] },
+      },
+    },
+  };
+  const soloReport = findTimetableClashes(soloGrid, ALL_CLASSES, teachers, catalog);
+  assert.equal(soloReport.extraclashMultiTeacher.length, 2);
+
+  // teacherAutoBind binds 2nd co-teacher to Agric / FM while skipping standalone Agric
+  const bindRes = bindTeacherToTimetableGrid({
+    grid: {
+      SS1A1: {
+        0: {
+          2: { subjectId: 'agric_fm_custom', teacherId: 't_agric', teacherIds: ['t_agric'] },
+          3: { subjectId: 'agric_solo', teacherId: 't_agric', teacherIds: ['t_agric'] },
+        },
+      },
+    },
+    teacher: {
+      id: 't_fm',
+      name: 'Mrs. Okafor',
+      subjectsTaught: ['agric_fm_custom', 'agric_solo'],
+      assignedClasses: ['SS1A1'],
+      classSubjects: { SS1A1: ['agric_fm_custom', 'agric_solo'] },
+    },
+    classes: ALL_CLASSES,
+    subjects: catalog,
+  });
+  assert.equal(bindRes.updated, true);
+  assert.equal(bindRes.boundSlotsCount, 1);
+  assert.deepEqual(bindRes.grid.SS1A1[0][2].teacherIds, ['t_agric', 't_fm']);
+  assert.deepEqual(bindRes.grid.SS1A1[0][3].teacherIds, ['t_agric']);
+});
+
+

@@ -4,7 +4,7 @@ import {
   CURRENT_APP_VERSION,
   CURRENT_BUILD_NUMBER,
   CURRENT_VERSION_NAME,
-  SENTINEL_RELEASE,
+  LATEST_RELEASE,
 } from '../services/versioning';
 import { ReleaseRecord } from '../types';
 import { storage } from '../services/storage';
@@ -45,9 +45,9 @@ export const AboutUsModal: React.FC<Props> = ({
       const published = Array.isArray(res.releases)
         ? res.releases.find((r) => !r.isHistoricalIncomplete && r.status === 'PUBLISHED')
         : null;
-      setInternalWhatsNewRelease(published || SENTINEL_RELEASE);
+      setInternalWhatsNewRelease(published || LATEST_RELEASE);
     } catch {
-      setInternalWhatsNewRelease(SENTINEL_RELEASE);
+      setInternalWhatsNewRelease(LATEST_RELEASE);
     }
   };
 

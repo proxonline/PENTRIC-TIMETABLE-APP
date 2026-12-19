@@ -290,6 +290,97 @@ export function isTeacherQualifiedForSubject(teacher: Teacher, sub: Subject): bo
   });
 }
 
+/**
+ * Checks whether a subject represents a concurrent split/co-taught subject pair
+ * where 2 teachers teach parallel groups simultaneously in the same class period:
+ * - IRS / CRS (Islamic & Christian Religious Studies: `rel_jss`, `rel_bc`, etc.)
+ * - Agric / FM (Agricultural Science & Further Mathematics: `fur_sci`, `Agric / FM`, etc.)
+ */
+export function isDualTeacherReligiousSubject(
+  subject?: Partial<Subject> | null,
+  subjectIdOrCode?: string
+): boolean {
+  if (subject?.allowCoTeaching === true || (typeof subject?.maxTeachers === 'number' && subject.maxTeachers >= 2)) {
+    return true;
+  }
+
+  const id = (subject?.id || subjectIdOrCode || '').trim().toLowerCase();
+  const code = (subject?.code || '').trim().toUpperCase();
+  const name = (subject?.name || '').trim().toUpperCase();
+
+  if (id === 'rel_jss' || id === 'rel_bc' || id === 'fur_sci') {
+    return true;
+  }
+
+  const hay = `${id.toUpperCase()} ${code} ${name}`;
+
+  // Dual Religious Studies pair: IRS / CRS
+  const hasIrs = /\bIRS\b/.test(hay) || hay.includes('ISLAMIC');
+  const hasCrs = /\bCRS\b/.test(hay) || /\bCRK\b/.test(hay) || hay.includes('CHRISTIAN');
+  if (hasIrs && hasCrs) {
+    return true;
+  }
+  if (/IRS\s*[\/&,\-]\s*CRS|CRS\s*[\/&,\-]\s*IRS/i.test(hay)) {
+    return true;
+  }
+
+  // Dual Agric / Further Maths pair: Agric / FM, Further Maths / Agric, AGR/FM, FM/AGRIC, etc.
+  const hasAgric = /\bAGRIC(?:ULTUR(?:E|AL))?\b/.test(hay) || /\bAGR\b/.test(hay);
+  const hasFm =
+    /\bFM\b/.test(hay) ||
+    /\bF\.?\s*M\.?\b/.test(hay) ||
+    /\bF\/M\b/.test(hay) ||
+    /\bFURT(?:HER)?\b/.test(hay) ||
+    /FURTHER\s+MATH(?:S|EMATICS)?/.test(hay);
+  if (hasAgric && hasFm) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Maximum simultaneous teachers permitted in one class slot (2 for IRS / CRS and Agric / FM, 1 for standard subjects).
+ */
+export function getMaxTeachersPerSubjectSlot(
+  subject?: Partial<Subject> | null,
+  subjectIdOrCode?: string
+): number {
+  if (typeof subject?.maxTeachers === 'number' && subject.maxTeachers >= 2) {
+    return Math.min(2, Math.floor(subject.maxTeachers));
+  }
+  return isDualTeacherReligiousSubject(subject, subjectIdOrCode) ? 2 : 1;
+}
+
+/**
+ * Checks whether a teacher has already selected a subject in a specific class,
+ * respecting per-class assignments when configured and matching IDs/codes/names safely.
+ */
+export function isTeacherAssignedToSubjectInClass(
+  teacher: Partial<Teacher>,
+  classId: string,
+  subject: Pick<Subject, 'id' | 'code' | 'name'>
+): boolean {
+  if (!teacher || !Array.isArray(teacher.assignedClasses) || !teacher.assignedClasses.includes(classId)) {
+    return false;
+  }
+  const subsForClass = teacher.classSubjects?.[classId] ?? teacher.subjectsTaught ?? [];
+  if (!Array.isArray(subsForClass) || subsForClass.length === 0) return false;
+
+  const subIdUpper = (subject.id || '').trim().toUpperCase();
+  const subCodeUpper = (subject.code || '').trim().toUpperCase();
+  const subNameUpper = (subject.name || '').trim().toUpperCase();
+
+  return subsForClass.some(tok => {
+    if (!tok || typeof tok !== 'string') return false;
+    const clean = tok.trim().toUpperCase();
+    if (clean === subIdUpper) return true;
+    if (subCodeUpper && clean === subCodeUpper) return true;
+    if (subNameUpper && clean === subNameUpper) return true;
+    return false;
+  });
+}
+
 export interface ClassLoadInfo {
   classId: string;
   className: string;

@@ -2,17 +2,19 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { storage } from '../services/storage';
 import { generateTimetable, detectGridConflicts } from '../services/generator';
-import { getEligibleSubjectsForClass, isSubjectEligibleForClass, getSubjectStream, getClassStream, getSubjectTargetClasses, computeClassesWeeklyLoadSummary, formatSubjectScopeLabel } from '../services/curriculum_eligibility';
-import { checkTeacherBusyAtSlot, findTimetableClashes, validateAutomatedSwap } from '../services/clashDetection';
+import { getEligibleSubjectsForClass, isSubjectEligibleForClass, getSubjectStream, getClassStream, getSubjectTargetClasses, computeClassesWeeklyLoadSummary, formatSubjectScopeLabel, isDualTeacherReligiousSubject, isTeacherAssignedToSubjectInClass } from '../services/curriculum_eligibility';
+import { checkTeacherBusyAtSlot, extractUniqueCellTeacherIds, findTimetableClashes, validateAutomatedSwap } from '../services/clashDetection';
 import { evaluateManualPlacement } from '../services/manualPlacement';
 import { ALL_CLASSES, ALL_SUBJECTS, DAYS, TIMETABLE_CONFIG } from '../constants';
-import { LogEntry, TimetableGrid as GridType, Teacher, SwapRequest, AdminUser, AdminTier, AppNotification, Class, Subject, AppSettings, ChatMessage, Conflict, Availability, OptimizationGoal, DistributionMode, ReasoningReport, Room, TeacherAbsence, AuditLogEntry, AcademicLevel, SlotBudgetInfo, AIFixSuggestion, TimetableMetadata, ClassCompletionStatus, ClassAuditReport, ClassSubjectAudit, ReleaseRecord } from '../types';
+import { LogEntry, TimetableGrid as GridType, Teacher, SwapRequest, AdminUser, AdminTier, AppNotification, Class, Subject, AppSettings, ChatMessage, Conflict, Availability, OptimizationGoal, DistributionMode, ReasoningReport, Room, TeacherAbsence, AuditLogEntry, AcademicLevel, SlotBudgetInfo, AIFixSuggestion, TimetableMetadata, ClassCompletionStatus, ClassAuditReport, ClassSubjectAudit, ReleaseRecord, JambConfig, JambSubject, JambAssignment } from '../types';
 import { buildBellSchedule } from '../services/bellSchedule';
 import { buildPersonalTeacherTimetable } from '../services/teacherDashboardUtils';
-import { SENTINEL_RELEASE } from '../services/versioning';
+import { DEFAULT_JAMB_CONFIG, projectJambOntoClassGrid } from '../services/jamb';
+import { LATEST_RELEASE } from '../services/versioning';
 import { auditTimetableSchedule, suggestConflictFix, analyzeTimetableLightningFast } from '../services/ai';
 import { TimetableGrid } from './TimetableGrid';
 import { ManualTimetableBuilder } from './ManualTimetableBuilder';
+import { JambManagementView } from './JambManagementView';
 import { UserGuide } from './UserGuide';
 import { LogViewer } from './LogViewer';
 import { AboutUsModal } from './AboutUsModal';
@@ -97,6 +99,7 @@ const MENU_ITEMS = [
   { id: 'SUBJECTS', label: 'Curriculum', icon: BookOpen },
   { id: 'TEACHERS', label: 'Faculty', icon: Users },
   { id: 'TIMETABLE', label: 'Master Schedule', icon: Calendar },
+  { id: 'JAMB', label: 'JAMB Lessons', icon: GraduationCap },
   { id: 'CONFLICT_ANALYTICS', label: 'Conflict Analytics', icon: BarChart3 },
   { id: 'REQUESTS', label: 'Requests', icon: RotateCcw },
   { id: 'ABSENCES', label: 'Absences & Subs', icon: UserX },
@@ -120,7 +123,7 @@ const NAV_GROUPS: { id: string; label: string; icon: any; itemIds: string[] }[] 
     id: 'TIMETABLE_OPERATIONS',
     label: 'Timetable',
     icon: Calendar,
-    itemIds: ['TIMETABLE', 'CONFLICT_ANALYTICS', 'REQUESTS', 'ABSENCES']
+    itemIds: ['TIMETABLE', 'JAMB', 'CONFLICT_ANALYTICS', 'REQUESTS', 'ABSENCES']
   },
   {
     id: 'COMMUNICATIONS',
@@ -172,6 +175,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   const [absences, setAbsences] = useState<TeacherAbsence[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [auditSearch, setAuditSearch] = useState('');
+  const [jambConfig, setJambConfig] = useState<JambConfig>(() => storage.getJambConfig());
+  const [jambSubjects, setJambSubjects] = useState<JambSubject[]>(() => storage.getJambSubjects());
+  const [jambAssignments, setJambAssignments] = useState<JambAssignment[]>(() => storage.getJambAssignments());
+  const [showJambOverlay, setShowJambOverlay] = useState<boolean>(true);
   
   const currentSchool = storage.getCurrentSchool() || { id: 'ota_total_academy', name: 'OTA Total Academy', code: 'OTA' };
   const devTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
@@ -414,7 +421,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   const [generationProgress, setGenerationProgress] = useState(0);
   const [generationStatus, setGenerationStatus] = useState('');
   const [showCellEditModal, setShowCellEditModal] = useState<{d: number, p: number, cell: any} | null>(null);
-  const [cellEditForm, setCellEditForm] = useState<{subjectId: string, teacherId: string, roomId?: string}>({subjectId: '', teacherId: '', roomId: ''});
+  const [cellEditForm, setCellEditForm] = useState<{subjectId: string, teacherId: string, coTeacherId?: string, roomId?: string}>({subjectId: '', teacherId: '', coTeacherId: '', roomId: ''});
   const [modalType, setModalType] = useState<'ADMIN' | 'CLASS' | 'SUBJECT' | 'TEACHER' | null>(null);
   const [confirmSystemReset, setConfirmSystemReset] = useState(false);
   const bellSchedule = useMemo(() => buildBellSchedule(settings), [settings]);
@@ -857,6 +864,24 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       prev[K.CHAT] = vChat;
       setChatMessages(storage.getChatMessages());
     }
+
+    const vJambConfig = storage.getKeyVersion(K.JAMB_CONFIG);
+    if (prev[K.JAMB_CONFIG] !== vJambConfig) {
+      prev[K.JAMB_CONFIG] = vJambConfig;
+      setJambConfig(storage.getJambConfig());
+    }
+
+    const vJambSubjects = storage.getKeyVersion(K.JAMB_SUBJECTS);
+    if (prev[K.JAMB_SUBJECTS] !== vJambSubjects) {
+      prev[K.JAMB_SUBJECTS] = vJambSubjects;
+      setJambSubjects(storage.getJambSubjects());
+    }
+
+    const vJambAssignments = storage.getKeyVersion(K.JAMB_ASSIGNMENTS);
+    if (prev[K.JAMB_ASSIGNMENTS] !== vJambAssignments) {
+      prev[K.JAMB_ASSIGNMENTS] = vJambAssignments;
+      setJambAssignments(storage.getJambAssignments());
+    }
   };
 
   const handleSaveMandatoryPassword = async (e: React.FormEvent) => {
@@ -1099,18 +1124,23 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
           });
           return;
       }
+      if (type === 'TEACHER' || type === 'ADMIN') {
+          setEntityForm({ ...item, password: '' });
+          return;
+      }
       setEntityForm({...item}); // Spread to avoid mutation
   };
 
-  const handleEntitySave = () => {
+  const handleEntitySave = async () => {
       const trimmedName = (entityForm.name || '').trim();
       if (!trimmedName) {
           showToast('Please enter a name before saving.', 'ALERT');
           return;
       }
 
-      // Logic to preserve ID if editing, or create new if adding
-      const id = entityForm.id || trimmedName.toLowerCase().replace(/\s+/g, '_') + '_' + Date.now();
+      // Logic to preserve ID if editing, or create sanitized ID if adding
+      const cleanBaseId = trimmedName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'item';
+      const id = entityForm.id || `${cleanBaseId}_${Date.now()}`;
       
       if (modalType === 'TEACHER') {
           // Preserve existing data if editing, otherwise defaults
@@ -1126,12 +1156,15 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
               showToast('Please enter a password (at least 4 characters) for the new teacher.', 'ALERT');
               return;
           }
+          if (existing && cleanPassword && cleanPassword.length < 4) {
+              showToast('New password must be at least 4 characters long.', 'ALERT');
+              return;
+          }
           const randomRecovery = Array.from({ length: 6 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join('');
           const teacherData: Teacher = {
               ...(existing || {
                   id, 
                   username: entityForm.username || trimmedName.toLowerCase().replace(/\s+/g, ''),
-                  password: cleanPassword!,
                   recoveryCode: randomRecovery,
                   isCompleted: false,
                   subjectsTaught: [],
@@ -1147,9 +1180,22 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
               name: trimmedName,
               username: entityForm.username || existing?.username || trimmedName.toLowerCase().replace(/\s+/g, ''),
               maxPeriodsPerWeek,
-              ...(cleanPassword ? { password: cleanPassword } : {}),
           };
-          storage.saveTeacher(teacherData);
+          delete (teacherData as any).password;
+          await storage.saveTeacher(teacherData);
+          if (cleanPassword) {
+              const passRes = await storage.updateTeacherPassword(teacherData.id, cleanPassword);
+              if (!passRes.ok) {
+                  showToast(passRes.error || 'Teacher saved, but password could not be updated.', 'ALERT');
+                  loadData();
+                  return;
+              }
+              setModalType(null);
+              setEntityForm({});
+              showToast(`Saved "${teacherData.name}" and updated their password.`, 'SUCCESS');
+              loadData();
+              return;
+          }
       }
       else if (modalType === 'CLASS') {
           const level: AcademicLevel = entityForm.level || (entityForm.category === 'JSS' || entityForm.category === 'JUNIOR' ? 'JUNIOR' : 'SENIOR');
@@ -1187,10 +1233,17 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
               return;
           }
 
+          const resolvedCode = (entityForm.code || trimmedName.substring(0, 4)).trim().toUpperCase();
+          const existingSubject = subjects.find(s => s.id === entityForm.id);
+          const isDualReligious =
+              entityForm.allowCoTeaching === true ||
+              existingSubject?.allowCoTeaching === true ||
+              isDualTeacherReligiousSubject({ id, name: trimmedName, code: resolvedCode });
+
           storage.saveSubject({ 
               id, 
               name: trimmedName, 
-              code: (entityForm.code || trimmedName.substring(0, 4)).trim().toUpperCase(),
+              code: resolvedCode,
               category: level, 
               level,
               stream,
@@ -1200,7 +1253,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
               periodsPerWeek: defaultPeriodCount,
               maxPerDay,
               preferredTeacherId: entityForm.preferredTeacherId || undefined,
-              color: entityForm.color
+              color: entityForm.color,
+              ...(isDualReligious ? { allowCoTeaching: true, maxTeachers: 2 } : {}),
           });
       }
       else if (modalType === 'ADMIN') {
@@ -1403,9 +1457,23 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
           return;
       }
       const targetGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : grid;
+      if (showJambOverlay && jambConfig.enabled) {
+          const jambAtSlot = jambAssignments.find(a => a.day === d && a.period === p && a.classIds.includes(selectedClassId));
+          if (jambAtSlot) {
+              setActiveView('JAMB');
+              showToast('Opened JAMB Lessons so you can edit or delete this lesson.', 'INFO');
+              return;
+          }
+      }
       const cell = targetGrid?.[selectedClassId]?.[d]?.[p];
+      const existingTeachers = extractUniqueCellTeacherIds(cell);
       setShowCellEditModal({ d, p, cell });
-      setCellEditForm({ subjectId: cell?.subjectId || '', teacherId: cell?.teacherId || '', roomId: cell?.roomId || '' });
+      setCellEditForm({
+          subjectId: cell?.subjectId || '',
+          teacherId: existingTeachers[0] || cell?.teacherId || '',
+          coTeacherId: existingTeachers[1] || '',
+          roomId: cell?.roomId || ''
+      });
   };
 
   const handleSaveCell = async () => {
@@ -1430,7 +1498,15 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
           };
       } else if (cellEditForm.subjectId && cellEditForm.subjectId !== '') {
           const isFree = cellEditForm.subjectId === 'FREE';
+          const editSubObj = subjects.find(s => s.id === cellEditForm.subjectId);
+          const isDualReligious = !isFree && isDualTeacherReligiousSubject(editSubObj, cellEditForm.subjectId);
           const resolvedTeacherId = isFree ? 'SYSTEM' : (cellEditForm.teacherId || 'SYSTEM');
+          const resolvedCoTeacherId = (
+              isDualReligious &&
+              cellEditForm.coTeacherId &&
+              cellEditForm.coTeacherId !== 'SYSTEM' &&
+              cellEditForm.coTeacherId !== resolvedTeacherId
+          ) ? cellEditForm.coTeacherId : '';
 
           if (!isFree && resolvedTeacherId !== 'SYSTEM') {
               const busyCheck = checkTeacherBusyAtSlot(newGrid, resolvedTeacherId, d, p, selectedClassId, classes);
@@ -1444,10 +1520,28 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
               }
           }
 
+          if (resolvedCoTeacherId) {
+              const coBusyCheck = checkTeacherBusyAtSlot(newGrid, resolvedCoTeacherId, d, p, selectedClassId, classes);
+              if (coBusyCheck.busy) {
+                  const coTeacherName = teachers.find(t => t.id === resolvedCoTeacherId)?.name || resolvedCoTeacherId;
+                  showToast(
+                      `Interclash blocked: Co-teacher ${coTeacherName} is already teaching ${coBusyCheck.conflictingClassNames.join(', ')} on ${DAYS[d]} P${p + 1}.`,
+                      'ALERT'
+                  );
+                  return;
+              }
+          }
+
+          const resolvedTeacherIds = resolvedCoTeacherId && resolvedTeacherId !== 'SYSTEM'
+              ? [resolvedTeacherId, resolvedCoTeacherId]
+              : resolvedCoTeacherId
+                  ? [resolvedCoTeacherId]
+                  : [resolvedTeacherId];
+
           newGrid[selectedClassId][d][p] = {
               subjectId: cellEditForm.subjectId,
-              teacherId: resolvedTeacherId,
-              teacherIds: [resolvedTeacherId],
+              teacherId: resolvedTeacherIds[0],
+              teacherIds: resolvedTeacherIds,
               roomId: isFree ? undefined : (cellEditForm.roomId || undefined),
               isManual: true,
               classId: selectedClassId
@@ -1504,6 +1598,42 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   const [adminPassStatus, setAdminPassStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [isUpdatingAdminPass, setIsUpdatingAdminPass] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
+
+  // Admin Reset Teacher Password State
+  const [teacherPassTarget, setTeacherPassTarget] = useState<Teacher | null>(null);
+  const [teacherPassForm, setTeacherPassForm] = useState({ newPassword: '', confirmPassword: '' });
+  const [showTeacherPassPlain, setShowTeacherPassPlain] = useState(false);
+  const [teacherPassStatus, setTeacherPassStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [isUpdatingTeacherPass, setIsUpdatingTeacherPass] = useState(false);
+
+  const handleResetTeacherPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!teacherPassTarget) return;
+    setTeacherPassStatus(null);
+    const cleanNew = teacherPassForm.newPassword.trim();
+    if (cleanNew.length < 4) {
+      setTeacherPassStatus({ type: 'error', message: 'New password must be at least 4 characters long.' });
+      return;
+    }
+    if (cleanNew !== teacherPassForm.confirmPassword.trim()) {
+      setTeacherPassStatus({ type: 'error', message: 'Passwords do not match.' });
+      return;
+    }
+    setIsUpdatingTeacherPass(true);
+    try {
+      const res = await storage.updateTeacherPassword(teacherPassTarget.id, cleanNew);
+      if (!res.ok) {
+        setTeacherPassStatus({ type: 'error', message: res.error || 'Could not update teacher password.' });
+        return;
+      }
+      setTeacherPassStatus({ type: 'success', message: `Password updated for ${teacherPassTarget.name}. They can sign in with it now.` });
+      showToast(`Password updated for ${teacherPassTarget.name}!`, 'SUCCESS');
+      setTeacherPassForm({ newPassword: '', confirmPassword: '' });
+      loadData();
+    } finally {
+      setIsUpdatingTeacherPass(false);
+    }
+  };
 
   const handleUpdateAdminPassword = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1670,7 +1800,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 {NAV_GROUPS.map(group => {
                     const visibleItems = group.itemIds.map(id => MENU_ITEMS.find(m => m.id === id)!).filter(item => {
                         if (!item) return false;
-                        if (currentUser.tier === 'SUPPORT_ADMIN' && !['TIMETABLE','TEACHERS','CLASSES'].includes(item.id)) return false;
+                        if (currentUser.tier === 'SUPPORT_ADMIN' && !['TIMETABLE','JAMB','TEACHERS','CLASSES'].includes(item.id)) return false;
                         if (currentUser.tier === 'DEPT_ADMIN' && ['ADMINS','SETTINGS','REPORTS'].includes(item.id)) return false;
                         if (currentUser.tier === 'ACADEMIC_ADMIN' && ['ADMINS','SETTINGS'].includes(item.id)) return false;
                         return true;
@@ -2307,9 +2437,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 onOpenWhatsNew={async () => {
                                     try {
                                         const res = await storage.fetchWhatsNew();
-                                        setWhatsNewPreviewRelease(res?.latestRelease || res?.latestPendingRelease || SENTINEL_RELEASE);
+                                        setWhatsNewPreviewRelease(res?.latestRelease || res?.latestPendingRelease || LATEST_RELEASE);
                                     } catch {
-                                        setWhatsNewPreviewRelease(SENTINEL_RELEASE);
+                                        setWhatsNewPreviewRelease(LATEST_RELEASE);
                                     }
                                 }}
                             />
@@ -2606,9 +2736,57 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                     />
                 )}
 
+                {/* --- JAMB LESSONS MANAGEMENT VIEW --- */}
+                {activeView === 'JAMB' && (
+                    <JambManagementView
+                        config={jambConfig || DEFAULT_JAMB_CONFIG}
+                        jambSubjects={jambSubjects}
+                        assignments={jambAssignments}
+                        classes={classes}
+                        teachers={teachers}
+                        rooms={rooms}
+                        settings={settings}
+                        regularGrid={grid}
+                        draftGrid={draftGrid}
+                        canEdit={currentUser?.tier !== 'SUPPORT_ADMIN'}
+                        onSaveConfig={async (nextCfg) => {
+                            await storage.saveJambConfig(nextCfg);
+                            setJambConfig(storage.getJambConfig());
+                        }}
+                        onSaveSubject={async (sub) => {
+                            await storage.saveJambSubject(sub);
+                            setJambSubjects(storage.getJambSubjects());
+                        }}
+                        onDeleteSubject={async (id, cascade) => {
+                            await storage.deleteJambSubject(id, cascade);
+                            setJambSubjects(storage.getJambSubjects());
+                            setJambAssignments(storage.getJambAssignments());
+                        }}
+                        onSaveAssignment={async (asg) => {
+                            await storage.saveJambAssignment(asg);
+                            setJambAssignments(storage.getJambAssignments());
+                        }}
+                        onDeleteAssignment={async (id) => {
+                            await storage.deleteJambAssignment(id);
+                            setJambAssignments(storage.getJambAssignments());
+                        }}
+                        showToast={showToast}
+                    />
+                )}
+
                 {/* --- TIMETABLE VIEW --- */}
                 {activeView === 'TIMETABLE' && (() => {
-                    const currentDisplayGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : grid;
+                    const baseDisplayGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : grid;
+                    const currentDisplayGrid = (showJambOverlay && jambConfig.enabled && jambAssignments.length > 0)
+                        ? projectJambOntoClassGrid({
+                              baseGrid: baseDisplayGrid,
+                              config: jambConfig,
+                              jambSubjects,
+                              assignments: jambAssignments,
+                              classes,
+                              settings,
+                          })
+                        : baseDisplayGrid;
                     return (
                     <div className="space-y-6 animate-in fade-in duration-500">
                         {/* AUTHORITATIVE REVISION & DRAFT STATUS BANNER */}
@@ -3208,9 +3386,25 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     <h3 className="font-black text-xl md:text-2xl text-slate-800 dark:text-white uppercase tracking-tight">{classes.find(c=>c.id===selectedClassId)?.name}</h3>
                                     <p className="text-slate-400 text-sm font-medium">Master Schedule • {settings.currentSession} • {settings.currentTerm}</p>
                                 </div>
-                                <div className="text-left md:text-right hidden md:block">
-                                    <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">Last Updated</div>
-                                    <div className="font-mono text-sm text-slate-600 dark:text-slate-300">{new Date().toLocaleDateString()}</div>
+                                <div className="flex items-center gap-3">
+                                    {jambConfig.enabled && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setShowJambOverlay(prev => !prev)}
+                                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                                                showJambOverlay
+                                                    ? 'bg-violet-600 border-violet-600 text-white'
+                                                    : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                                            }`}
+                                        >
+                                            <GraduationCap size={14} />
+                                            <span>{showJambOverlay ? 'JAMB Shown' : 'Show JAMB'}</span>
+                                        </button>
+                                    )}
+                                    <div className="text-left md:text-right hidden md:block">
+                                        <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">Last Updated</div>
+                                        <div className="font-mono text-sm text-slate-600 dark:text-slate-300">{new Date().toLocaleDateString()}</div>
+                                    </div>
                                 </div>
                              </div>
 
@@ -4348,6 +4542,15 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
         {/* MODAL: Edit Cell */}
         {showCellEditModal && (() => {
             const modalGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : grid;
+            const editSubjectObj = subjects.find(s => s.id === cellEditForm.subjectId);
+            const isDualReligiousSlot =
+                Boolean(cellEditForm.subjectId && cellEditForm.subjectId !== 'FREE') &&
+                isDualTeacherReligiousSubject(editSubjectObj, cellEditForm.subjectId);
+            const effectiveCoTeacherId =
+                isDualReligiousSlot && cellEditForm.coTeacherId && cellEditForm.coTeacherId !== cellEditForm.teacherId
+                    ? cellEditForm.coTeacherId
+                    : undefined;
+
             const slotEval = evaluateManualPlacement({
                 grid: modalGrid,
                 classId: selectedClassId,
@@ -4355,6 +4558,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 period: showCellEditModal.p,
                 subjectId: cellEditForm.subjectId,
                 teacherId: cellEditForm.teacherId,
+                coTeacherId: effectiveCoTeacherId,
                 roomId: cellEditForm.roomId,
                 classes,
                 teachers,
@@ -4369,7 +4573,20 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 cellEditForm.teacherId !== 'SYSTEM'
                     ? checkTeacherBusyAtSlot(modalGrid, cellEditForm.teacherId, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes)
                     : { busy: false, conflictingClassIds: [] as string[], conflictingClassNames: [] as string[] };
-            const hasBlockingClash = selectedTeacherBusy.busy || slotEval.criticalIssues.some(i => i.code === 'ROOM_CLASH' || i.code === 'INELIGIBLE_SUBJECT' || i.code === 'TEACHER_UNAVAILABLE');
+            const selectedCoTeacherBusy =
+                isDualReligiousSlot &&
+                effectiveCoTeacherId &&
+                effectiveCoTeacherId !== 'SYSTEM'
+                    ? checkTeacherBusyAtSlot(modalGrid, effectiveCoTeacherId, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes)
+                    : { busy: false, conflictingClassIds: [] as string[], conflictingClassNames: [] as string[] };
+            const hasBlockingClash =
+                selectedTeacherBusy.busy ||
+                selectedCoTeacherBusy.busy ||
+                slotEval.criticalIssues.some(i => i.code === 'ROOM_CLASH' || i.code === 'INELIGIBLE_SUBJECT' || i.code === 'TEACHER_UNAVAILABLE');
+
+            const isQualifiedTeacher = (t: Teacher) =>
+                (editSubjectObj && isTeacherAssignedToSubjectInClass(t, selectedClassId, editSubjectObj)) ||
+                t.subjectsTaught.includes(cellEditForm.subjectId);
 
             return (
             <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center animate-in fade-in p-3 sm:p-4">
@@ -4390,7 +4607,16 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                             <select 
                                 className="w-full p-4 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl outline-none font-bold text-sm"
                                 value={cellEditForm.subjectId}
-                                onChange={e => setCellEditForm({...cellEditForm, subjectId: e.target.value})}
+                                onChange={e => {
+                                    const nextSubId = e.target.value;
+                                    const nextSubObj = subjects.find(s => s.id === nextSubId);
+                                    const keepCo = nextSubId && nextSubId !== 'FREE' && isDualTeacherReligiousSubject(nextSubObj, nextSubId);
+                                    setCellEditForm({
+                                        ...cellEditForm,
+                                        subjectId: nextSubId,
+                                        coTeacherId: keepCo ? (cellEditForm.coTeacherId || '') : '',
+                                    });
+                                }}
                             >
                                 <option value="">(Empty Slot)</option>
                                 <option value="FREE">FREE PERIOD</option>
@@ -4405,14 +4631,16 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         {cellEditForm.subjectId && cellEditForm.subjectId !== 'FREE' && (
                             <>
                                 <div>
-                                    <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase mb-1 block ml-1">Assign Teacher</label>
+                                    <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase mb-1 block ml-1">
+                                        {isDualReligiousSlot ? `Primary Teacher (${editSubjectObj?.name || 'Co-Taught'})` : 'Assign Teacher'}
+                                    </label>
                                     <select 
                                         className={`w-full p-4 bg-slate-50 dark:bg-slate-800 border rounded-xl outline-none font-bold text-sm ${selectedTeacherBusy.busy ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/40 text-red-900 dark:text-red-200' : 'border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100'}`}
                                         value={cellEditForm.teacherId}
                                         onChange={e => setCellEditForm({...cellEditForm, teacherId: e.target.value})}
                                     >
                                         <option value="SYSTEM">System / TBD</option>
-                                        {teachers.filter(t => t.subjectsTaught.includes(cellEditForm.subjectId)).map(t => {
+                                        {teachers.filter(isQualifiedTeacher).map(t => {
                                             const busyCheck = checkTeacherBusyAtSlot(modalGrid, t.id, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes);
                                             const label = busyCheck.busy
                                                 ? `${t.name} (Clash: Busy in ${busyCheck.conflictingClassNames.join(', ')})`
@@ -4424,7 +4652,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             );
                                         })}
                                         <optgroup label="Other Teachers">
-                                            {teachers.filter(t => !t.subjectsTaught.includes(cellEditForm.subjectId)).map(t => {
+                                            {teachers.filter(t => !isQualifiedTeacher(t)).map(t => {
                                                 const busyCheck = checkTeacherBusyAtSlot(modalGrid, t.id, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes);
                                                 const label = busyCheck.busy
                                                     ? `${t.name} (Clash: Busy in ${busyCheck.conflictingClassNames.join(', ')})`
@@ -4446,6 +4674,56 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         </div>
                                     )}
                                 </div>
+
+                                {isDualReligiousSlot && (
+                                    <div>
+                                        <label className="text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase mb-1 block ml-1">
+                                            Co-Teacher ({editSubjectObj?.name || 'Pair'} — Optional)
+                                        </label>
+                                        <select
+                                            className={`w-full p-4 bg-slate-50 dark:bg-slate-800 border rounded-xl outline-none font-bold text-sm ${selectedCoTeacherBusy.busy ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/40 text-red-900 dark:text-red-200' : 'border-indigo-200 dark:border-indigo-700/70 text-slate-900 dark:text-slate-100'}`}
+                                            value={cellEditForm.coTeacherId || ''}
+                                            onChange={e => setCellEditForm({...cellEditForm, coTeacherId: e.target.value})}
+                                        >
+                                            <option value="">None (Single Teacher)</option>
+                                            {teachers.filter(t => t.id !== cellEditForm.teacherId && isQualifiedTeacher(t)).map(t => {
+                                                const busyCheck = checkTeacherBusyAtSlot(modalGrid, t.id, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes);
+                                                const label = busyCheck.busy
+                                                    ? `${t.name} (Clash: Busy in ${busyCheck.conflictingClassNames.join(', ')})`
+                                                    : t.name;
+                                                return (
+                                                    <option key={t.id} value={t.id} disabled={busyCheck.busy && cellEditForm.coTeacherId !== t.id}>
+                                                        {label}
+                                                    </option>
+                                                );
+                                            })}
+                                            <optgroup label="Other Teachers">
+                                                {teachers.filter(t => t.id !== cellEditForm.teacherId && !isQualifiedTeacher(t)).map(t => {
+                                                    const busyCheck = checkTeacherBusyAtSlot(modalGrid, t.id, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes);
+                                                    const label = busyCheck.busy
+                                                        ? `${t.name} (Clash: Busy in ${busyCheck.conflictingClassNames.join(', ')})`
+                                                        : t.name;
+                                                    return (
+                                                        <option key={t.id} value={t.id} disabled={busyCheck.busy && cellEditForm.coTeacherId !== t.id}>
+                                                            {label}
+                                                        </option>
+                                                    );
+                                                })}
+                                            </optgroup>
+                                        </select>
+                                        <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                            Up to 2 teachers are permitted to co-teach this split subject (e.g. IRS / CRS or Agric / FM) simultaneously in this class slot.
+                                        </p>
+                                        {selectedCoTeacherBusy.busy && (
+                                            <div className="mt-2 p-2.5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs font-semibold text-red-700 dark:text-red-300 flex items-start gap-2">
+                                                <AlertTriangle size={14} className="shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                                                <span>
+                                                    Co-teacher Interclash: Already teaching {selectedCoTeacherBusy.conflictingClassNames.join(', ')} on {DAYS[showCellEditModal.d]} P{showCellEditModal.p + 1}.
+                                                </span>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
 
                                 <div>
                                     <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase mb-1 block ml-1">Assign Room / Venue Override</label>
@@ -5057,11 +5335,21 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                     <div className="flex-1 overflow-y-auto p-4 sm:p-8 custom-scrollbar bg-slate-50/30 dark:bg-slate-950/40">
                         {(() => {
                             const modalGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : (grid || draftGrid);
+                            const modalGridWithJamb = (jambConfig.enabled && jambAssignments.length > 0)
+                                ? projectJambOntoClassGrid({
+                                      baseGrid: modalGrid,
+                                      config: jambConfig,
+                                      jambSubjects,
+                                      assignments: jambAssignments.filter(a => a.teacherIds.includes(viewTeacher.id)),
+                                      classes,
+                                      settings,
+                                  })
+                                : modalGrid;
                             const isShowingDraft = !!(modalGrid && draftGrid && modalGrid === draftGrid && (!grid || activeScheduleTab === 'DRAFT'));
-                            const teacherScheduleSummary = modalGrid
+                            const teacherScheduleSummary = modalGridWithJamb
                                 ? buildPersonalTeacherTimetable({
                                       teacherId: viewTeacher.id,
-                                      grid: modalGrid,
+                                      grid: modalGridWithJamb,
                                       configuredSubjects: subjects,
                                       configuredClasses: classes,
                                       allTeachers: teachers,
@@ -5310,16 +5598,122 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                     </div>
                     
                     <div className="p-4 sm:p-6 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/90 flex flex-wrap justify-end gap-3">
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setTeacherPassTarget(viewTeacher);
+                                setTeacherPassForm({ newPassword: '', confirmPassword: '' });
+                                setTeacherPassStatus(null);
+                                setShowTeacherPassPlain(false);
+                            }}
+                            className="px-4 sm:px-5 py-2.5 sm:py-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl font-bold hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors shadow-sm flex items-center gap-2 text-xs sm:text-sm cursor-pointer"
+                        >
+                            <Key size={16}/> Reset Password
+                        </button>
                         <button onClick={() => {
                             openEditModal('TEACHER', viewTeacher);
                             setViewTeacher(null);
-                        }} className="px-4 sm:px-6 py-2.5 sm:py-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl font-bold hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors shadow-sm flex items-center gap-2 text-xs sm:text-sm">
+                        }} className="px-4 sm:px-6 py-2.5 sm:py-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl font-bold hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors shadow-sm flex items-center gap-2 text-xs sm:text-sm cursor-pointer">
                             <Settings size={16}/> Edit Profile
                         </button>
-                        <button onClick={() => setViewTeacher(null)} className="px-5 sm:px-6 py-2.5 sm:py-3 bg-slate-900 dark:bg-blue-600 text-white rounded-xl font-bold shadow-lg hover:bg-slate-800 dark:hover:bg-blue-700 transition-colors text-xs sm:text-sm">
+                        <button onClick={() => setViewTeacher(null)} className="px-5 sm:px-6 py-2.5 sm:py-3 bg-slate-900 dark:bg-blue-600 text-white rounded-xl font-bold shadow-lg hover:bg-slate-800 dark:hover:bg-blue-700 transition-colors text-xs sm:text-sm cursor-pointer">
                             Close
                         </button>
                     </div>
+                </div>
+            </div>
+        )}
+
+        {/* MODAL: Reset Teacher Password (Admin) */}
+        {teacherPassTarget && (
+            <div className="fixed inset-0 z-[110] bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-4 animate-in fade-in duration-150">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl w-full max-w-md p-6 space-y-5">
+                    <div className="flex items-start justify-between gap-3">
+                        <div>
+                            <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                                Change Teacher Password
+                            </h3>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                {teacherPassTarget.name} · @{teacherPassTarget.username || 'teacher'}
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setTeacherPassTarget(null)}
+                            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
+                        >
+                            <X size={18} />
+                        </button>
+                    </div>
+
+                    {teacherPassStatus && (
+                        <div className={`p-3 rounded-xl text-xs font-medium border ${
+                            teacherPassStatus.type === 'success'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-200'
+                                : 'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950/40 dark:border-rose-800 dark:text-rose-200'
+                        }`}>
+                            {teacherPassStatus.message}
+                        </div>
+                    )}
+
+                    <form onSubmit={handleResetTeacherPassword} className="space-y-4">
+                        <div className="space-y-1.5">
+                            <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
+                                New Password
+                            </label>
+                            <div className="relative">
+                                <input
+                                    type={showTeacherPassPlain ? 'text' : 'password'}
+                                    required
+                                    minLength={4}
+                                    value={teacherPassForm.newPassword}
+                                    onChange={(e) => setTeacherPassForm((p) => ({ ...p, newPassword: e.target.value }))}
+                                    placeholder="At least 4 characters"
+                                    className="w-full px-3.5 py-2.5 pr-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500"
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => setShowTeacherPassPlain((v) => !v)}
+                                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                                    aria-label={showTeacherPassPlain ? 'Hide password' : 'Show password'}
+                                >
+                                    {showTeacherPassPlain ? <EyeOff size={16} /> : <Eye size={16} />}
+                                </button>
+                            </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
+                                Confirm New Password
+                            </label>
+                            <input
+                                type={showTeacherPassPlain ? 'text' : 'password'}
+                                required
+                                minLength={4}
+                                value={teacherPassForm.confirmPassword}
+                                onChange={(e) => setTeacherPassForm((p) => ({ ...p, confirmPassword: e.target.value }))}
+                                placeholder="Type the same password again"
+                                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500"
+                            />
+                        </div>
+
+                        <div className="flex justify-end gap-2 pt-2">
+                            <button
+                                type="button"
+                                onClick={() => setTeacherPassTarget(null)}
+                                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300 cursor-pointer"
+                            >
+                                Close
+                            </button>
+                            <button
+                                type="submit"
+                                disabled={isUpdatingTeacherPass}
+                                className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+                            >
+                                {isUpdatingTeacherPass ? 'Saving...' : 'Save New Password'}
+                            </button>
+                        </div>
+                    </form>
                 </div>
             </div>
         )}
@@ -5935,9 +6329,9 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 onOpenWhatsNew={async () => {
                     try {
                         const res = await storage.fetchWhatsNew();
-                        setWhatsNewPreviewRelease(res?.latestRelease || res?.latestPendingRelease || SENTINEL_RELEASE);
+                        setWhatsNewPreviewRelease(res?.latestRelease || res?.latestPendingRelease || LATEST_RELEASE);
                     } catch {
-                        setWhatsNewPreviewRelease(SENTINEL_RELEASE);
+                        setWhatsNewPreviewRelease(LATEST_RELEASE);
                     }
                 }}
             />

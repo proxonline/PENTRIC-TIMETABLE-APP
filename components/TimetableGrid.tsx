@@ -290,6 +290,9 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                         : 'EXTRA CLASH';
                   const roomObj = cell?.roomId ? roomMap.get(cell.roomId) : null;
                   const roomLabel = roomObj ? roomObj.name : cell?.roomId;
+                  const isJambCell = Boolean(cell?.isJamb);
+                  const isJambSharedCell = Boolean(cell?.isJambShared);
+                  const isViewOnlyCell = Boolean(cell?.isViewOnly);
                   const styleClass = isWorship
                     ? isDark
                       ? 'bg-amber-500/20 text-amber-100 border-amber-400/40 font-bold'
@@ -302,7 +305,15 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                         ? isDark
                           ? 'bg-orange-950/80 text-orange-100 border-orange-400 ring-2 ring-orange-500/80'
                           : 'bg-orange-50 text-orange-950 border-orange-500 ring-2 ring-orange-500/70'
-                        : (cell ? getSubjectStyle(cell.subjectId, subObj?.code, isDark) : '');
+                        : isJambCell
+                          ? isDark
+                            ? isJambSharedCell
+                              ? 'bg-gradient-to-br from-violet-500/30 to-fuchsia-500/20 text-violet-100 border-violet-400/60'
+                              : 'bg-gradient-to-br from-indigo-500/30 to-sky-500/20 text-indigo-100 border-indigo-400/60'
+                            : isJambSharedCell
+                              ? 'bg-gradient-to-br from-violet-50 to-fuchsia-50 text-violet-950 border-violet-300'
+                              : 'bg-gradient-to-br from-indigo-50 to-sky-50 text-indigo-950 border-indigo-300'
+                          : (cell ? getSubjectStyle(cell.subjectId, subObj?.code, isDark) : '');
 
                   return (
                     <td
@@ -314,7 +325,13 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                     >
                       {cell ? (
                         <div
-                          title={clashMessages.length > 0 ? clashMessages.join('\n') : undefined}
+                          title={
+                            clashMessages.length > 0
+                              ? clashMessages.join('\n')
+                              : isJambCell
+                                ? `${subName}${isJambSharedCell ? ` (Shared: ${cell.sharedClassNames?.join(' + ') || displayClass})` : ''}${isViewOnlyCell ? ' — Viewing only' : ''}${cell.jambTimeLabel ? ` • ${cell.jambTimeLabel}` : ''}`
+                                : undefined
+                          }
                           className={`min-h-full h-full w-full rounded-lg p-2 border flex flex-col justify-between transition-colors relative ${
                             cell.subjectId === 'FREE'
                               ? isDark
@@ -338,6 +355,22 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                               2X
                             </div>
                           )}
+                          {isJambCell && !hasClash && (
+                            <div className="flex flex-wrap items-center justify-center gap-0.5 mb-0.5">
+                              <span
+                                className={`text-[7px] font-extrabold uppercase tracking-wider px-1 py-0.5 rounded text-white ${
+                                  isJambSharedCell ? 'bg-violet-600' : 'bg-indigo-600'
+                                }`}
+                              >
+                                {isJambSharedCell ? 'JAMB • Shared' : 'JAMB'}
+                              </span>
+                              {isViewOnlyCell && (
+                                <span className="text-[7px] font-bold uppercase px-1 py-0.5 rounded bg-slate-600/80 text-white">
+                                  View
+                                </span>
+                              )}
+                            </div>
+                          )}
                           {hasClash && (
                             <div
                               className={`inline-flex items-center justify-center gap-1 self-center px-1.5 py-0.5 rounded text-[8px] font-extrabold uppercase tracking-wider text-white mb-0.5 ${
@@ -359,7 +392,7 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                             </div>
                           )}
 
-                          <div className={`font-bold text-[11px] leading-tight truncate ${hasClash ? '' : 'mt-0.5'} ${isWorship ? (isDark ? 'text-amber-200 tracking-wide uppercase' : 'text-amber-800 tracking-wide uppercase') : ''}`}>
+                          <div className={`font-bold text-[11px] leading-tight truncate ${hasClash || isJambCell ? '' : 'mt-0.5'} ${isWorship ? (isDark ? 'text-amber-200 tracking-wide uppercase' : 'text-amber-800 tracking-wide uppercase') : ''}`}>
                             {subName}
                           </div>
 
@@ -378,6 +411,9 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                               ) : (
                                 <>
                                   <span className="truncate">{displayClass || teacherName}</span>
+                                  {isJambCell && displayClass && teacherName && (
+                                    <span className="text-[9px] opacity-80 truncate">{teacherName}</span>
+                                  )}
                                   {roomLabel && (
                                     <span className={`text-[9px] font-bold truncate ${isPurpleDark ? 'text-violet-300' : isDark ? 'text-cyan-300' : 'text-blue-700'}`}>
                                       {roomLabel}

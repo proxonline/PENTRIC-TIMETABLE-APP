@@ -7,12 +7,12 @@ import {
   ReleaseStatus,
 } from '../types';
 
-export const CURRENT_APP_VERSION = '3.1.0';
-export const CURRENT_VERSION_NAME = 'Sentinel';
-export const CURRENT_RELEASE_ID = 'PENTRIC-SNT-310';
-export const CURRENT_BUILD_NUMBER = 310;
-export const CURRENT_SCHEMA_VERSION = 2;
-export const CURRENT_MIGRATION_VERSION = 2;
+export const CURRENT_APP_VERSION = '3.3.0';
+export const CURRENT_VERSION_NAME = 'Vanguard';
+export const CURRENT_RELEASE_ID = 'PENTRIC-VGD-330';
+export const CURRENT_BUILD_NUMBER = 330;
+export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_MIGRATION_VERSION = 4;
 export const CURRENT_RELEASE_CHANNEL: ReleaseChannel = 'Stable';
 
 export interface ParsedSemVer {
@@ -117,12 +117,12 @@ export const LEGACY_BASELINE_RELEASE: ReleaseRecord = {
 };
 
 export const SENTINEL_RELEASE: ReleaseRecord = {
-  id: CURRENT_RELEASE_ID,
-  version: CURRENT_APP_VERSION,
-  versionName: CURRENT_VERSION_NAME,
-  buildNumber: CURRENT_BUILD_NUMBER,
+  id: 'PENTRIC-SNT-310',
+  version: '3.1.0',
+  versionName: 'Sentinel',
+  buildNumber: 310,
   releaseDate: '2026-12-13',
-  channel: CURRENT_RELEASE_CHANNEL,
+  channel: 'Stable',
   status: 'PUBLISHED',
   description:
     'Introduces Pentric permanent data preservation, schema versioning, sequential idempotent database migrations, verified encrypted backups, database integrity diagnostics, and per-user release announcements.',
@@ -167,8 +167,8 @@ export const SENTINEL_RELEASE: ReleaseRecord = {
   compatibility: {
     minClientVersion: '3.0.0',
     minSchemaVersion: 1,
-    targetSchemaVersion: CURRENT_SCHEMA_VERSION,
-    targetMigrationVersion: CURRENT_MIGRATION_VERSION,
+    targetSchemaVersion: 2,
+    targetMigrationVersion: 2,
     backwardCompatible: true,
     upgradeNotes: 'Forward-compatible additive upgrade; existing school records and timetables operate seamlessly.',
   },
@@ -180,9 +180,150 @@ export const SENTINEL_RELEASE: ReleaseRecord = {
   publishedBy: 'PBFA Innovations Engineering',
 };
 
+export const HARMONY_RELEASE: ReleaseRecord = {
+  id: 'PENTRIC-HRM-320',
+  version: '3.2.0',
+  versionName: 'Harmony',
+  buildNumber: 320,
+  releaseDate: '2026-12-18',
+  channel: 'Stable',
+  status: 'PUBLISHED',
+  description:
+    'Guarantees permanent curriculum customizations across server restarts and adds Dual-Teacher co-teaching support for IRS / CRS and Agric / FM so two teachers can jointly handle the same class slot.',
+  newFeatures: [
+    'Dual-Teacher IRS / CRS & Agric / FM Support: up to 2 teachers can select IRS / CRS or Agric / FM (Further Maths / Agric) for the same class and co-teach simultaneously without triggering false Extraclash blocks',
+    'Co-Teacher Slot Editor & Manual Studio Controls: Administrators can assign both co-teachers directly in Edit Slot and Manual Timetable Builder',
+    'Live Per-Class Co-Teaching Availability Badges: Teachers selecting subjects clearly see open co-teaching spots (e.g. 1/2 open) vs. filled slots for IRS / CRS and Agric / FM',
+  ],
+  improvements: [
+    'Non-destructive startup hydration with automatic background retry prevents cold-start server boots from ever falling back to factory default subject lists',
+    'Sanitized clean IDs for newly added custom subjects (such as IRS / CRS, Agric / FM, PVS, BST, and JAMB electives) alongside auto-enabled co-teaching metadata',
+    'Interclash protection remains strictly enforced for every primary and co-teacher across all classes and periods',
+  ],
+  bugFixes: [
+    'Fixed deleted default subjects (such as Yoruba) silently reappearing after server restarts or cloud sync cycles',
+    'Fixed custom admin-added subjects (such as PVS, IRS / CRS, and electives) disappearing or reverting back to initial curriculum lists during cold-start hydration timeouts',
+    'Fixed teacher per-class subject picker checks so teachers assigned specifically per class are accurately recognized across portals and conflict checks',
+  ],
+  securityUpdates: [
+    'Strict read-only empty/unhydrated server state guard ensuring factory seed arrays never overwrite existing Firestore school collections',
+  ],
+  performanceImprovements: [
+    'Exponential-backoff non-destructive background hydration recovery after transient startup latency without blocking server readiness',
+  ],
+  knownIssues: [],
+  whyNecessary:
+    'Eliminates recurring curriculum loss across restarts and enables accurate joint IRS / CRS and Agric / FM scheduling where two teachers teach parallel groups in one class period.',
+  whatChangedSummary:
+    'Hardened subject persistence against startup reversion and enabled 2-teacher IRS / CRS and Agric / FM co-teaching across Teacher, Admin, Manual Studio, and Clash Detection.',
+  whatRemainedUnchanged: [
+    'Your live published timetable, unpublished drafts, and existing class allocations remain untouched',
+    'Standard single-teacher subjects continue to enforce strict 1-teacher Extraclash prevention',
+    'All teacher accounts, admin credentials, bell timings, and historical backups remain intact',
+  ],
+  userActionRequired: false,
+  existingDataAffected: false,
+  dataImpactNote:
+    'Zero existing subjects, teachers, or timetables were overwritten or deleted. Only co-teaching capability metadata is enabled additively for IRS / CRS and Agric / FM subjects.',
+  compatibility: {
+    minClientVersion: '3.0.0',
+    minSchemaVersion: 1,
+    targetSchemaVersion: 3,
+    targetMigrationVersion: 3,
+    backwardCompatible: true,
+    upgradeNotes: 'Additive non-destructive update; preserves every customized or deleted subject and live timetable.',
+  },
+  migrationIds: [
+    '001_schema_tracking_baseline',
+    '002_preserve_settings_and_test_metadata',
+    '003_curriculum_preservation_and_coteach',
+  ],
+  isHistoricalIncomplete: false,
+  createdAt: Date.UTC(2026, 11, 18, 8, 0, 0),
+  updatedAt: Date.UTC(2026, 11, 18, 9, 0, 0),
+  publishedAt: Date.UTC(2026, 11, 18, 9, 0, 0),
+  publishedBy: 'PBFA Innovations Engineering',
+};
+
+export const VANGUARD_RELEASE: ReleaseRecord = {
+  id: CURRENT_RELEASE_ID,
+  version: CURRENT_APP_VERSION,
+  versionName: CURRENT_VERSION_NAME,
+  buildNumber: CURRENT_BUILD_NUMBER,
+  releaseDate: '2026-12-19',
+  channel: CURRENT_RELEASE_CHANNEL,
+  status: 'PUBLISHED',
+  description:
+    'Brings full JAMB timetable management inside Pentric, lets teachers pick their own JAMB subjects during setup and editing, simplifies the JAMB planner into 3 clear steps, and fixes admin teacher password resets.',
+  newFeatures: [
+    'JAMB Timetable Management: Create, edit, and delete JAMB subjects and lessons with full admin control over days, periods, times, and participating classes (editable default: Period 1 & Period 2, Monday–Friday)',
+    'Teacher JAMB Subject Selection: Teachers can now pick optional JAMB subjects right alongside their regular subjects during first-time setup and anytime in Edit Subjects & Classes — with no artificial teacher cap',
+    'Combined & Single-Class JAMB Lessons: Schedule one shared lesson across multiple classes (like SS3 Science + SS3 BC) so it appears everywhere consistently as a single record, or keep a lesson tied to one class only',
+    'Simultaneous Parallel JAMB Lessons: Multiple teachers can teach different JAMB lessons at the same period while real double-booking clash protection stays active',
+    'Info-Only JAMB Visibility for Teachers: Teachers linked to participating classes can see scheduled JAMB sessions for awareness without inflating their teaching workload',
+    'Reset Teacher Password Tool: Admins can now reset any teacher password directly from the Teacher Profile modal or via Add/Edit Teacher',
+  ],
+  improvements: [
+    'Easy 3-step JAMB setup layout (Days & Times, JAMB Subjects, Weekly Timetable) with quick Grid & List views and plain-English labels',
+    'Quick one-tap delete buttons on JAMB timetable grid cards, list rows, and inside the Edit JAMB Lesson window',
+    'Clicking a JAMB period on the main Admin timetable now opens the JAMB planner directly for fast editing',
+    'Dual-teacher support remains enabled for both IRS / CRS and Agric / FM',
+  ],
+  bugFixes: [
+    'Fixed scheduled JAMB subjects and lessons failing to delete — linked lessons are now removed together safely in one server action',
+    'Fixed admin password edits silently failing to save when updating a teacher account',
+    'Fixed JAMB setup starting with blank default periods by pre-filling editable Period 1 & Period 2 defaults across Monday–Friday',
+    'Fixed password hash values appearing inside edit modals and stopped false clash alerts when teachers are not yet assigned',
+  ],
+  securityUpdates: [
+    'New dedicated authenticated route for teacher JAMB subject selection — teachers can only update their own selections and cannot modify school JAMB rules or schedules',
+    'Teacher password resets now always use server-side bcrypt hashing, encrypted vault sync, and current-password checks for teacher self-changes',
+  ],
+  performanceImprovements: [
+    'Server-side role filtering keeps JAMB schedules synced across devices without exposing unrelated assignments to non-associated teachers',
+  ],
+  knownIssues: [],
+  whyNecessary:
+    'Unifies JAMB lesson planning with the regular school timetable, lets faculty indicate the JAMB subjects they teach directly, and ensures reliable admin password recovery.',
+  whatChangedSummary:
+    'Added editable JAMB timetable management with teacher JAMB subject selection, easier deletion controls, and working admin teacher password resets.',
+  whatRemainedUnchanged: [
+    'Your existing regular timetable generator, published timetable, drafts, and bell timings remain untouched',
+    'All existing classes, subjects, teacher accounts, and backups are preserved safely',
+    'Regular clash detection and dual-teacher rules for IRS / CRS and Agric / FM continue to work identically',
+  ],
+  userActionRequired: false,
+  existingDataAffected: false,
+  dataImpactNote:
+    'Zero existing school records, timetables, or accounts were deleted or overwritten. JAMB containers are added safely alongside existing collections.',
+  compatibility: {
+    minClientVersion: '3.0.0',
+    minSchemaVersion: 1,
+    targetSchemaVersion: CURRENT_SCHEMA_VERSION,
+    targetMigrationVersion: CURRENT_MIGRATION_VERSION,
+    backwardCompatible: true,
+    upgradeNotes: 'Additive non-destructive update; JAMB scheduling stays optional until enabled by an administrator.',
+  },
+  migrationIds: [
+    '001_schema_tracking_baseline',
+    '002_preserve_settings_and_test_metadata',
+    '003_curriculum_preservation_and_coteach',
+    '004_jamb_timetable_support',
+  ],
+  isHistoricalIncomplete: false,
+  createdAt: Date.UTC(2026, 11, 19, 10, 0, 0),
+  updatedAt: Date.UTC(2026, 11, 19, 11, 0, 0),
+  publishedAt: Date.UTC(2026, 11, 19, 11, 0, 0),
+  publishedBy: 'PBFA Innovations Engineering',
+};
+
+export const LATEST_RELEASE: ReleaseRecord = VANGUARD_RELEASE;
+
 export const DEFAULT_RELEASE_MANIFEST: ReleaseRecord[] = [
   LEGACY_BASELINE_RELEASE,
   SENTINEL_RELEASE,
+  HARMONY_RELEASE,
+  VANGUARD_RELEASE,
 ];
 
 export function sortReleasesDescending(releases: ReleaseRecord[]): ReleaseRecord[] {

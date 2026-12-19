@@ -3,7 +3,7 @@ import { storage } from '../services/storage';
 import { monitorChatContent } from '../services/ai';
 import { checkProfanity } from '../services/moderation';
 import { ALL_SUBJECTS, ALL_CLASSES, DAYS } from '../constants';
-import { getEligibleSubjectsForClass } from '../services/curriculum_eligibility';
+import { getEligibleSubjectsForClass, getMaxTeachersPerSubjectSlot, isTeacherAssignedToSubjectInClass } from '../services/curriculum_eligibility';
 import { buildBellSchedule } from '../services/bellSchedule';
 import {
   buildTeacherScheduleSummary,
@@ -33,8 +33,17 @@ import {
   TimetableGrid,
   TeacherAbsence,
   ReleaseRecord,
+  JambConfig,
+  JambSubject,
+  JambAssignment,
 } from '../types';
-import { SENTINEL_RELEASE } from '../services/versioning';
+import {
+  formatJambPeriodTimeLabel,
+  getJambVisibilityForTeacher,
+  getTeacherSelectedJambSubjectIds,
+  projectJambOntoClassGrid,
+} from '../services/jamb';
+import { LATEST_RELEASE } from '../services/versioning';
 import { TimetableGrid as TimetableGridView } from './TimetableGrid';
 import { UserGuide } from './UserGuide';
 import { AboutUsModal } from './AboutUsModal';
@@ -161,6 +170,8 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
   const [onboardingStep, setOnboardingStep] = useState(0);
   const [tempSelectedClasses, setTempSelectedClasses] = useState<string[]>([]);
   const [tempClassSubjects, setTempClassSubjects] = useState<Record<string, string[]>>({});
+  const [tempJambSubjectIds, setTempJambSubjectIds] = useState<string[]>([]);
+  const [isSavingPortfolio, setIsSavingPortfolio] = useState(false);
   const [currentOnboardingClassIndex, setCurrentOnboardingClassIndex] = useState(0);
   const [onboardingSearch, setOnboardingSearch] = useState('');
   const [classCategoryFilter, setClassCategoryFilter] = useState<'ALL' | 'JS' | 'SS'>('ALL');
@@ -179,6 +190,10 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
         });
         setTempClassSubjects(initialMap);
       }
+      const existingJambIds = getTeacherSelectedJambSubjectIds(teacher, storage.getJambSubjects());
+      if (existingJambIds.length > 0 && tempJambSubjectIds.length === 0) {
+        setTempJambSubjectIds(existingJambIds);
+      }
     }
   }, [teacher]);
 
@@ -190,6 +205,9 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
   const [chatInput, setChatInput] = useState('');
   const [moderationError, setModerationError] = useState('');
   const [grid, setGrid] = useState<TimetableGrid | null>(null);
+  const [jambConfig, setJambConfig] = useState<JambConfig>(() => storage.getJambConfig());
+  const [jambSubjects, setJambSubjects] = useState<JambSubject[]>(() => storage.getJambSubjects());
+  const [jambAssignments, setJambAssignments] = useState<JambAssignment[]>(() => storage.getJambAssignments());
   const [settings, setSettings] = useState<AppSettings>(() => storage.getSettings());
   const bellPeriods = useMemo(() => buildBellSchedule(settings).periods, [settings]);
   const [viewClassId, setViewClassId] = useState<string>(() => configuredClasses[0]?.id || ALL_CLASSES?.[0]?.id || 'JS1A');
@@ -346,6 +364,21 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
         prev[K.CHAT] = vChat;
         setChatMessages(storage.getChatMessages());
       }
+      const vJambConfig = storage.getKeyVersion(K.JAMB_CONFIG);
+      if (prev[K.JAMB_CONFIG] !== vJambConfig) {
+        prev[K.JAMB_CONFIG] = vJambConfig;
+        setJambConfig(storage.getJambConfig());
+      }
+      const vJambSubjects = storage.getKeyVersion(K.JAMB_SUBJECTS);
+      if (prev[K.JAMB_SUBJECTS] !== vJambSubjects) {
+        prev[K.JAMB_SUBJECTS] = vJambSubjects;
+        setJambSubjects(storage.getJambSubjects());
+      }
+      const vJambAssignments = storage.getKeyVersion(K.JAMB_ASSIGNMENTS);
+      if (prev[K.JAMB_ASSIGNMENTS] !== vJambAssignments) {
+        prev[K.JAMB_ASSIGNMENTS] = vJambAssignments;
+        setJambAssignments(storage.getJambAssignments());
+      }
     }
   };
 
@@ -413,6 +446,49 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
     }
   }, [teacher, isEditingProfile]);
 
+  const jambVisibility = useMemo(() => {
+    return getJambVisibilityForTeacher({
+      teacher,
+      config: jambConfig,
+      assignments: jambAssignments,
+      regularGrid: grid,
+    });
+  }, [teacher, jambConfig, jambAssignments, grid]);
+
+  const personalTeachingGridWithJamb = useMemo(() => {
+    if (!teacher || !jambConfig.enabled || jambVisibility.teachingAssignments.length === 0) {
+      return grid;
+    }
+    return projectJambOntoClassGrid({
+      baseGrid: grid,
+      config: jambConfig,
+      jambSubjects,
+      assignments: jambVisibility.teachingAssignments,
+      classes: configuredClasses,
+      settings,
+    });
+  }, [teacher, grid, jambConfig, jambSubjects, jambVisibility.teachingAssignments, configuredClasses, settings]);
+
+  const classViewGridWithJamb = useMemo(() => {
+    if (!teacher || !jambConfig.enabled || jambAssignments.length === 0) {
+      return grid;
+    }
+    const visibleCombined = [
+      ...jambVisibility.teachingAssignments,
+      ...jambVisibility.viewingAssignments,
+    ];
+    if (visibleCombined.length === 0) return grid;
+    return projectJambOntoClassGrid({
+      baseGrid: grid,
+      config: jambConfig,
+      jambSubjects,
+      assignments: visibleCombined,
+      classes: configuredClasses,
+      settings,
+      markViewOnlyForTeacherId: teacher.id,
+    });
+  }, [teacher, grid, jambConfig, jambSubjects, jambAssignments, jambVisibility, configuredClasses, settings]);
+
   const scheduleSummary = useMemo(() => {
     if (!teacher) {
       return {
@@ -432,14 +508,14 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
     }
     return buildTeacherScheduleSummary({
       teacher,
-      grid,
+      grid: personalTeachingGridWithJamb,
       configuredSubjects,
       configuredClasses,
       allTeachers,
       rooms,
       settings,
     });
-  }, [teacher, grid, configuredSubjects, configuredClasses, allTeachers, rooms, settings]);
+  }, [teacher, personalTeachingGridWithJamb, configuredSubjects, configuredClasses, allTeachers, rooms, settings]);
 
   const resolvedSubjects = useMemo(() => {
     if (!teacher) return [];
@@ -543,6 +619,10 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
     if (!myGrid) return;
     const cell = myGrid[d]?.[p];
     if (!cell || cell.subjectId === 'FREE') return;
+    if (cell.isJamb) {
+      showToast('JAMB lesson (schedule managed by Administration in JAMB Lessons).', 'INFO');
+      return;
+    }
     const cId = cell._realClassId || '';
     setLessonModal({
       day: d,
@@ -680,32 +760,68 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
       return { ...prev, [classId]: nw };
     });
 
-  const finishOnboarding = () => {
-    if (!teacher) return;
-    const allSubjects = new Set<string>();
-    tempSelectedClasses.forEach(cid => {
-      tempClassSubjects[cid]?.forEach(s => allSubjects.add(s));
-    });
+  const toggleJambSubject = (subjectId: string) =>
+    setTempJambSubjectIds(prev => (prev.includes(subjectId) ? prev.filter(id => id !== subjectId) : [...prev, subjectId]));
 
-    const filteredClassSubjects: Record<string, string[]> = {};
-    tempSelectedClasses.forEach(cid => {
-      if (Array.isArray(tempClassSubjects[cid]) && tempClassSubjects[cid].length > 0) {
-        filteredClassSubjects[cid] = [...tempClassSubjects[cid]];
+  const finishOnboarding = async () => {
+    if (!teacher || isSavingPortfolio) return;
+    setIsSavingPortfolio(true);
+    try {
+      const allSubjects = new Set<string>();
+      tempSelectedClasses.forEach(cid => {
+        tempClassSubjects[cid]?.forEach(s => allSubjects.add(s));
+      });
+
+      const filteredClassSubjects: Record<string, string[]> = {};
+      tempSelectedClasses.forEach(cid => {
+        if (Array.isArray(tempClassSubjects[cid]) && tempClassSubjects[cid].length > 0) {
+          filteredClassSubjects[cid] = [...tempClassSubjects[cid]];
+        }
+      });
+
+      const validJambIds = jambSubjects
+        .filter(s => tempJambSubjectIds.includes(s.id))
+        .map(s => s.id);
+
+      const updatedTeacher: Teacher = {
+        ...teacher,
+        assignedClasses: tempSelectedClasses,
+        subjectsTaught: Array.from(allSubjects),
+        classSubjects: filteredClassSubjects,
+        jambSubjectIds: validJambIds,
+        isCompleted: true,
+      };
+
+      await storage.saveTeacher(updatedTeacher);
+
+      let jambError: string | undefined;
+      let jambSkippedCount = 0;
+      if (jambSubjects.length > 0) {
+        const jambRes = await storage.updateTeacherJambSubjects(teacher.id, validJambIds);
+        if (!jambRes.ok) {
+          jambError = jambRes.error;
+        } else {
+          jambSkippedCount = jambRes.skippedConflicts?.length || 0;
+        }
+        setJambSubjects(storage.getJambSubjects());
+        setJambAssignments(storage.getJambAssignments());
       }
-    });
 
-    const updatedTeacher: Teacher = {
-      ...teacher,
-      assignedClasses: tempSelectedClasses,
-      subjectsTaught: Array.from(allSubjects),
-      classSubjects: filteredClassSubjects,
-      isCompleted: true,
-    };
-
-    storage.saveTeacher(updatedTeacher);
-    setTeacher(updatedTeacher);
-    setStep(0);
-    showToast('Teaching portfolio saved. Any matching timetable slots are bound automatically.', 'SUCCESS');
+      setTeacher(updatedTeacher);
+      setStep(0);
+      if (jambError) {
+        showToast(`Regular subjects saved, but JAMB subjects could not be saved: ${jambError}`, 'ALERT');
+      } else if (jambSkippedCount > 0) {
+        showToast(
+          `Saved. ${jambSkippedCount} JAMB ${jambSkippedCount === 1 ? 'lesson was' : 'lessons were'} skipped due to a time clash.`,
+          'ALERT'
+        );
+      } else {
+        showToast('Teaching portfolio saved. Any matching timetable slots are bound automatically.', 'SUCCESS');
+      }
+    } finally {
+      setIsSavingPortfolio(false);
+    }
   };
 
   const openPortfolioEditor = () => {
@@ -738,6 +854,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
 
     setTempSelectedClasses(currentClasses);
     setTempClassSubjects(initialMap);
+    setTempJambSubjectIds(getTeacherSelectedJambSubjectIds(teacher, jambSubjects));
     setCurrentOnboardingClassIndex(0);
     setOnboardingSearch('');
     setClassCategoryFilter('ALL');
@@ -745,32 +862,65 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
     setShowPortfolioModal(true);
   };
 
-  const savePortfolioChanges = () => {
-    if (!teacher) return;
-    const allSubjects = new Set<string>();
-    tempSelectedClasses.forEach(cid => {
-      tempClassSubjects[cid]?.forEach(s => allSubjects.add(s));
-    });
+  const savePortfolioChanges = async () => {
+    if (!teacher || isSavingPortfolio) return;
+    setIsSavingPortfolio(true);
+    try {
+      const allSubjects = new Set<string>();
+      tempSelectedClasses.forEach(cid => {
+        tempClassSubjects[cid]?.forEach(s => allSubjects.add(s));
+      });
 
-    const filteredClassSubjects: Record<string, string[]> = {};
-    tempSelectedClasses.forEach(cid => {
-      if (Array.isArray(tempClassSubjects[cid]) && tempClassSubjects[cid].length > 0) {
-        filteredClassSubjects[cid] = [...tempClassSubjects[cid]];
+      const filteredClassSubjects: Record<string, string[]> = {};
+      tempSelectedClasses.forEach(cid => {
+        if (Array.isArray(tempClassSubjects[cid]) && tempClassSubjects[cid].length > 0) {
+          filteredClassSubjects[cid] = [...tempClassSubjects[cid]];
+        }
+      });
+
+      const validJambIds = jambSubjects
+        .filter(s => tempJambSubjectIds.includes(s.id))
+        .map(s => s.id);
+
+      const updatedTeacher: Teacher = {
+        ...teacher,
+        assignedClasses: tempSelectedClasses,
+        subjectsTaught: Array.from(allSubjects),
+        classSubjects: filteredClassSubjects,
+        jambSubjectIds: validJambIds,
+        isCompleted: true,
+      };
+
+      await storage.saveTeacher(updatedTeacher);
+
+      let jambError: string | undefined;
+      let jambSkippedCount = 0;
+      if (jambSubjects.length > 0) {
+        const jambRes = await storage.updateTeacherJambSubjects(teacher.id, validJambIds);
+        if (!jambRes.ok) {
+          jambError = jambRes.error;
+        } else {
+          jambSkippedCount = jambRes.skippedConflicts?.length || 0;
+        }
+        setJambSubjects(storage.getJambSubjects());
+        setJambAssignments(storage.getJambAssignments());
       }
-    });
 
-    const updatedTeacher: Teacher = {
-      ...teacher,
-      assignedClasses: tempSelectedClasses,
-      subjectsTaught: Array.from(allSubjects),
-      classSubjects: filteredClassSubjects,
-      isCompleted: true,
-    };
-
-    storage.saveTeacher(updatedTeacher);
-    setTeacher(updatedTeacher);
-    setShowPortfolioModal(false);
-    showToast('Teaching classes & subjects updated.', 'SUCCESS');
+      setTeacher(updatedTeacher);
+      setShowPortfolioModal(false);
+      if (jambError) {
+        showToast(`Regular subjects saved, but JAMB subjects could not be saved: ${jambError}`, 'ALERT');
+      } else if (jambSkippedCount > 0) {
+        showToast(
+          `Saved. ${jambSkippedCount} JAMB ${jambSkippedCount === 1 ? 'lesson was' : 'lessons were'} skipped due to a time clash.`,
+          'ALERT'
+        );
+      } else {
+        showToast('Teaching classes & subjects updated.', 'SUCCESS');
+      }
+    } finally {
+      setIsSavingPortfolio(false);
+    }
   };
 
   const handleRequestSubmit = () => {
@@ -971,14 +1121,12 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
     const handleSelectAllSubjectsForCurrentClass = () => {
       if (!currentClass) return;
       const eligibleIds = eligibleSubjects
-        .filter(
-          s =>
-            !allTeachers.some(t => {
-              if (t.id === teacher.id || !t.assignedClasses.includes(currentClass.id)) return false;
-              const subsForClass = t.classSubjects?.[currentClass.id] ?? t.subjectsTaught;
-              return subsForClass.includes(s.id);
-            })
-        )
+        .filter(s => {
+          const otherAssigned = allTeachers.filter(
+            t => t.id !== teacher.id && isTeacherAssignedToSubjectInClass(t, currentClass.id, s)
+          );
+          return otherAssigned.length < getMaxTeachersPerSubjectSlot(s);
+        })
         .map(s => s.id);
       setTempClassSubjects(prev => ({
         ...prev,
@@ -1264,14 +1412,16 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                 {filteredSubjects.map(s => {
                   if (!currentClass) return null;
-                  const takenBy = allTeachers.find(
-                    t =>
-                      t.id !== teacher.id &&
-                      t.assignedClasses.includes(currentClass.id) &&
-                      t.subjectsTaught.includes(s.id)
+                  const otherAssigned = allTeachers.filter(
+                    t => t.id !== teacher.id && isTeacherAssignedToSubjectInClass(t, currentClass.id, s)
                   );
-                  const isTaken = !!takenBy;
+                  const maxTeachers = getMaxTeachersPerSubjectSlot(s);
+                  const isDualReligious = maxTeachers >= 2;
+                  const isTaken = otherAssigned.length >= maxTeachers;
                   const isSelected = tempClassSubjects[currentClass.id]?.includes(s.id);
+                  const assignedNames = otherAssigned
+                    .map(t => (t?.name ? t.name.split(' ')[0] : 'Staff'))
+                    .join(' & ');
 
                   return (
                     <button
@@ -1305,11 +1455,17 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                           <span>{s.code || s.id}</span>
                           {s.category && <span>· {s.category}</span>}
                         </div>
-                        {isTaken && (
+                        {isTaken ? (
                           <div className={`mt-1 text-[11px] font-semibold ${theme.isDark ? 'text-rose-300' : 'text-rose-600'}`}>
-                            Assigned to {takenBy?.name ? takenBy.name.split(' ')[0] : 'Staff'}
+                            {isDualReligious ? `2/2 Assigned to ${assignedNames}` : `Assigned to ${assignedNames}`}
                           </div>
-                        )}
+                        ) : isDualReligious ? (
+                          <div className={`mt-1 text-[11px] font-semibold ${otherAssigned.length === 1 ? (theme.isDark ? 'text-amber-300' : 'text-amber-700') : theme.textMuted}`}>
+                            {otherAssigned.length === 1
+                              ? `1/2 Co-Teaching (${assignedNames}) · 1 slot open`
+                              : 'Co-Teaching Slot (Up to 2 Teachers)'}
+                          </div>
+                        ) : null}
                       </div>
                     </button>
                   );
@@ -1318,6 +1474,94 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               {filteredSubjects.length === 0 && (
                 <div className={`py-12 text-center text-xs ${theme.textMuted}`}>No subjects found matching your search.</div>
               )}
+
+              {jambSubjects.length > 0 && (() => {
+                const filteredJambSubjects = jambSubjects.filter(js => {
+                  if (!search) return true;
+                  const classText = (js.participatingClassIds || [])
+                    .map(cid => resolveClassDisplayName(cid, catalogClasses))
+                    .join(' ')
+                    .toLowerCase();
+                  return (
+                    (js.name || '').toLowerCase().includes(search) ||
+                    (js.code || '').toLowerCase().includes(search) ||
+                    classText.includes(search) ||
+                    'jamb'.includes(search)
+                  );
+                });
+                const selectedJambCount = jambSubjects.filter(js => tempJambSubjectIds.includes(js.id)).length;
+                return (
+                  <div className={`mt-6 pt-5 border-t ${theme.isDark ? 'border-white/10' : 'border-blue-100/80'}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                      <div>
+                        <h3 className={`text-sm font-bold ${theme.textPrimary}`}>JAMB Subjects (Optional)</h3>
+                        <p className={`text-xs mt-0.5 ${theme.textMuted}`}>
+                          Pick any JAMB subjects you teach. Your choices apply across all listed classes.
+                          {!jambConfig.enabled && ' (JAMB timetable is currently turned off by admin.)'}
+                        </p>
+                      </div>
+                      <span className={`text-xs font-bold font-mono-num shrink-0 ${theme.textAccent}`}>
+                        {selectedJambCount} picked
+                      </span>
+                    </div>
+                    {filteredJambSubjects.length === 0 ? (
+                      <div className={`py-4 text-center text-xs ${theme.textMuted}`}>No JAMB subjects match your search.</div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                        {filteredJambSubjects.map(js => {
+                          const isSelected = tempJambSubjectIds.includes(js.id);
+                          const otherCount = (js.assignedTeacherIds || []).filter(tid => tid !== teacher.id).length;
+                          const participatingNames = (js.participatingClassIds || [])
+                            .map(cid => resolveClassDisplayName(cid, catalogClasses))
+                            .join(' + ');
+                          const isCombined = Boolean(js.isShared && (js.participatingClassIds || []).length > 1);
+                          return (
+                            <button
+                              key={js.id}
+                              type="button"
+                              onClick={() => toggleJambSubject(js.id)}
+                              className={`p-3 rounded-xl border text-left transition flex items-start gap-3 select-none ${
+                                isSelected ? theme.subjectSelectedCard : theme.subjectUnselectedCard
+                              }`}
+                            >
+                              <div
+                                className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 mt-0.5 border ${
+                                  isSelected
+                                    ? theme.accentBadge + ' border-transparent'
+                                    : theme.isDark
+                                      ? 'bg-white/5 border-white/25'
+                                      : 'bg-white border-blue-200'
+                                }`}
+                              >
+                                {isSelected && <Check size={13} className="stroke-[3]" />}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className={`font-bold text-xs sm:text-sm leading-tight truncate ${theme.textPrimary}`}>
+                                  {js.name}
+                                </div>
+                                <div className={`mt-1 text-[11px] font-mono-num ${theme.textMuted}`}>
+                                  {isCombined ? 'Combined' : 'One class'}
+                                  {js.code ? ` · ${js.code}` : ''}
+                                </div>
+                                {participatingNames && (
+                                  <div className={`mt-0.5 text-[11px] truncate ${theme.textSecondary}`}>
+                                    {participatingNames}
+                                  </div>
+                                )}
+                                {otherCount > 0 && (
+                                  <div className={`mt-0.5 text-[11px] ${theme.textMuted}`}>
+                                    {otherCount} other {otherCount === 1 ? 'teacher' : 'teachers'} picked
+                                  </div>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             <div className={`p-3 sm:p-4 border-t ${theme.isDark ? 'bg-black/25 border-white/10' : 'bg-slate-50/80 border-slate-200'} flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 shrink-0`}>
@@ -1358,10 +1602,17 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
               ) : (
                 <button
                   onClick={mode === 'ONBOARDING' ? finishOnboarding : savePortfolioChanges}
-                  className={`px-4 sm:px-5 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
+                  disabled={isSavingPortfolio}
+                  className={`px-4 sm:px-5 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed ${theme.primaryBtn}`}
                 >
                   <CheckCircle size={17} className="shrink-0" />
-                  <span>{mode === 'ONBOARDING' ? 'Save & Open Home' : 'Save Changes'}</span>
+                  <span>
+                    {isSavingPortfolio
+                      ? 'Saving...'
+                      : mode === 'ONBOARDING'
+                        ? 'Save & Open Home'
+                        : 'Save Changes'}
+                  </span>
                 </button>
               )}
             </div>
@@ -2241,7 +2492,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                    {grid && scheduleSummary.personalGrid && (
+                    {personalTeachingGridWithJamb && scheduleSummary.personalGrid && (
                       <div className="relative" ref={myDownloadMenuRef}>
                         <button
                           type="button"
@@ -2263,7 +2514,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                               type="button"
                               onClick={() => {
                                 setShowMyDownloadMenu(false);
-                                generatePDF(grid, teacher.id, 'TEACHER', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, allTeachers, rooms, settings);
+                                generatePDF(personalTeachingGridWithJamb, teacher.id, 'TEACHER', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, allTeachers, rooms, settings);
                               }}
                               className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs font-semibold cursor-pointer ${theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
                             >
@@ -2274,7 +2525,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                               type="button"
                               onClick={() => {
                                 setShowMyDownloadMenu(false);
-                                generateEntityCSV(grid, teacher.id, 'TEACHER', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, allTeachers, rooms, settings);
+                                generateEntityCSV(personalTeachingGridWithJamb, teacher.id, 'TEACHER', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, allTeachers, rooms, settings);
                               }}
                               className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs font-semibold cursor-pointer ${theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
                             >
@@ -2285,7 +2536,7 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                               type="button"
                               onClick={() => {
                                 setShowMyDownloadMenu(false);
-                                generateExcelWorkbook(grid, 'TEACHERS', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, [teacher], rooms, settings);
+                                generateExcelWorkbook(personalTeachingGridWithJamb, 'TEACHERS', currentSchool.name, settings.currentTerm || '', configuredClasses, configuredSubjects, [teacher], rooms, settings);
                               }}
                               className={`w-full px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs font-semibold cursor-pointer ${theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
                             >
@@ -2354,25 +2605,242 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                 )}
 
                 {scheduleSummary.personalGrid ? (
-                  <div ref={myTimetableRef}>
-                    <TimetableGridView
-                      timetable={scheduleSummary.personalGrid}
-                      classId="MY_SCHEDULE"
-                      isEditable={false}
-                      teachers={allTeachers}
-                      rooms={rooms}
-                      subjects={configuredSubjects}
-                      settings={settings}
-                      onCellClick={handleCellClickForNote}
-                      themeVariant={theme.timetableVariant}
-                    />
+                  <div className="space-y-4">
+                    {scheduleSummary.totalPeriods === 0 && (() => {
+                      const emptyClasses = (teacher.assignedClasses || [])
+                        .filter(cid => {
+                          const classDays = grid?.[cid];
+                          if (!classDays || typeof classDays !== 'object') return true;
+                          return !Object.values(classDays).some(dayObj =>
+                            dayObj && typeof dayObj === 'object' && Object.values(dayObj).some((cell: any) =>
+                              cell && cell.subjectId && cell.subjectId !== 'FREE' && cell.subjectId !== 'WORSHIP'
+                            )
+                          );
+                        })
+                        .map(cid => resolveClassDisplayName(cid, configuredClasses));
+                      const populatedClasses = (teacher.assignedClasses || [])
+                        .filter(cid => {
+                          const classDays = grid?.[cid];
+                          if (!classDays || typeof classDays !== 'object') return false;
+                          return Object.values(classDays).some(dayObj =>
+                            dayObj && typeof dayObj === 'object' && Object.values(dayObj).some((cell: any) =>
+                              cell && cell.subjectId && cell.subjectId !== 'FREE' && cell.subjectId !== 'WORSHIP'
+                            )
+                          );
+                        })
+                        .map(cid => resolveClassDisplayName(cid, configuredClasses));
+
+                      const pickedJambNames = jambSubjects
+                        .filter(js => getTeacherSelectedJambSubjectIds(teacher, jambSubjects).includes(js.id))
+                        .map(js => js.name);
+
+                      return (
+                        <div
+                          className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                            theme.isDark
+                              ? 'bg-amber-500/10 border-amber-400/35 text-amber-100'
+                              : 'bg-amber-50 border-amber-200 text-amber-950'
+                          }`}
+                        >
+                          <div className="space-y-1 text-xs leading-relaxed">
+                            <div className="font-bold text-sm">No personal lessons linked yet</div>
+                            {emptyClasses.length > 0 && (
+                              <p className="opacity-90">
+                                No lessons have been published yet for: <strong className="font-semibold">{emptyClasses.join(', ')}</strong>.
+                              </p>
+                            )}
+                            {populatedClasses.length > 0 && (
+                              <p className="opacity-90">
+                                In <strong className="font-semibold">{populatedClasses.join(', ')}</strong>, none of the published slots match your selected subjects yet (or another teacher is already assigned).
+                              </p>
+                            )}
+                            {pickedJambNames.length > 0 && !jambConfig.enabled && (
+                              <p className="opacity-90">
+                                You picked <strong className="font-semibold">{pickedJambNames.join(', ')}</strong>, but the JAMB timetable is currently turned off by Administration.
+                              </p>
+                            )}
+                            {pickedJambNames.length > 0 && jambConfig.enabled && jambVisibility.teachingAssignments.length === 0 && (
+                              <p className="opacity-90">
+                                You picked <strong className="font-semibold">{pickedJambNames.join(', ')}</strong>, but no JAMB lesson is assigned to you yet. If a lesson is already scheduled, open Edit Subjects & Classes and save again, or ask Administration to assign you.
+                              </p>
+                            )}
+                            {(teacher.assignedClasses || []).length === 0 && pickedJambNames.length === 0 && (
+                              <p className="opacity-90">
+                                Pick your classes and subjects first so matching lessons appear here automatically.
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={openPortfolioEditor}
+                              className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap ${theme.primaryBtn}`}
+                            >
+                              Edit Subjects & Classes
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setStep(5)}
+                              className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap ${theme.secondaryBtn}`}
+                            >
+                              Browse School Timetable
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                    <div ref={myTimetableRef}>
+                      <TimetableGridView
+                        timetable={scheduleSummary.personalGrid}
+                        classId="MY_SCHEDULE"
+                        isEditable={false}
+                        teachers={allTeachers}
+                        rooms={rooms}
+                        subjects={configuredSubjects}
+                        settings={settings}
+                        onCellClick={handleCellClickForNote}
+                        themeVariant={theme.timetableVariant}
+                      />
+                    </div>
                   </div>
                 ) : (
-                  <div className={`text-center py-16 text-sm border border-dashed rounded-2xl ${theme.softInset} ${theme.textMuted}`}>
-                    Your timetable has not been published by Administration yet.
+                  <div className={`text-center py-16 px-4 text-sm border border-dashed rounded-2xl space-y-2 ${theme.softInset} ${theme.textMuted}`}>
+                    <div>Your timetable has not been published by Administration yet.</div>
+                    {(() => {
+                      const pickedJambNames = jambSubjects
+                        .filter(js => getTeacherSelectedJambSubjectIds(teacher, jambSubjects).includes(js.id))
+                        .map(js => js.name);
+                      if (pickedJambNames.length === 0) return null;
+                      return (
+                        <p className="text-xs max-w-lg mx-auto">
+                          {!jambConfig.enabled
+                            ? `You picked ${pickedJambNames.join(', ')}, but the JAMB timetable is currently turned off by Administration.`
+                            : `You picked ${pickedJambNames.join(', ')}, but no JAMB lesson is assigned to you yet.`}
+                        </p>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
+
+              {/* JAMB SCHEDULE PANEL (Separates Teaching Assignments vs Read-Only Participating Class View) */}
+              {(() => {
+                const pickedJambIds = getTeacherSelectedJambSubjectIds(teacher, jambSubjects);
+                const pickedJambList = jambSubjects.filter(js => pickedJambIds.includes(js.id));
+                const hasVisibleLessons =
+                  jambConfig.enabled &&
+                  (jambVisibility.teachingAssignments.length > 0 || jambVisibility.viewingAssignments.length > 0);
+                if (!hasVisibleLessons && pickedJambList.length === 0) return null;
+                return (
+                <div className={`${theme.glassCard} p-4 sm:p-6 space-y-4`}>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className={`text-base sm:text-lg font-bold ${theme.textPrimary}`}>
+                        JAMB Lessons
+                      </h3>
+                      <p className={`text-xs mt-0.5 ${theme.textMuted}`}>
+                        {!jambConfig.enabled
+                          ? 'The JAMB timetable is currently turned off by Administration. Your selected JAMB subjects are saved and ready.'
+                          : 'Lessons you teach appear on your timetable above. Other JAMB lessons for your classes are listed below for info only — they do not count toward your workload.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {jambVisibility.teachingAssignments.length === 0 && pickedJambList.length > 0 && (
+                    <div
+                      className={`p-3 rounded-xl border text-xs ${
+                        theme.isDark
+                          ? 'bg-slate-800/50 border-slate-700 text-slate-200'
+                          : 'bg-slate-50 border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      <span className="font-semibold">Your picked JAMB subjects:</span>{' '}
+                      {pickedJambList.map(js => js.name).join(', ')}.{' '}
+                      {!jambConfig.enabled
+                        ? 'Ask Administration to turn on the JAMB timetable so lessons show on your grid.'
+                        : 'No lesson for these subjects is assigned to you yet. If Administration already scheduled one, save in Edit Subjects & Classes to sync it.'}
+                    </div>
+                  )}
+
+                  {jambVisibility.teachingAssignments.length > 0 && (
+                    <div className="space-y-2">
+                      <div className={`text-xs font-semibold ${theme.textAccent}`}>
+                        JAMB Lessons You Teach ({jambVisibility.teachingAssignments.length})
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        {jambVisibility.teachingAssignments.map(asg => {
+                          const sub = jambSubjects.find(s => s.id === asg.jambSubjectId);
+                          const classNames = asg.classIds.map(cid => resolveClassDisplayName(cid, configuredClasses)).join(' + ');
+                          const timeLabel = formatJambPeriodTimeLabel(asg.period, jambConfig, settings, asg);
+                          return (
+                            <div
+                              key={asg.id}
+                              className={`p-3 rounded-xl border ${
+                                theme.isDark
+                                  ? 'bg-indigo-950/40 border-indigo-500/40 text-indigo-100'
+                                  : 'bg-indigo-50 border-indigo-200 text-indigo-950'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-xs truncate">{sub?.name || asg.jambSubjectId}</span>
+                                <span className="text-[11px] font-medium opacity-80 shrink-0">
+                                  {asg.isShared && asg.classIds.length > 1 ? 'Combined class' : 'Teaching'}
+                                </span>
+                              </div>
+                              <div className="text-[11px] font-mono opacity-85 mt-1">
+                                {DAYS[asg.day]} · P{asg.period + 1} ({timeLabel})
+                              </div>
+                              <div className="text-[11px] opacity-80 mt-0.5 truncate">
+                                {classNames}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {jambVisibility.viewingAssignments.length > 0 && (
+                    <div className="space-y-2 pt-2">
+                      <div className={`text-xs font-semibold ${theme.textMuted}`}>
+                        Other JAMB Lessons in Your Classes — Info Only ({jambVisibility.viewingAssignments.length})
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        {jambVisibility.viewingAssignments.map(asg => {
+                          const sub = jambSubjects.find(s => s.id === asg.jambSubjectId);
+                          const classNames = asg.classIds.map(cid => resolveClassDisplayName(cid, configuredClasses)).join(' + ');
+                          const teacherNames = asg.teacherIds.map(tid => resolveTeacherDisplayName(tid, allTeachers)).join(', ');
+                          const timeLabel = formatJambPeriodTimeLabel(asg.period, jambConfig, settings, asg);
+                          return (
+                            <div
+                              key={asg.id}
+                              className={`p-3 rounded-xl border ${
+                                theme.isDark
+                                  ? 'bg-slate-800/60 border-slate-700 text-slate-200'
+                                  : 'bg-slate-50 border-slate-200 text-slate-800'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-xs truncate">{sub?.name || asg.jambSubjectId}</span>
+                                <span className="text-[11px] opacity-70 shrink-0">
+                                  Info only
+                                </span>
+                              </div>
+                              <div className="text-[11px] font-mono opacity-80 mt-1">
+                                {DAYS[asg.day]} • P{asg.period + 1} ({timeLabel})
+                              </div>
+                              <div className="text-[11px] opacity-75 mt-0.5 truncate">
+                                Classes: {classNames}{teacherNames ? ` • ${teacherNames}` : ''}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+                );
+              })()}
 
               {absences.length > 0 && (
                 <div className={`${theme.glassCard} p-5`}>
@@ -2496,10 +2964,10 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   </div>
                 </div>
 
-                {grid ? (
+                {classViewGridWithJamb ? (
                   <div ref={schoolTimetableRef}>
                     <TimetableGridView
-                      timetable={grid}
+                      timetable={classViewGridWithJamb}
                       classId={viewClassId}
                       isEditable={true}
                       teachers={allTeachers}
@@ -2508,7 +2976,16 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                       settings={settings}
                       themeVariant={theme.timetableVariant}
                       onCellClick={(d, p) => {
-                        const cell = grid?.[viewClassId]?.[d]?.[p];
+                        const cell = classViewGridWithJamb?.[viewClassId]?.[d]?.[p];
+                        if (cell?.isJamb) {
+                          showToast(
+                            cell.isViewOnly
+                              ? 'JAMB session (viewing only — managed by Administration).'
+                              : 'JAMB teaching session (managed inside Admin JAMB Lessons).',
+                            'INFO'
+                          );
+                          return;
+                        }
                         if (
                           cell &&
                           cell.teacherId !== teacher.id &&
@@ -3001,6 +3478,49 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                     ))}
                   </div>
                 )}
+
+                {(() => {
+                  const selectedJambIds = getTeacherSelectedJambSubjectIds(teacher, jambSubjects);
+                  const selectedJambList = jambSubjects.filter(js => selectedJambIds.includes(js.id));
+                  if (jambSubjects.length === 0) return null;
+                  return (
+                    <div className={`border-t ${theme.isDark ? 'border-white/10' : 'border-slate-200'}`}>
+                      <div className="px-4 sm:px-5 pt-4 pb-2 flex items-center justify-between gap-2">
+                        <span className={`text-xs font-bold ${theme.textPrimary}`}>
+                          JAMB Subjects ({selectedJambList.length})
+                        </span>
+                        <span className={`text-[11px] ${theme.textMuted}`}>Optional</span>
+                      </div>
+                      {selectedJambList.length === 0 ? (
+                        <div className={`px-4 sm:px-5 pb-4 text-xs ${theme.textMuted}`}>
+                          No JAMB subjects picked yet. Click Edit Subjects & Classes to choose any you teach.
+                        </div>
+                      ) : (
+                        <div className={theme.divider}>
+                          {selectedJambList.map(js => {
+                            const classText = (js.participatingClassIds || [])
+                              .map(cid => resolveClassDisplayName(cid, configuredClasses))
+                              .join(' + ');
+                            return (
+                              <div key={js.id} className={`px-4 sm:px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 sm:gap-3 text-xs transition ${theme.isDark ? 'hover:bg-white/[0.03]' : 'hover:bg-white/50'}`}>
+                                <div className="min-w-0">
+                                  <span className={`font-bold ${theme.textPrimary}`}>{js.name}</span>
+                                  {js.code && <span className={`font-mono-num ml-2 ${theme.textAccent}`}>{js.code}</span>}
+                                  {classText && (
+                                    <div className={`mt-0.5 ${theme.textSecondary}`}>{classText}</div>
+                                  )}
+                                </div>
+                                <span className={`text-[11px] font-medium whitespace-nowrap ${theme.textMuted}`}>
+                                  {js.isShared && (js.participatingClassIds || []).length > 1 ? 'Combined class' : 'One class'}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -3301,9 +3821,9 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
           onOpenWhatsNew={async () => {
             try {
               const res = await storage.fetchWhatsNew();
-              setWhatsNewPreviewRelease(res?.latestRelease || res?.latestPendingRelease || SENTINEL_RELEASE);
+              setWhatsNewPreviewRelease(res?.latestRelease || res?.latestPendingRelease || LATEST_RELEASE);
             } catch {
-              setWhatsNewPreviewRelease(SENTINEL_RELEASE);
+              setWhatsNewPreviewRelease(LATEST_RELEASE);
             }
           }}
         />

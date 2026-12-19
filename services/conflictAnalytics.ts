@@ -6,6 +6,7 @@ import {
   findTimetableClashes
 } from './clashDetection';
 import { detectGridConflicts } from './generator';
+import { resolveMaxPerDay } from './curriculum_eligibility';
 
 export type ConflictFilterKind = 'ALL' | 'INTER_CLASH' | 'EXTRA_CLASH' | 'ROOM_CLASH' | 'BALANCE';
 
@@ -475,10 +476,43 @@ export function buildConflictAnalyticsData(
       }
     } else if (gc.type === 'WARNING') {
       const cId = gc.classId || '';
+      const cell = cId ? grid[cId]?.[gc.day]?.[gc.period] : null;
+      const subjectId =
+        (cell && typeof cell.subjectId === 'string' && cell.subjectId.trim()) ||
+        (typeof gc.subjectId === 'string' && gc.subjectId.trim()) ||
+        '';
+      const subObj = subjectId
+        ? effectiveSubjects.find(s => s.id === subjectId) || ALL_SUBJECTS.find(s => s.id === subjectId)
+        : undefined;
+      const subjectLabel = subjectId ? (subObj?.name || subjectId) : '';
+      const dayLabel = DAYS[gc.day] || `Day ${gc.day + 1}`;
+
+      let repeatPeriods: string[] = [];
+      if (cId && subjectId && grid[cId]?.[gc.day]) {
+        for (let pp = 0; pp < periodsCount; pp++) {
+          const pCell = grid[cId]?.[gc.day]?.[pp];
+          if (pCell && pCell.subjectId === subjectId) {
+            repeatPeriods.push(PERIODS[pp]?.label || `P${pp + 1}`);
+          }
+        }
+      }
+
+      const allowedMax = subObj ? resolveMaxPerDay(subObj) : undefined;
+      const countOnDay = repeatPeriods.length;
+      const enrichedMessage = subjectLabel
+        ? countOnDay > 1
+          ? `${subjectLabel} appears ${countOnDay}× on ${dayLabel} (${repeatPeriods.join(', ')}) — balance notice, not a teacher clash${
+              allowedMax !== undefined
+                ? `. Daily limit: ${allowedMax}/day${countOnDay <= allowedMax ? ' (within limit)' : ' (above limit)'}.`
+                : '.'
+            }`
+          : `${subjectLabel} repeated on ${dayLabel} — balance notice, not a teacher clash.`
+        : gc.message;
+
       const item: SlotConflictItem = {
         id: gc.id,
         category: 'BALANCE',
-        kindLabel: 'Daily Subject Repeat Warning',
+        kindLabel: 'Balance Warning (Same-Day Repeat)',
         severity: 'WARNING',
         day: gc.day,
         period: gc.period,
@@ -487,8 +521,8 @@ export function buildConflictAnalyticsData(
         classNames: cId ? [resolveClassName(cId, effectiveClasses)] : [],
         teacherIds: [],
         teacherNames: [],
-        subjectNames: [],
-        message: gc.message
+        subjectNames: subjectLabel ? [subjectLabel] : [],
+        message: enrichedMessage
       };
       allItems.push(item);
 

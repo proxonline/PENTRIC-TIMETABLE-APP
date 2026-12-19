@@ -96,3 +96,30 @@ test('buildConflictAnalyticsData maps Interclashes and Extraclashes to exact (da
   assert.equal(summary.totalExtraclashSubjects, 1);
   assert.equal(summary.matrix[1][0].extraclashSubjectCount, 1);
 });
+
+test('buildConflictAnalyticsData enriches same-day repeat warnings with subject name, periods, and zero critical clashes', () => {
+  const grid: TimetableGrid = {
+    JS3A: {
+      1: {
+        1: { subjectId: 'math_jss', teacherId: 'SYSTEM', teacherIds: ['SYSTEM'], classId: 'JS3A' },
+        6: { subjectId: 'math_jss', teacherId: 'SYSTEM', teacherIds: ['SYSTEM'], classId: 'JS3A' },
+      },
+    },
+  };
+
+  const summary = buildConflictAnalyticsData(grid, ALL_CLASSES, [], ALL_SUBJECTS);
+  assert.equal(summary.totalCritical, 0);
+  assert.equal(summary.totalInterclashes, 0);
+  assert.equal(summary.totalExtraclashes, 0);
+  assert.equal(summary.totalRoomClashes, 0);
+  assert.equal(summary.totalWarnings, 1);
+
+  const warningItem = summary.allItems[0];
+  assert.equal(warningItem.severity, 'WARNING');
+  assert.equal(warningItem.category, 'BALANCE');
+  assert.deepEqual(warningItem.subjectNames, ['Mathematics']);
+  assert.match(warningItem.message, /Mathematics appears 2× on Tuesday/i);
+  assert.match(warningItem.message, /P2, P7/);
+  assert.match(warningItem.message, /not a teacher clash/i);
+});
+

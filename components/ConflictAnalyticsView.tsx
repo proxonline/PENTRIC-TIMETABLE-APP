@@ -90,6 +90,14 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
     return bucket.totalIssues;
   };
 
+  const filterBucketCriticalCount = (bucket: SlotConflictBucket): number => {
+    if (filterKind === 'INTER_CLASH') return bucket.interclashCount;
+    if (filterKind === 'EXTRA_CLASH') return bucket.extraclashTeacherCount + bucket.extraclashSubjectCount;
+    if (filterKind === 'ROOM_CLASH') return bucket.roomClashCount;
+    if (filterKind === 'BALANCE') return 0;
+    return bucket.totalCritical;
+  };
+
   const filteredItems = useMemo(() => {
     let items = analytics.allItems;
     if (selectedSlot) {
@@ -274,12 +282,16 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
       .attr('ry', 8)
       .attr('fill', d => getCellFill(d))
       .attr('stroke', d => {
-        if (filterBucketCount(d) > 0) return isDark ? '#fca5a5' : '#7f1d1d';
+        const count = filterBucketCount(d);
+        if (count > 0) {
+          const critCount = filterBucketCriticalCount(d);
+          return critCount > 0 ? (isDark ? '#fca5a5' : '#7f1d1d') : (isDark ? '#fcd34d' : '#b45309');
+        }
         return d.isWorshipSlot ? worshipStroke : cleanStroke;
       })
       .attr('stroke-width', 1);
 
-    // Primary cell text (conflict count or "Worship" or active classes count)
+    // Primary cell text (clash vs warn count, "Worship", or active classes count)
     cellGroups
       .append('text')
       .attr('x', x.bandwidth() / 2)
@@ -287,7 +299,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
       .attr('text-anchor', 'middle')
       .attr('dominant-baseline', 'middle')
       .attr('font-family', 'JetBrains Mono, monospace')
-      .attr('font-size', d => (filterBucketCount(d) > 0 ? '13px' : '10px'))
+      .attr('font-size', d => (filterBucketCount(d) > 0 ? '12px' : '10px'))
       .attr('font-weight', d => (filterBucketCount(d) > 0 ? '700' : '500'))
       .attr('fill', d => {
         if (filterBucketCount(d) > 0) return '#ffffff';
@@ -296,7 +308,13 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
       })
       .text(d => {
         const count = filterBucketCount(d);
-        if (count > 0) return `${count} clash`;
+        if (count > 0) {
+          const critCount = filterBucketCriticalCount(d);
+          const warnCount = Math.max(0, count - critCount);
+          if (critCount === 0) return `${count} warn`;
+          if (warnCount === 0) return `${count} clash`;
+          return `${critCount}c · ${warnCount}w`;
+        }
         if (d.isWorshipSlot) return 'Worship';
         if (!analytics.hasGrid) return '—';
         return `${d.activeLessonCount} cls`;
@@ -345,7 +363,10 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
       .attr('stroke', d => {
         const isSel = selectedSlot && selectedSlot.day === d.day && selectedSlot.period === d.period;
         if (isSel) return isDark ? '#38bdf8' : '#0284c7';
-        if (filterBucketCount(d) > 0) return isDark ? '#fca5a5' : '#7f1d1d';
+        if (filterBucketCount(d) > 0) {
+          const critCount = filterBucketCriticalCount(d);
+          return critCount > 0 ? (isDark ? '#fca5a5' : '#7f1d1d') : (isDark ? '#fcd34d' : '#b45309');
+        }
         return d.isWorshipSlot ? worshipStroke : cleanStroke;
       })
       .attr('stroke-width', d =>
@@ -596,7 +617,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
       .call(axis =>
         axis
           .selectAll('.tick text')
-          .attr('fill', '#dc2626')
+          .attr('fill', analytics.totalCritical > 0 ? '#dc2626' : '#d97706')
           .attr('font-size', '11px')
           .attr('font-family', 'JetBrains Mono, monospace')
       );
@@ -779,7 +800,11 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
               {analytics.mostAffectedClass ? analytics.mostAffectedClass.className : 'None'}
             </span>
             <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 font-mono-num shrink-0">
-              {analytics.mostAffectedClass ? `${analytics.mostAffectedClass.total} issue(s)` : '0 issues'}
+              {analytics.mostAffectedClass
+                ? analytics.mostAffectedClass.critical > 0
+                  ? `${analytics.mostAffectedClass.total} issue(s)`
+                  : `${analytics.mostAffectedClass.warning} warn(s)`
+                : '0 issues'}
             </span>
           </div>
           <div className="mt-2.5 text-xs text-slate-500 dark:text-slate-400 font-mono-num">
@@ -875,6 +900,20 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
             )}
           </div>
 
+          {/* Honest reassurance banner when there are ZERO critical clashes and only balance warnings */}
+          {analytics.totalCritical === 0 && analytics.totalWarnings > 0 && (
+            <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/30 px-4 py-3.5 flex items-start gap-3 text-xs sm:text-sm text-emerald-900 dark:text-emerald-100">
+              <CheckCircle2 size={18} className="text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-bold">0 Actual Clashes Found</div>
+                <p className="text-emerald-800/90 dark:text-emerald-200/90 leading-relaxed">
+                  All {analytics.totalWarnings} item(s) below are soft <strong>same-day subject repeat warnings</strong> (not teacher, multi-subject, or venue clashes).
+                  {teachers.length === 0 ? ' Because 0 teachers are registered yet, this is a class layout balance check only.' : ''}
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* PRIMARY D3 CHART: WEEKLY TIMESLOT CONFLICT HEATMAP */}
           <div className="studio-bento rounded-3xl p-4 sm:p-6">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-5">
@@ -883,7 +922,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
                   Weekly Timeslot Conflict Heatmap (D3 Matrix)
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Hover any cell for teacher &amp; class contention counts. Click a timeslot to pin conflicts in the inspector below.
+                  Hover any cell for class &amp; teacher contention counts. Click a timeslot to pin clashes or warnings in the inspector below.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 dark:text-slate-300">
@@ -934,7 +973,9 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     {barGroupMode === 'DAY'
-                      ? 'Total clashes grouped by weekday'
+                      ? analytics.totalCritical > 0
+                        ? 'Clashes & balance warnings grouped by weekday'
+                        : 'Balance warnings grouped by weekday (0 critical clashes)'
                       : 'Top affected classes (click a bar to filter)'}
                   </p>
                 </div>
@@ -976,11 +1017,11 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
                     Period Contention Curve (P1–P8)
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Average simultaneous classes (sky line) vs. clash spikes (crimson bars)
+                    Average simultaneous classes (sky line) vs. issues (amber = warnings, red = clashes)
                   </p>
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                  Left: Classes · Right: Clashes
+                  Left: Classes · Right: Issues
                 </div>
               </div>
               <div ref={contentionWrapRef} className="relative w-full">
@@ -996,10 +1037,12 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
                   {selectedSlot
                     ? `Timeslot Drilldown · ${DAYS[selectedSlot.day]} ${bellPeriods[selectedSlot.period]?.label} (${bellPeriods[selectedSlot.period]?.time})`
-                    : 'Problematic Timeslots & Conflict Inspector'}
+                    : analytics.totalCritical > 0
+                      ? 'Problematic Timeslots & Conflict Inspector'
+                      : 'Balance Warnings & Timeslot Inspector'}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono-num">
-                  Showing {filteredItems.length} issue(s)
+                  Showing {filteredItems.length} item(s) · {filteredItems.filter(i => i.severity === 'CRITICAL').length} critical clash(es) · {filteredItems.filter(i => i.severity === 'WARNING').length} warning(s)
                 </p>
               </div>
             </div>

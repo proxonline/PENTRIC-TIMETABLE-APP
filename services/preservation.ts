@@ -10,6 +10,7 @@ import {
 } from '../types';
 import { ALL_CLASSES, ALL_SUBJECTS } from '../constants';
 import { findTimetableClashes } from './clashDetection';
+import { isDualTeacherReligiousSubject } from './curriculum_eligibility';
 import {
   CURRENT_APP_VERSION,
   CURRENT_MIGRATION_VERSION,
@@ -40,6 +41,9 @@ export const BACKUP_PROTECTED_KEYS = [
   'ota_migration_history_v1',
   'ota_releases_v1',
   'ota_release_acks_v1',
+  'ota_jamb_config_v1',
+  'ota_jamb_subjects_v1',
+  'ota_jamb_assignments_v1',
 ] as const;
 
 export const MAX_BACKUP_CHUNK_CHARS = 480_000;
@@ -490,6 +494,98 @@ export const MIGRATION_REGISTRY: MigrationDefinition[] = [
       if (!Array.isArray(keys['ota_release_acks_v1'])) {
         keys['ota_release_acks_v1'] = [];
         migrated++;
+      }
+
+      return { recordsExamined: examined, recordsMigrated: migrated };
+    },
+  },
+  {
+    migrationId: '003_curriculum_preservation_and_coteach',
+    version: 3,
+    name: 'Preserve Custom Curriculum & Enable Dual-Teacher IRS / CRS and Agric / FM Support',
+    description:
+      'Registers Pentric Harmony 3.2.0 release metadata and safely sets co-teaching flags on existing IRS / CRS and Agric / FM subjects without altering deleted subjects, custom subjects, or live timetables.',
+    affectedCollections: ['ota_subjects_v2', 'ota_releases_v1'],
+    up: (keys) => {
+      let examined = 0;
+      let migrated = 0;
+
+      // 1. Additively append any new built-in releases (Harmony 3.2.0) to release history
+      const existingReleases: ReleaseRecord[] = Array.isArray(keys['ota_releases_v1'])
+        ? [...keys['ota_releases_v1']]
+        : [];
+      const existingReleaseIds = new Set(existingReleases.map((r) => r?.id).filter(Boolean));
+      let releaseAdded = false;
+      for (const baselineRelease of DEFAULT_RELEASE_MANIFEST) {
+        examined++;
+        if (!existingReleaseIds.has(baselineRelease.id)) {
+          existingReleases.push(deepClone(baselineRelease));
+          releaseAdded = true;
+          migrated++;
+        }
+      }
+      if (releaseAdded || !Array.isArray(keys['ota_releases_v1'])) {
+        keys['ota_releases_v1'] = existingReleases;
+      }
+
+      // 2. Enable allowCoTeaching / maxTeachers = 2 ONLY on existing IRS / CRS and Agric / FM subjects; never add or delete subjects
+      if (Array.isArray(keys['ota_subjects_v2'])) {
+        for (const sub of keys['ota_subjects_v2']) {
+          if (!sub || typeof sub !== 'object') continue;
+          examined++;
+          if (isDualTeacherReligiousSubject(sub)) {
+            let subChanged = false;
+            if (sub.allowCoTeaching !== true) {
+              sub.allowCoTeaching = true;
+              subChanged = true;
+            }
+            if (typeof sub.maxTeachers !== 'number' || sub.maxTeachers < 2) {
+              sub.maxTeachers = 2;
+              subChanged = true;
+            }
+            if (subChanged) migrated++;
+          }
+        }
+      }
+
+      return { recordsExamined: examined, recordsMigrated: migrated };
+    },
+  },
+  {
+    migrationId: '004_jamb_timetable_support',
+    version: 4,
+    name: 'Initialize Flexible JAMB Timetable Containers',
+    description:
+      'Additively initializes empty JAMB configuration, subject, and assignment containers when missing without altering existing school records, subjects, teachers, or live timetables.',
+    affectedCollections: ['ota_jamb_config_v1', 'ota_jamb_subjects_v1', 'ota_jamb_assignments_v1'],
+    up: (keys) => {
+      let examined = 0;
+      let migrated = 0;
+
+      if (!keys['ota_jamb_config_v1'] || typeof keys['ota_jamb_config_v1'] !== 'object' || Array.isArray(keys['ota_jamb_config_v1'])) {
+        keys['ota_jamb_config_v1'] = {
+          enabled: false,
+          days: [0, 1, 2, 3, 4],
+          periods: [0, 1],
+          allowNonAssociatedTeacherView: false,
+        };
+        migrated++;
+      } else {
+        examined++;
+      }
+
+      if (!Array.isArray(keys['ota_jamb_subjects_v1'])) {
+        keys['ota_jamb_subjects_v1'] = [];
+        migrated++;
+      } else {
+        examined += keys['ota_jamb_subjects_v1'].length;
+      }
+
+      if (!Array.isArray(keys['ota_jamb_assignments_v1'])) {
+        keys['ota_jamb_assignments_v1'] = [];
+        migrated++;
+      } else {
+        examined += keys['ota_jamb_assignments_v1'].length;
       }
 
       return { recordsExamined: examined, recordsMigrated: migrated };
@@ -1077,3 +1173,24 @@ export function createRecoveryLogEntry(
     timestamp: Date.now(),
   };
 }
+
+/**
+ * Determines which baseline seeded keys are safe to persist to Firestore after startup.
+ * Never persists any default seed if Firestore hydration failed/timed out, and never
+ * overwrites a collection document that already exists in Firestore (preserving admin deletions and customizations).
+ */
+export function resolveStartupSeedKeysToSync(params: {
+  hydrated: boolean;
+  hydratedDocIds: ReadonlySet<string> | string[];
+  seededKeys: string[];
+}): string[] {
+  if (!params.hydrated || !Array.isArray(params.seededKeys) || params.seededKeys.length === 0) {
+    return [];
+  }
+  const existingSet =
+    params.hydratedDocIds instanceof Set
+      ? params.hydratedDocIds
+      : new Set(Array.isArray(params.hydratedDocIds) ? params.hydratedDocIds : []);
+  return Array.from(new Set(params.seededKeys)).filter((key) => key && !existingSet.has(key));
+}
+

@@ -30,6 +30,17 @@ import {
 import { adminAuth, adminDb, getOtaStoreDocFromFirestore, syncOtaStoreDocToFirestore, updateOtaStoreListInFirestore, deleteOtaStoreDocFromFirestore, syncSchoolDocToFirestore, deleteSchoolDocFromFirestore, isFirestoreKeyWriteActive, getLastFirestoreWriteAt, hasAdminCredentials } from './services/firebaseAdmin';
 import { bindTeacherToTimetableGrid } from './services/teacherAutoBind';
 import { findTimetableClashes } from './services/clashDetection';
+import {
+  DEFAULT_JAMB_CONFIG,
+  filterJambAssignmentsForTeacher,
+  normalizeJambAssignment,
+  normalizeJambConfig,
+  normalizeJambSubject,
+  syncJambSubjectTeacherDeltaToAssignments,
+  syncTeacherAssignmentsForSelection,
+  syncTeacherJambSubjectMembership,
+  validateJambAssignment
+} from './services/jamb';
 import { enforceListRetentionAndBudget, MAX_PROFILE_PICTURE_CHARS } from './services/retention';
 import firebaseConfigJson from './firebase-applet-config.json' with { type: 'json' };
 import {
@@ -57,6 +68,7 @@ import {
   createVerifiedBackupPackage,
   deepClone,
   isMarkedTestRecord,
+  resolveStartupSeedKeysToSync,
   runDatabaseIntegrityCheck,
   runSequentialMigrations,
   validateRestorePayload,
@@ -387,22 +399,18 @@ function seedDefaultStoreData(): { modified: boolean; seededKeys: string[] } {
     seededKeys.push('ota_classes');
   }
 
-  // 3. Ensure Subjects & Purge invalid stream definitions
+  // 3. Ensure Subjects ONLY when completely uninitialized; never re-insert admin-deleted subjects
   if (!store.keys['ota_subjects_v2'] || (Array.isArray(store.keys['ota_subjects_v2']) && store.keys['ota_subjects_v2'].length === 0) || Object.keys(store.keys['ota_subjects_v2']).length === 0) {
     store.keys['ota_subjects_v2'] = [...ALL_SUBJECTS];
     modified = true;
     seededKeys.push('ota_subjects_v2');
   } else {
     let currentSubs = Array.isArray(store.keys['ota_subjects_v2']) ? store.keys['ota_subjects_v2'] : Object.values(store.keys['ota_subjects_v2']);
-    // Strictly purge eco_sci and yor_sci (Yoruba and Economics are strictly BC subjects!)
+    // Strictly exclude obsolete eco_sci and yor_sci invalid IDs without restoring deleted catalog subjects (including yor_bc)
     const cleanSubs = currentSubs.filter((s: any) => s && s.id !== 'eco_sci' && s.id !== 'yor_sci');
-    if (!cleanSubs.some((s: any) => s && s.id === 'yor_bc')) {
-      cleanSubs.push({ id: 'yor_bc', name: 'Yoruba', code: 'YORU', category: 'SSS_BC', level: 'SENIOR', stream: 'BC', isCore: false, defaultPeriodCount: 2, periodsPerWeek: 2, maxPerDay: 1 });
-    }
-    if (cleanSubs.length !== currentSubs.length) {
+    if (cleanSubs.length !== currentSubs.length || !Array.isArray(store.keys['ota_subjects_v2'])) {
       store.keys['ota_subjects_v2'] = cleanSubs;
       modified = true;
-      seededKeys.push('ota_subjects_v2');
     }
   }
 
@@ -656,7 +664,14 @@ async function syncTeachersAndVaultToFirestore(teacherList?: any[]): Promise<boo
   }
 }
 
-async function hydrateStoreFromFirestore() {
+interface HydrationResult {
+  success: boolean;
+  hydratedDocIds: Set<string>;
+  modified: boolean;
+}
+
+async function hydrateStoreFromFirestore(): Promise<HydrationResult> {
+  const hydratedDocIds = new Set<string>();
   try {
     if (!hasAdminCredentials || !adminDb) {
       throw new Error('Firebase Admin SDK credentials unavailable');
@@ -666,7 +681,7 @@ async function hydrateStoreFromFirestore() {
       adminDb.collection('schools').get()
     ]);
     const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Firestore reachability timeout')), 6000)
+      setTimeout(() => reject(new Error('Firestore reachability timeout')), 10000)
     );
     const [snap, schoolsSnap] = await Promise.race([fetchAllPromise, timeoutPromise]);
     let modified = false;
@@ -674,6 +689,7 @@ async function hydrateStoreFromFirestore() {
     // First decrypt serverVault if present so teacher/admin secrets can rehydrate immediately
     const vaultDoc = snap.docs.find(d => d.id === 'ota_server_vault_v1');
     if (vaultDoc && vaultDoc.data()?.payload?.encrypted) {
+      hydratedDocIds.add('ota_server_vault_v1');
       const decrypted = decryptVault(vaultDoc.data().payload);
       if (decrypted && typeof decrypted === 'object') {
         Object.assign(serverVault, decrypted);
@@ -685,6 +701,7 @@ async function hydrateStoreFromFirestore() {
       if (key === 'app_state' || key === 'ota_server_vault_v1' || key.startsWith('ota_backup_chunk_')) return;
       const data = docSnap.data();
       if (!data || data.payload === undefined) return;
+      hydratedDocIds.add(key);
 
       if (key === 'ota_pending_verifications_v1') {
         if (Array.isArray(data.payload)) {
@@ -788,6 +805,7 @@ async function hydrateStoreFromFirestore() {
 
     // Reconcile dedicated /schools collection docs with ota_schools_v1
     if (schoolsSnap && !schoolsSnap.empty) {
+      hydratedDocIds.add('ota_schools_v1');
       const existingSchools = Array.isArray(store.keys['ota_schools_v1'])
         ? [...store.keys['ota_schools_v1']]
         : Object.values(store.keys['ota_schools_v1'] || {});
@@ -808,8 +826,10 @@ async function hydrateStoreFromFirestore() {
       populateServerVaultFromMemory();
       console.log('[Server Startup] Successfully hydrated authoritative store from Firebase Firestore!');
     }
+    return { success: true, hydratedDocIds, modified };
   } catch (err: any) {
     console.warn('[Server Startup] Firestore hydration notice:', err?.message || err);
+    return { success: false, hydratedDocIds, modified: false };
   }
 }
 
@@ -874,7 +894,9 @@ const LIST_KEYS = [
   'ota_exams',
   'ota_absences_v1',
   'ota_audit_logs_v1',
-  'ota_schools_v1'
+  'ota_schools_v1',
+  'ota_jamb_subjects_v1',
+  'ota_jamb_assignments_v1'
 ];
 
 const PUBLIC_EXPOSED_KEYS = [
@@ -947,6 +969,28 @@ function getSanitizedKeys(role?: string, userId?: string): Record<string, any> {
         sanitized[k] = notifs;
       } else if (role === 'TEACHER' && userId) {
         sanitized[k] = notifs.filter((n: any) => n && (n.recipientId === 'ALL' || n.recipientId === userId));
+      }
+      continue;
+    }
+
+    if (k === 'ota_jamb_assignments_v1') {
+      const rawAssignments = (Array.isArray(val) ? val : Object.values(val || {}))
+        .map((a: any) => normalizeJambAssignment(a))
+        .filter((a: any) => Boolean(a));
+      if (role === 'ADMIN') {
+        sanitized[k] = rawAssignments;
+      } else if (role === 'TEACHER' && userId) {
+        const teachers = Array.isArray(store.keys['ota_teachers_v3'])
+          ? store.keys['ota_teachers_v3']
+          : Object.values(store.keys['ota_teachers_v3'] || {});
+        const teacherObj = teachers.find((t: any) => t && t.id === userId) || { id: userId };
+        const config = normalizeJambConfig(store.keys['ota_jamb_config_v1'] || DEFAULT_JAMB_CONFIG);
+        sanitized[k] = filterJambAssignmentsForTeacher({
+          teacher: teacherObj,
+          config,
+          assignments: rawAssignments,
+          regularGrid: store.keys['ota_timetable_v2']
+        });
       }
       continue;
     }
@@ -1032,6 +1076,23 @@ function filterPayloadForRole(payload: any, role: string, userId?: string): any 
         if (isTeacher && userId) {
           const list = Array.isArray(v) ? v : Object.values(v || {});
           filtered[k] = list.filter((n: any) => n && (n.recipientId === 'ALL' || n.recipientId === userId));
+        }
+      } else if (k === 'ota_jamb_assignments_v1') {
+        if (isTeacher && userId) {
+          const rawAssignments = (Array.isArray(v) ? v : Object.values(v || {}))
+            .map((a: any) => normalizeJambAssignment(a))
+            .filter((a: any) => Boolean(a));
+          const teachers = Array.isArray(store.keys['ota_teachers_v3'])
+            ? store.keys['ota_teachers_v3']
+            : Object.values(store.keys['ota_teachers_v3'] || {});
+          const teacherObj = teachers.find((t: any) => t && t.id === userId) || { id: userId };
+          const config = normalizeJambConfig(store.keys['ota_jamb_config_v1'] || DEFAULT_JAMB_CONFIG);
+          filtered[k] = filterJambAssignmentsForTeacher({
+            teacher: teacherObj,
+            config,
+            assignments: rawAssignments,
+            regularGrid: store.keys['ota_timetable_v2']
+          });
         }
       } else if (PUBLIC_EXPOSED_KEYS.includes(k) || isTeacher) {
         filtered[k] = v;
@@ -3391,23 +3452,28 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
   if (decoded.role === 'TEACHER' && (role === 'ADMIN' || adminId)) {
     return res.status(403).json({ success: false, error: 'Forbidden: Teachers cannot modify administrator passwords.' });
   }
-  if (decoded.role === 'TEACHER' || (decoded.role === 'ADMIN' && role === 'TEACHER' && req.body.id)) {
+  if (decoded.role === 'TEACHER' || (decoded.role === 'ADMIN' && role === 'TEACHER' && (req.body.id || req.body.teacherId))) {
     const teachersObj = store.keys['ota_teachers_v3'] || {};
     const teacherList = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
-    const targetId = decoded.role === 'TEACHER' ? (req.body.id || decoded.id) : req.body.id;
+    const requestedTeacherId = req.body.id || req.body.teacherId;
+    const targetId = decoded.role === 'TEACHER' ? (requestedTeacherId || decoded.id) : requestedTeacherId;
     if (decoded.role === 'TEACHER' && targetId !== decoded.id) {
       return res.status(403).json({ success: false, error: 'Forbidden: You can only update your own password.' });
     }
     const teacher = teacherList.find((t: any) => t && t.id === targetId);
     if (teacher) {
-      if (rawOldPass && teacher.password) {
+      const existingCred = teacher.password || serverVault[teacher.id]?.passwordHash;
+      if (decoded.role === 'TEACHER' && existingCred) {
+        if (!rawOldPass) {
+          return res.status(400).json({ success: false, error: 'Current password is required.' });
+        }
         let oldMatch = false;
-        if (/^\$2[aby]\$/.test(teacher.password)) {
+        if (/^\$2[aby]\$/.test(existingCred)) {
           try {
-            oldMatch = bcrypt.compareSync(rawOldPass, teacher.password) || (rawOldPass !== rawOldPass.trim() && bcrypt.compareSync(rawOldPass.trim(), teacher.password));
+            oldMatch = bcrypt.compareSync(rawOldPass, existingCred) || (rawOldPass !== rawOldPass.trim() && bcrypt.compareSync(rawOldPass.trim(), existingCred));
           } catch {}
         } else {
-          oldMatch = rawOldPass === teacher.password || (rawOldPass !== rawOldPass.trim() && rawOldPass.trim() === teacher.password);
+          oldMatch = rawOldPass === existingCred || (rawOldPass !== rawOldPass.trim() && rawOldPass.trim() === existingCred);
         }
         if (!oldMatch) {
           return res.status(400).json({ success: false, error: 'Current password does not match' });
@@ -3415,6 +3481,7 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
       }
       teacher.password = bcrypt.hashSync(rawNewPass, 10);
       teacher.mustChangePassword = false;
+      teacher.updatedAt = Date.now();
       upsertServerVaultEntry(teacher, 'TEACHER');
       store.version = Date.now();
       const sanitizedTeachers = getSanitizedKeys('ADMIN')['ota_teachers_v3'];
@@ -3427,6 +3494,150 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
   }
 
   return res.status(404).json({ success: false, error: 'User not found' });
+});
+
+// Teacher JAMB Subject Selection Route (Strictly Authenticated & Self/Admin-Enforced)
+app.post('/api/teachers/:id/jamb-subjects', requireAuth, async (req, res) => {
+  const decoded = (req as any).user;
+  const targetTeacherId = String(req.params.id || '').trim();
+  if (!targetTeacherId) {
+    return res.status(400).json({ success: false, error: 'Teacher ID is required.' });
+  }
+  if (decoded.role !== 'ADMIN' && !(decoded.role === 'TEACHER' && decoded.id === targetTeacherId)) {
+    return res.status(403).json({ success: false, error: 'Forbidden: You can only update your own JAMB subject selections.' });
+  }
+
+  const rawSelection = req.body?.jambSubjectIds;
+  if (!Array.isArray(rawSelection)) {
+    return res.status(400).json({ success: false, error: 'jambSubjectIds must be an array.' });
+  }
+  if (rawSelection.length > 200 || rawSelection.some((item: any) => typeof item !== 'string')) {
+    return res.status(400).json({ success: false, error: 'Invalid JAMB subject selection payload.' });
+  }
+
+  const teachersRaw = store.keys['ota_teachers_v3'] || [];
+  const teacherList: any[] = Array.isArray(teachersRaw) ? teachersRaw : Object.values(teachersRaw);
+  const teacherIdx = teacherList.findIndex((t: any) => t && t.id === targetTeacherId);
+  if (teacherIdx === -1) {
+    return res.status(404).json({ success: false, error: 'Teacher account not found.' });
+  }
+
+  const rawJambSubjects = store.keys['ota_jamb_subjects_v1'] || [];
+  const normalizedSubjects = (Array.isArray(rawJambSubjects) ? rawJambSubjects : Object.values(rawJambSubjects))
+    .map((s: any) => normalizeJambSubject(s))
+    .filter((s: any) => Boolean(s));
+
+  const now = Date.now();
+  const membership = syncTeacherJambSubjectMembership({
+    teacherId: targetTeacherId,
+    selectedSubjectIds: rawSelection,
+    jambSubjects: normalizedSubjects,
+    now,
+  });
+
+  if (membership.invalidIds.length > 0) {
+    return res.status(400).json({
+      success: false,
+      error: 'One or more selected JAMB subjects are no longer available. Please refresh and try again.',
+    });
+  }
+
+  const prevTeacher = teacherList[teacherIdx];
+  const prevIds: string[] = Array.isArray(prevTeacher.jambSubjectIds) ? prevTeacher.jambSubjectIds : [];
+  const prevCombinedIds = new Set<string>(prevIds);
+  for (const sub of normalizedSubjects) {
+    if (Array.isArray(sub.assignedTeacherIds) && sub.assignedTeacherIds.includes(targetTeacherId)) {
+      prevCombinedIds.add(sub.id);
+    }
+  }
+  const deselectedSubjectIds = Array.from(prevCombinedIds).filter(
+    (id) => !membership.selectedIds.includes(id)
+  );
+  const teacherIdsChanged =
+    prevIds.length !== membership.selectedIds.length ||
+    membership.selectedIds.some((id) => !prevIds.includes(id));
+
+  const nextTeacher = {
+    ...prevTeacher,
+    jambSubjectIds: membership.selectedIds,
+    updatedAt: teacherIdsChanged || membership.changedCount > 0 ? now : prevTeacher.updatedAt,
+  };
+  const nextTeacherList = [...teacherList];
+  nextTeacherList[teacherIdx] = nextTeacher;
+
+  // Sync existing JAMB lessons so lessons created before the teacher picked this subject
+  // appear on their personal timetable immediately (with genuine teacher clash protection).
+  const rawJambAssignments = store.keys['ota_jamb_assignments_v1'] || [];
+  const normalizedAssignments = (Array.isArray(rawJambAssignments) ? rawJambAssignments : Object.values(rawJambAssignments))
+    .map((a: any) => normalizeJambAssignment(a))
+    .filter((a: any) => Boolean(a));
+  const jambConfig = normalizeJambConfig(store.keys['ota_jamb_config_v1'] || DEFAULT_JAMB_CONFIG);
+  const classesRaw = store.keys['ota_classes'] || [];
+  const classList = Array.isArray(classesRaw) ? classesRaw : Object.values(classesRaw);
+
+  const assignmentSync = syncTeacherAssignmentsForSelection({
+    teacherId: targetTeacherId,
+    addForSubjectIds: membership.selectedIds,
+    removeForSubjectIds: deselectedSubjectIds,
+    assignments: normalizedAssignments,
+    jambSubjects: membership.updatedSubjects,
+    config: jambConfig,
+    regularGrid: store.keys['ota_timetable_v2'],
+    classes: classList,
+    teachers: nextTeacherList,
+    now,
+  });
+
+  store.keys['ota_jamb_subjects_v1'] = membership.updatedSubjects;
+  store.keys['ota_teachers_v3'] = nextTeacherList;
+  if (assignmentSync.changedCount > 0) {
+    store.keys['ota_jamb_assignments_v1'] = assignmentSync.updatedAssignments;
+  }
+  store.version = now;
+
+  try {
+    const writes: Promise<any>[] = [
+      syncOtaStoreDocToFirestore('ota_jamb_subjects_v1', membership.updatedSubjects),
+      syncTeachersAndVaultToFirestore(nextTeacherList),
+    ];
+    if (assignmentSync.changedCount > 0) {
+      writes.push(syncOtaStoreDocToFirestore('ota_jamb_assignments_v1', assignmentSync.updatedAssignments));
+    }
+    await Promise.all(writes);
+  } catch (err: any) {
+    console.error('[JAMB] Failed to persist teacher JAMB subject selection:', err?.message || err);
+    return res.status(500).json({ success: false, error: 'Could not save JAMB subject selection right now. Please try again.' });
+  }
+
+  const sanitizedTeachers = getSanitizedKeys('ADMIN')['ota_teachers_v3'];
+  const changedKeysPayload: Record<string, any> = {
+    ota_jamb_subjects_v1: membership.updatedSubjects,
+    ota_teachers_v3: sanitizedTeachers,
+  };
+  if (assignmentSync.changedCount > 0) {
+    changedKeysPayload.ota_jamb_assignments_v1 = assignmentSync.updatedAssignments;
+  }
+  broadcastToClients('update', {
+    version: store.version,
+    changedKeys: changedKeysPayload,
+  });
+
+  const visibleAssignments = decoded.role === 'ADMIN'
+    ? assignmentSync.updatedAssignments
+    : filterJambAssignmentsForTeacher({
+        teacher: nextTeacher,
+        config: jambConfig,
+        assignments: assignmentSync.updatedAssignments,
+        regularGrid: store.keys['ota_timetable_v2'],
+      });
+
+  return res.json({
+    success: true,
+    jambSubjectIds: membership.selectedIds,
+    jambSubjects: membership.updatedSubjects,
+    jambAssignments: visibleAssignments,
+    skippedConflicts: assignmentSync.skippedConflicts,
+  });
 });
 
 
@@ -4116,6 +4327,62 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
     }
   }
 
+  // Server-side validation & normalization for JAMB configuration, subjects, and assignments
+  let normalizedBodyData = data;
+  let jambSubjectTeacherDelta: { subjectId: string; addedTeacherIds: string[]; removedTeacherIds: string[] } | null = null;
+  if (key === 'ota_jamb_config_v1' && !isDelete && data && typeof data === 'object') {
+    normalizedBodyData = normalizeJambConfig({ ...data, updatedBy: user.name || user.username || 'Admin' });
+  } else if (key === 'ota_jamb_subjects_v1' && item_id && item_id !== 'fixed' && !isDelete && data && typeof data === 'object') {
+    const normSub = normalizeJambSubject({ ...data, id: item_id });
+    if (!normSub) {
+      return res.status(400).json({ success: false, error: 'Invalid JAMB subject payload: name is required.' });
+    }
+    const rawExistingSubs = store.keys['ota_jamb_subjects_v1'] || [];
+    const existingSubList = Array.isArray(rawExistingSubs) ? rawExistingSubs : Object.values(rawExistingSubs);
+    const prevSub = existingSubList.find((s: any) => s && s.id === item_id);
+    if (prevSub) {
+      const prevTids: string[] = Array.isArray(prevSub.assignedTeacherIds) ? prevSub.assignedTeacherIds : [];
+      const nextTids: string[] = Array.isArray(normSub.assignedTeacherIds) ? normSub.assignedTeacherIds : [];
+      const addedTeacherIds = nextTids.filter((tid) => !prevTids.includes(tid));
+      const removedTeacherIds = prevTids.filter((tid) => !nextTids.includes(tid));
+      if (addedTeacherIds.length > 0 || removedTeacherIds.length > 0) {
+        jambSubjectTeacherDelta = { subjectId: item_id, addedTeacherIds, removedTeacherIds };
+      }
+    }
+    normalizedBodyData = normSub;
+  } else if (key === 'ota_jamb_assignments_v1' && item_id && item_id !== 'fixed' && !isDelete && data && typeof data === 'object') {
+    const normAssignment = normalizeJambAssignment({ ...data, id: item_id, createdBy: data.createdBy || user.name || user.username || 'Admin' });
+    if (!normAssignment) {
+      return res.status(400).json({ success: false, error: 'Invalid JAMB lesson payload.' });
+    }
+    const config = normalizeJambConfig(store.keys['ota_jamb_config_v1'] || DEFAULT_JAMB_CONFIG);
+    const jambSubjects = (Array.isArray(store.keys['ota_jamb_subjects_v1']) ? store.keys['ota_jamb_subjects_v1'] : Object.values(store.keys['ota_jamb_subjects_v1'] || {}))
+      .map((s: any) => normalizeJambSubject(s))
+      .filter((s: any) => Boolean(s));
+    const existingAssignments = (Array.isArray(store.keys['ota_jamb_assignments_v1']) ? store.keys['ota_jamb_assignments_v1'] : Object.values(store.keys['ota_jamb_assignments_v1'] || {}))
+      .map((a: any) => normalizeJambAssignment(a))
+      .filter((a: any) => Boolean(a));
+    const classes = Array.isArray(store.keys['ota_classes']) ? store.keys['ota_classes'] : Object.values(store.keys['ota_classes'] || {});
+    const teachers = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
+    const validation = validateJambAssignment({
+      candidate: normAssignment,
+      config,
+      jambSubjects,
+      existingAssignments,
+      regularGrid: store.keys['ota_timetable_v2'],
+      classes,
+      teachers
+    });
+    if (!validation.valid) {
+      return res.status(409).json({
+        success: false,
+        error: validation.errors[0]?.message || 'JAMB scheduling conflict detected.',
+        errors: validation.errors
+      });
+    }
+    normalizedBodyData = normAssignment;
+  }
+
   const now = Date.now();
   store.version = now;
   let timetableAffected = false;
@@ -4248,13 +4515,13 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
     touchedRoots.add(key);
     await enqueueSyncKeyOperation(key, async () => {
       if (item_id && item_id !== 'fixed') {
-        applyItemUpdate(key, item_id, data, !!isDelete);
-        await syncCredentialsIfIncluded(key, item_id, data, !!isDelete);
+        applyItemUpdate(key, item_id, normalizedBodyData, !!isDelete);
+        await syncCredentialsIfIncluded(key, item_id, normalizedBodyData, !!isDelete);
         if (key === 'ota_teachers_v3' && isDelete) {
           if (scrubTeacherFromTimetable(item_id)) timetableAffected = true;
         }
         if (LIST_KEYS.includes(key)) {
-          const itemPayload = sanitizeForKey(key, data);
+          const itemPayload = sanitizeForKey(key, normalizedBodyData);
           const memSeedRaw = Array.isArray(store.keys[key]) ? store.keys[key] : Object.values(store.keys[key] || {});
           const memSeed = (key === 'ota_teachers_v3' || key === 'ota_admins')
             ? memSeedRaw.map((item: any) => sanitizeForKey(key, item))
@@ -4290,20 +4557,20 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
           await syncOtaStoreDocToFirestore(key, store.keys[key]);
         }
       } else {
-        if (isDelete || data === null || data === undefined) {
+        if (isDelete || normalizedBodyData === null || normalizedBodyData === undefined) {
           delete store.keys[key];
           await deleteOtaStoreDocFromFirestore(key);
         } else {
           if (LIST_KEYS.includes(key)) {
             let rawArr: any[] = [];
-            if (Array.isArray(data)) {
-              rawArr = data.filter((i: any) => i !== null && i !== undefined);
-            } else if (data && typeof data === 'object') {
-              rawArr = Object.values(data).filter((i: any) => i !== null && i !== undefined);
+            if (Array.isArray(normalizedBodyData)) {
+              rawArr = normalizedBodyData.filter((i: any) => i !== null && i !== undefined);
+            } else if (normalizedBodyData && typeof normalizedBodyData === 'object') {
+              rawArr = Object.values(normalizedBodyData).filter((i: any) => i !== null && i !== undefined);
             }
             store.keys[key] = enforceListRetentionAndBudget(key, rawArr);
           } else {
-            store.keys[key] = data;
+            store.keys[key] = normalizedBodyData;
           }
           if (key === 'ota_teachers_v3') {
             await syncTeachersAndVaultToFirestore(store.keys[key]);
@@ -4331,6 +4598,66 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
       changedKeys[root] = store.keys[root];
     }
   });
+
+  if (jambSubjectTeacherDelta) {
+    const rawSubs = store.keys['ota_jamb_subjects_v1'] || [];
+    const normSubs = (Array.isArray(rawSubs) ? rawSubs : Object.values(rawSubs))
+      .map((s: any) => normalizeJambSubject(s))
+      .filter((s: any) => Boolean(s));
+    const rawAsgs = store.keys['ota_jamb_assignments_v1'] || [];
+    const normAsgs = (Array.isArray(rawAsgs) ? rawAsgs : Object.values(rawAsgs))
+      .map((a: any) => normalizeJambAssignment(a))
+      .filter((a: any) => Boolean(a));
+    const jConfig = normalizeJambConfig(store.keys['ota_jamb_config_v1'] || DEFAULT_JAMB_CONFIG);
+    const jClasses = Array.isArray(store.keys['ota_classes']) ? store.keys['ota_classes'] : Object.values(store.keys['ota_classes'] || {});
+    const jTeachersRaw = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
+
+    const deltaSync = syncJambSubjectTeacherDeltaToAssignments({
+      jambSubjectId: jambSubjectTeacherDelta.subjectId,
+      addedTeacherIds: jambSubjectTeacherDelta.addedTeacherIds,
+      removedTeacherIds: jambSubjectTeacherDelta.removedTeacherIds,
+      assignments: normAsgs,
+      jambSubjects: normSubs,
+      config: jConfig,
+      regularGrid: store.keys['ota_timetable_v2'],
+      classes: jClasses,
+      teachers: jTeachersRaw,
+      now,
+    });
+    if (deltaSync.changedCount > 0) {
+      store.keys['ota_jamb_assignments_v1'] = deltaSync.updatedAssignments;
+      changedKeys['ota_jamb_assignments_v1'] = deltaSync.updatedAssignments;
+      await syncOtaStoreDocToFirestore('ota_jamb_assignments_v1', deltaSync.updatedAssignments).catch(() => {});
+    }
+
+    // Also keep teacher.jambSubjectIds consistent when admin adds or removes teachers on a JAMB subject
+    const addSet = new Set(jambSubjectTeacherDelta.addedTeacherIds);
+    const remSet = new Set(jambSubjectTeacherDelta.removedTeacherIds);
+    let teachersDirty = false;
+    const syncedTeachers = jTeachersRaw.map((t: any) => {
+      if (!t || !t.id) return t;
+      const cur: string[] = Array.isArray(t.jambSubjectIds) ? [...t.jambSubjectIds] : [];
+      const hasSub = cur.includes(jambSubjectTeacherDelta!.subjectId);
+      if (addSet.has(t.id) && !hasSub) {
+        teachersDirty = true;
+        return { ...t, jambSubjectIds: [...cur, jambSubjectTeacherDelta!.subjectId], updatedAt: now };
+      }
+      if (remSet.has(t.id) && hasSub) {
+        teachersDirty = true;
+        return { ...t, jambSubjectIds: cur.filter((id) => id !== jambSubjectTeacherDelta!.subjectId), updatedAt: now };
+      }
+      return t;
+    });
+    if (teachersDirty) {
+      store.keys['ota_teachers_v3'] = syncedTeachers;
+      changedKeys['ota_teachers_v3'] = syncedTeachers.map((t: any) => sanitizeTeacherRecord(t, false));
+      await syncTeachersAndVaultToFirestore(syncedTeachers).catch(() => {});
+    }
+  }
+
+  if (touchedRoots.has('ota_jamb_config_v1') && store.keys['ota_jamb_assignments_v1'] !== undefined) {
+    changedKeys['ota_jamb_assignments_v1'] = store.keys['ota_jamb_assignments_v1'];
+  }
 
   if (timetableAffected && store.keys['ota_timetable_v2'] !== undefined) {
     changedKeys['ota_timetable_v2'] = store.keys['ota_timetable_v2'];
@@ -5225,7 +5552,11 @@ app.post('/api/developer/force-sync', requireDeveloper, async (req, res) => {
 
   try {
     if (direction === 'pull') {
-      await hydrateStoreFromFirestore();
+      const hydRes = await hydrateStoreFromFirestore();
+      if (!hydRes.success) {
+        return res.status(503).json({ success: false, error: 'Failed to reach Firestore to pull authoritative state.' });
+      }
+      broadcastToClients('init', { version: store.version, keys: getSanitizedKeys('ADMIN') });
     } else if (direction === 'push') {
       const sanitized = getSanitizedKeys();
       for (const [k, v] of Object.entries(sanitized)) {
@@ -6457,6 +6788,9 @@ async function runStartupPreservationAndMigrations(firestoreHydrated: boolean): 
       syncOtaStoreDocToFirestore('ota_releases_v1', store.keys['ota_releases_v1'] || DEFAULT_RELEASE_MANIFEST),
       syncOtaStoreDocToFirestore('ota_release_acks_v1', store.keys['ota_release_acks_v1'] || []),
       syncOtaStoreDocToFirestore('ota_settings_v3', store.keys['ota_settings_v3']),
+      syncOtaStoreDocToFirestore('ota_jamb_config_v1', store.keys['ota_jamb_config_v1'] || DEFAULT_JAMB_CONFIG),
+      syncOtaStoreDocToFirestore('ota_jamb_subjects_v1', store.keys['ota_jamb_subjects_v1'] || []),
+      syncOtaStoreDocToFirestore('ota_jamb_assignments_v1', store.keys['ota_jamb_assignments_v1'] || []),
     ]).catch((err) => recordSyncError('startup_preservation_sync', err));
   }
 
@@ -7356,19 +7690,25 @@ function startServer() {
 
   // Hydrate authoritative Firebase Firestore data and start listeners without blocking port binding
   (async () => {
-    let hydrated = false;
+    const emptyHydration = (): HydrationResult => ({
+      success: false,
+      hydratedDocIds: new Set<string>(),
+      modified: false,
+    });
+    let hydResult: HydrationResult = emptyHydration();
     try {
       let hydrationTimeoutId: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        hydrateStoreFromFirestore().then(() => { hydrated = true; }),
-        new Promise<void>((resolve) => {
+      hydResult = await Promise.race([
+        hydrateStoreFromFirestore(),
+        new Promise<HydrationResult>((resolve) => {
           hydrationTimeoutId = setTimeout(() => {
-            console.warn('[Server Startup] Firestore initial hydration exceeded 8s timeout; proceeding with startup and background sync.');
-            resolve();
-          }, 8000);
+            console.warn('[Server Startup] Firestore initial hydration exceeded 12s timeout; proceeding with read-only startup fallback and background retry.');
+            resolve(emptyHydration());
+          }, 12000);
         })
       ]);
       if (hydrationTimeoutId) clearTimeout(hydrationTimeoutId);
+      const hydrated = hydResult.success === true;
       const pwMigrated = runPasswordMigration();
       const preSeedTeachersCount = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'].length : 0;
       const { seededKeys } = seedDefaultStoreData();
@@ -7380,9 +7720,14 @@ function startServer() {
           await syncOtaStoreDocToFirestore('ota_admins', (Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins'])).map(sanitizeAdminRecord)).catch(() => {});
         }
       }
-      if (hydrated && seededKeys.length > 0) {
+      const safeKeysToSync = resolveStartupSeedKeysToSync({
+        hydrated,
+        hydratedDocIds: hydResult.hydratedDocIds,
+        seededKeys,
+      });
+      if (safeKeysToSync.length > 0) {
         const PERSISTABLE_BASELINE_KEYS = ['ota_schools_v1', 'ota_classes', 'ota_subjects_v2', 'ota_rooms', 'ota_settings_v3', 'ota_timetable_metadata_v1'];
-        for (const seedKey of seededKeys) {
+        for (const seedKey of safeKeysToSync) {
           if (seedKey === 'ota_admins' && !pwMigrated && store.keys['ota_admins']) {
             await syncOtaStoreDocToFirestore('ota_admins', (Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins'])).map(sanitizeAdminRecord)).catch(() => {});
           } else if (PERSISTABLE_BASELINE_KEYS.includes(seedKey) && store.keys[seedKey] !== undefined) {
@@ -7392,6 +7737,32 @@ function startServer() {
       }
       await runStartupPreservationAndMigrations(hydrated);
       setupServerFirestoreListeners();
+
+      // If startup Firestore read timed out or failed transiently, retry non-destructively in background until hydrated
+      if (!hydrated) {
+        const retryDelays = [5000, 12000, 25000, 45000, 60000];
+        let retryIdx = 0;
+        const scheduleNextHydrationRetry = () => {
+          if (retryIdx >= retryDelays.length) return;
+          const waitMs = retryDelays[retryIdx++];
+          const timer = setTimeout(async () => {
+            try {
+              const retryRes = await hydrateStoreFromFirestore();
+              if (retryRes.success) {
+                runPasswordMigration();
+                populateServerVaultFromMemory();
+                await runStartupPreservationAndMigrations(true);
+                setupServerFirestoreListeners();
+                broadcastToClients('init', { version: store.version, keys: getSanitizedKeys('ADMIN') });
+                return;
+              }
+            } catch {}
+            scheduleNextHydrationRetry();
+          }, waitMs);
+          if (typeof timer.unref === 'function') timer.unref();
+        };
+        scheduleNextHydrationRetry();
+      }
     } catch (err) {
       console.error('[Server Startup] Initialization notice:', err);
       seedDefaultStoreData();
