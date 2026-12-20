@@ -226,3 +226,37 @@ test('Export Utils: generateAllTeachersCSV and generateMasterTeacherPDFBooklet e
     URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+test('Quota & Setup Safety: Firestore quota errors never trigger false First-Run Setup or infinite reconnect storms', () => {
+  const fbAdmin = readProjectFile('services/firebaseAdmin.ts');
+  const serverSrc = readProjectFile('server.ts');
+  const authSrc = readProjectFile('components/Auth.tsx');
+
+  // Circuit breaker, timeouts, and non-swallowing read helper in firebaseAdmin.ts
+  assert.match(fbAdmin, /isFirestoreQuotaError/);
+  assert.match(fbAdmin, /getOtaStoreDocWithStatus/);
+  assert.match(fbAdmin, /getFirestoreHealthState/);
+  assert.match(fbAdmin, /FIRESTORE_QUOTA_COOLDOWN_MS/);
+  assert.match(fbAdmin, /if \(quotaErr \|\| isTimeout \|\| attempt === 2\)/);
+
+  // server.ts blocks setup when not hydrated, checks txAdmins, uses single-pass onSnapshot hydration, and backs off on errors
+  assert.match(serverSrc, /storeHydrationState/);
+  assert.match(serverSrc, /shouldAllowDirectFirestoreFallbackRead/);
+  assert.match(serverSrc, /hydrateAndListenOnce/);
+  assert.match(serverSrc, /if \(!txAdmins\)/);
+  assert.match(serverSrc, /dbUnavailable:\s*true/);
+  assert.equal(/setupServerFirestoreListeners\(\);\s*\n\s*\/\/ If startup Firestore read timed out/.test(serverSrc), false);
+
+  // Auth.tsx handles dbUnavailable honestly and applies AbortController timeouts
+  assert.match(authSrc, /dbStatusNotice/);
+  assert.match(authSrc, /data\.dbUnavailable === true/);
+  assert.match(authSrc, /new AbortController\(\)/);
+  assert.equal(/setInterval\(checkServerApproval,\s*2500\)/.test(authSrc), false);
+
+  // Additional quota protections: explorer caching/in-memory fast path, no duplicate backup chunks in ota_app_store, and unhydrated write guards
+  assert.match(serverSrc, /firebaseExplorerCache/);
+  assert.match(serverSrc, /clearFirebaseExplorerCache/);
+  assert.match(serverSrc, /wroteAdminSubcollection/);
+  assert.match(serverSrc, /!txUpdated && !isFirestoreKeyWriteActive\(k\) && storeHydrationState === 'hydrated'/);
+});
+

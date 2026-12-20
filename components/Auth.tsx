@@ -39,6 +39,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
   const [showPass, setShowPass] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [needsInitialSetup, setNeedsInitialSetup] = useState(false);
+  const [dbStatusNotice, setDbStatusNotice] = useState<{ quotaExceeded: boolean; message: string } | null>(null);
   const [setupForm, setSetupForm] = useState({ name: '', username: '', email: '', password: '', confirmPassword: '' });
 
   const currentSchool = storage.getCurrentSchool() || {
@@ -71,19 +72,44 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
     return () => clearInterval(timer);
   }, [resendCooldown]);
 
-  // Check if system needs one-time initial administrator setup
+  // Check if system needs one-time initial administrator setup (never show setup when DB is unavailable)
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/auth/setup-status')
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    fetch('/api/auth/setup-status', { signal: controller.signal })
       .then(res => (res.ok ? res.json() : null))
       .then(data => {
-        if (!cancelled && data && data.needsInitialSetup === true) {
+        if (cancelled || !data) return;
+        if (data.dbUnavailable === true) {
+          setNeedsInitialSetup(false);
+          setDbStatusNotice({
+            quotaExceeded: Boolean(data.quotaExceeded),
+            message:
+              data.message ||
+              (data.quotaExceeded
+                ? 'Database read limit reached for today. Your saved timetables and accounts are safe and will load once the limit resets.'
+                : 'Database is temporarily unavailable. Your saved timetables and accounts are safe — please try again shortly.'),
+          });
+          return;
+        }
+        setDbStatusNotice(null);
+        if (data.needsInitialSetup === true) {
           setNeedsInitialSetup(true);
+        } else {
+          setNeedsInitialSetup(false);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setNeedsInitialSetup(false);
+      })
+      .finally(() => {
+        clearTimeout(timeoutId);
+      });
     return () => {
       cancelled = true;
+      clearTimeout(timeoutId);
+      controller.abort();
     };
   }, []);
 
@@ -154,7 +180,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
 
     const unsub = storage.subscribe(() => { checkLocalTeachers(); });
     checkServerApproval();
-    const interval = setInterval(checkServerApproval, 2500);
+    const interval = setInterval(checkServerApproval, 10000);
     return () => {
       cancelled = true;
       unsub();
@@ -298,25 +324,38 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
     setError('');
 
     try {
-      const attemptLogin = () =>
-        fetch('/api/auth/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            role: roleMode,
-            username: formData.username.trim(),
-            password: formData.password
-          })
-        });
+      const attemptLogin = async () => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 12000);
+        try {
+          return await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              role: roleMode,
+              username: formData.username.trim(),
+              password: formData.password
+            })
+          });
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      };
 
       let res: Response;
       try {
         res = await attemptLogin();
-        if (res.status === 502 || res.status === 503 || res.status === 504) {
+        if (res.status === 502 || res.status === 504) {
           await new Promise(r => setTimeout(r, 500));
           res = await attemptLogin();
         }
-      } catch {
+      } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          setError('Sign-in request timed out. The database may be temporarily busy or at its daily read limit.');
+          setIsLoading(false);
+          return;
+        }
         await new Promise(r => setTimeout(r, 500));
         res = await attemptLogin();
       }
@@ -347,7 +386,9 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
         } else if (data.code === 'CREDENTIAL_MISSING') {
           setError('Your account requires a password reset.');
         } else if (data.code === 'AUTH_DATA_UNAVAILABLE') {
-          setError('Authentication service is temporarily unavailable. Please try again.');
+          const msg = data.error || 'Authentication service is temporarily unavailable. Please try again.';
+          setDbStatusNotice({ quotaExceeded: Boolean(data.quotaExceeded), message: msg });
+          setError(msg);
         } else if (data.code === 'RATE_LIMITED') {
           setError('Too many attempts. Please wait before trying again.');
         } else {
@@ -603,10 +644,13 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
       return;
     }
     setIsLoading(true);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
     try {
       const res = await fetch('/api/auth/first-run-setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           name: setupForm.name.trim(),
           username: setupForm.username.trim().toLowerCase(),
@@ -616,6 +660,15 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
+        if (res.status === 503 || data.code === 'AUTH_DATA_UNAVAILABLE') {
+          setNeedsInitialSetup(false);
+          setDbStatusNotice({
+            quotaExceeded: Boolean(data.quotaExceeded),
+            message:
+              data.error ||
+              'Database is temporarily unavailable or has reached its daily read limit. Existing timetables and accounts are safe.',
+          });
+        }
         setError(data.error || 'Could not complete initial administrator setup.');
         return;
       }
@@ -624,9 +677,14 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
       if (data.user?.id) storage.setAdminSession(data.user.id);
       setNeedsInitialSetup(false);
       onLogin('ADMIN');
-    } catch {
-      setError('Unable to reach server for initial administrator setup.');
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        setError('Request timed out because the database did not respond. Existing timetables and accounts have not been modified.');
+      } else {
+        setError('Unable to reach server for initial administrator setup.');
+      }
     } finally {
+      clearTimeout(timeoutId);
       setIsLoading(false);
     }
   };
@@ -1016,6 +1074,18 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
                      {successNotice && view === 'LOGIN' && (
                          <div className="mb-5 p-3.5 bg-emerald-50/90 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-xs font-semibold rounded-2xl flex items-center gap-2.5 border border-emerald-200/80 dark:border-emerald-800/50">
                              <CheckCircle size={16} className="shrink-0" /> <span>{successNotice}</span>
+                         </div>
+                     )}
+
+                     {dbStatusNotice && view === 'LOGIN' && (
+                         <div className="mb-5 p-3.5 bg-amber-50/90 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-xs font-semibold rounded-2xl flex items-start gap-2.5 border border-amber-300/80 dark:border-amber-700/60">
+                             <AlertCircle size={16} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                             <div className="space-y-0.5">
+                                 <p className="font-bold">
+                                     {dbStatusNotice.quotaExceeded ? 'Database Read Limit Reached' : 'Database Temporarily Unavailable'}
+                                 </p>
+                                 <p className="font-medium leading-relaxed opacity-90">{dbStatusNotice.message}</p>
+                             </div>
                          </div>
                      )}
 

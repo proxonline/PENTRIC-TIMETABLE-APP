@@ -27,7 +27,24 @@ import {
   runServerLightningAnalysis,
   runServerTimetableAudit,
 } from './services/geminiServer';
-import { adminAuth, adminDb, getOtaStoreDocFromFirestore, syncOtaStoreDocToFirestore, updateOtaStoreListInFirestore, deleteOtaStoreDocFromFirestore, syncSchoolDocToFirestore, deleteSchoolDocFromFirestore, isFirestoreKeyWriteActive, getLastFirestoreWriteAt, hasAdminCredentials } from './services/firebaseAdmin';
+import {
+  adminAuth,
+  adminDb,
+  getOtaStoreDocFromFirestore,
+  getOtaStoreDocWithStatus,
+  syncOtaStoreDocToFirestore,
+  updateOtaStoreListInFirestore,
+  deleteOtaStoreDocFromFirestore,
+  syncSchoolDocToFirestore,
+  deleteSchoolDocFromFirestore,
+  isFirestoreKeyWriteActive,
+  getLastFirestoreWriteAt,
+  hasAdminCredentials,
+  getFirestoreHealthState,
+  isFirestoreQuotaError,
+  markFirestoreError,
+  clearFirestoreQuotaState,
+} from './services/firebaseAdmin';
 import { bindTeacherToTimetableGrid } from './services/teacherAutoBind';
 import { findTimetableClashes } from './services/clashDetection';
 import {
@@ -687,14 +704,195 @@ async function syncTeachersAndVaultToFirestore(teacherList?: any[]): Promise<boo
   }
 }
 
+type StoreHydrationState = 'pending' | 'hydrated' | 'failed_quota' | 'failed_error';
+let storeHydrationState: StoreHydrationState = 'pending';
+let lastHydrationError = '';
+
+function shouldAllowDirectFirestoreFallbackRead(): boolean {
+  if (getFirestoreHealthState().quotaExceeded) return false;
+  if (storeHydrationState === 'hydrated' && unsubscribeStoreListener) return false;
+  return true;
+}
+
+function getDbUnavailableMessage(quotaExceeded: boolean): string {
+  return quotaExceeded
+    ? 'Database read limit reached for today. Your saved timetables and accounts are safe and will load automatically once the limit resets.'
+    : 'Database is temporarily unavailable. Your saved timetables and accounts are safe — please try again shortly.';
+}
+
 interface HydrationResult {
   success: boolean;
   hydratedDocIds: Set<string>;
   modified: boolean;
+  quotaExceeded?: boolean;
+  error?: string;
+}
+
+function applyFullFirestoreDocsToStore(storeDocs: any[], schoolDocs?: any[]): { hydratedDocIds: Set<string>; modified: boolean } {
+  const hydratedDocIds = new Set<string>();
+  let modified = false;
+
+  // First decrypt serverVault if present so teacher/admin secrets can rehydrate immediately
+  const vaultDoc = storeDocs.find(d => d.id === 'ota_server_vault_v1');
+  if (vaultDoc && vaultDoc.data()?.payload?.encrypted) {
+    hydratedDocIds.add('ota_server_vault_v1');
+    const decrypted = decryptVault(vaultDoc.data().payload);
+    if (decrypted && typeof decrypted === 'object') {
+      Object.assign(serverVault, decrypted);
+    }
+  }
+
+  storeDocs.forEach(docSnap => {
+    const key = docSnap.id;
+    if (key === 'app_state' || key === 'ota_server_vault_v1' || key.startsWith('ota_backup_chunk_')) return;
+    const data = docSnap.data();
+    if (!data || data.payload === undefined) return;
+    hydratedDocIds.add(key);
+
+    if (key === 'ota_developer_auth_v1') {
+      const p = data.payload;
+      if (p && typeof p === 'object' && typeof p.passwordHash === 'string' && p.passwordHash.length > 0) {
+        storedDeveloperAuth = {
+          username: typeof p.username === 'string' && p.username.trim() ? p.username.trim() : DEFAULT_DEVELOPER_ADMIN_USERNAME,
+          passwordHash: p.passwordHash,
+          claimedAt: Number(p.claimedAt) || Date.now(),
+          updatedAt: Number(p.updatedAt) || Date.now(),
+        };
+      }
+      return;
+    }
+
+    if (key === 'ota_pending_verifications_v1') {
+      if (Array.isArray(data.payload)) {
+        const now = Date.now();
+        data.payload.forEach((item: any) => {
+          if (item && item.email && item.expiresAt > now) {
+            pendingEmailVerifications.set(item.email, item);
+          }
+        });
+      }
+      return;
+    }
+
+    if (key === 'ota_pending_password_resets_v1') {
+      if (Array.isArray(data.payload)) {
+        const now = Date.now();
+        data.payload.forEach((item: any) => {
+          if (item && item.accountKey && item.codeHash && item.expiresAt > now) {
+            pendingPasswordResets.set(item.accountKey, item);
+          }
+        });
+      }
+      return;
+    }
+
+    if (key === 'ota_teachers_v3') {
+      const remoteList = Array.isArray(data.payload) ? data.payload : Object.values(data.payload || {});
+      const currentMem = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
+      const mergedTeachers: any[] = [];
+
+      remoteList.forEach((rt: any) => {
+        if (!rt || !rt.id) return;
+        if (isSyntheticTestTeacher(rt)) {
+          delete serverVault[rt.id];
+          modified = true;
+          return;
+        }
+        mergedTeachers.push(rehydrateTeacherRecord(rt, currentMem));
+      });
+
+      store.keys['ota_teachers_v3'] = mergedTeachers;
+      modified = true;
+      return;
+    }
+
+    if (key === 'ota_admins') {
+      const remoteList = Array.isArray(data.payload) ? data.payload : Object.values(data.payload || {});
+      const currentMem = Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins'] || {});
+      const mergedAdmins: any[] = [];
+      let adminEmailCleaned = false;
+
+      remoteList.forEach((ra: any) => {
+        if (!ra || !ra.id) return;
+        const aCopy = rehydrateAdminRecord(ra, currentMem);
+        if (DEVELOPER_EMAIL && (aCopy.username === 'admin' || aCopy.id === 'admin1')) {
+          if (typeof aCopy.adminEmail === 'string' && aCopy.adminEmail.trim().toLowerCase() === DEVELOPER_EMAIL) {
+            aCopy.adminEmail = '';
+            adminEmailCleaned = true;
+          }
+        }
+        mergedAdmins.push(aCopy);
+      });
+
+      store.keys['ota_admins'] = mergedAdmins;
+      if (adminEmailCleaned) {
+        syncOtaStoreDocToFirestore('ota_admins', mergedAdmins.map(sanitizeAdminRecord)).catch(() => {});
+      }
+      modified = true;
+      return;
+    }
+
+    if (key === 'ota_timetable_metadata_v1') {
+      const remoteMeta = data.payload;
+      const localMeta = store.keys['ota_timetable_metadata_v1'];
+      if (!localMeta || (remoteMeta && remoteMeta.revisionId >= (localMeta.revisionId || 0))) {
+        store.keys['ota_timetable_metadata_v1'] = remoteMeta;
+        modified = true;
+      }
+      return;
+    }
+
+    if (key === 'ota_timetable_v2') {
+      const remoteTimetable = data.payload;
+      const localTimetable = store.keys['ota_timetable_v2'];
+      const remoteRev = remoteTimetable?._revisionId || 0;
+      const localRev = localTimetable?._revisionId || 0;
+      if (!localTimetable || remoteRev >= localRev || Object.keys(localTimetable).length === 0) {
+        store.keys['ota_timetable_v2'] = remoteTimetable;
+        modified = true;
+      }
+      return;
+    }
+
+    if (Array.isArray(data.payload)) {
+      store.keys[key] = enforceListRetentionAndBudget(key, data.payload);
+    } else {
+      store.keys[key] = data.payload;
+    }
+    modified = true;
+  });
+
+  if (Array.isArray(schoolDocs) && schoolDocs.length > 0) {
+    hydratedDocIds.add('ota_schools_v1');
+    const existingSchools = Array.isArray(store.keys['ota_schools_v1'])
+      ? [...store.keys['ota_schools_v1']]
+      : Object.values(store.keys['ota_schools_v1'] || {});
+    schoolDocs.forEach(sDoc => {
+      const sData = sDoc.data();
+      if (sData && sData.id && (sData.id === 'ota_total_academy' || String(sData.id).startsWith('sch_'))) {
+        const idx = existingSchools.findIndex((x: any) => x && x.id === sData.id);
+        if (idx >= 0) existingSchools[idx] = sData;
+        else existingSchools.push(sData);
+        modified = true;
+      }
+    });
+    store.keys['ota_schools_v1'] = existingSchools;
+  }
+
+  if (modified) {
+    store.version = Date.now();
+    populateServerVaultFromMemory();
+  }
+  return { hydratedDocIds, modified };
 }
 
 async function hydrateStoreFromFirestore(): Promise<HydrationResult> {
   const hydratedDocIds = new Set<string>();
+  if (getFirestoreHealthState().quotaExceeded) {
+    storeHydrationState = 'failed_quota';
+    lastHydrationError = 'Database read limit reached for today.';
+    return { success: false, hydratedDocIds, modified: false, quotaExceeded: true, error: lastHydrationError };
+  }
   try {
     if (!hasAdminCredentials || !adminDb) {
       throw new Error('Firebase Admin SDK credentials unavailable');
@@ -703,171 +901,31 @@ async function hydrateStoreFromFirestore(): Promise<HydrationResult> {
       adminDb.collection('ota_app_store').get(),
       adminDb.collection('schools').get()
     ]);
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Firestore reachability timeout')), 10000)
-    );
-    const [snap, schoolsSnap] = await Promise.race([fetchAllPromise, timeoutPromise]);
-    let modified = false;
-
-    // First decrypt serverVault if present so teacher/admin secrets can rehydrate immediately
-    const vaultDoc = snap.docs.find(d => d.id === 'ota_server_vault_v1');
-    if (vaultDoc && vaultDoc.data()?.payload?.encrypted) {
-      hydratedDocIds.add('ota_server_vault_v1');
-      const decrypted = decryptVault(vaultDoc.data().payload);
-      if (decrypted && typeof decrypted === 'object') {
-        Object.assign(serverVault, decrypted);
-      }
-    }
-
-    snap.docs.forEach(docSnap => {
-      const key = docSnap.id;
-      if (key === 'app_state' || key === 'ota_server_vault_v1' || key.startsWith('ota_backup_chunk_')) return;
-      const data = docSnap.data();
-      if (!data || data.payload === undefined) return;
-      hydratedDocIds.add(key);
-
-      if (key === 'ota_developer_auth_v1') {
-        const p = data.payload;
-        if (p && typeof p === 'object' && typeof p.passwordHash === 'string' && p.passwordHash.length > 0) {
-          storedDeveloperAuth = {
-            username: typeof p.username === 'string' && p.username.trim() ? p.username.trim() : DEFAULT_DEVELOPER_ADMIN_USERNAME,
-            passwordHash: p.passwordHash,
-            claimedAt: Number(p.claimedAt) || Date.now(),
-            updatedAt: Number(p.updatedAt) || Date.now(),
-          };
-        }
-        return;
-      }
-
-      if (key === 'ota_pending_verifications_v1') {
-        if (Array.isArray(data.payload)) {
-          const now = Date.now();
-          data.payload.forEach((item: any) => {
-            if (item && item.email && item.expiresAt > now) {
-              pendingEmailVerifications.set(item.email, item);
-            }
-          });
-        }
-        return;
-      }
-
-      if (key === 'ota_pending_password_resets_v1') {
-        if (Array.isArray(data.payload)) {
-          const now = Date.now();
-          data.payload.forEach((item: any) => {
-            if (item && item.accountKey && item.codeHash && item.expiresAt > now) {
-              pendingPasswordResets.set(item.accountKey, item);
-            }
-          });
-        }
-        return;
-      }
-
-      if (key === 'ota_teachers_v3') {
-        const remoteList = Array.isArray(data.payload) ? data.payload : Object.values(data.payload || {});
-        const currentMem = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
-        const mergedTeachers: any[] = [];
-
-        remoteList.forEach((rt: any) => {
-          if (!rt || !rt.id) return;
-          if (isSyntheticTestTeacher(rt)) {
-            delete serverVault[rt.id];
-            modified = true;
-            return;
-          }
-          mergedTeachers.push(rehydrateTeacherRecord(rt, currentMem));
-        });
-
-        store.keys['ota_teachers_v3'] = mergedTeachers;
-        modified = true;
-        return;
-      }
-
-      if (key === 'ota_admins') {
-        const remoteList = Array.isArray(data.payload) ? data.payload : Object.values(data.payload || {});
-        const currentMem = Array.isArray(store.keys['ota_admins']) ? store.keys['ota_admins'] : Object.values(store.keys['ota_admins'] || {});
-        const mergedAdmins: any[] = [];
-        let adminEmailCleaned = false;
-
-        remoteList.forEach((ra: any) => {
-          if (!ra || !ra.id) return;
-          const aCopy = rehydrateAdminRecord(ra, currentMem);
-          if (DEVELOPER_EMAIL && (aCopy.username === 'admin' || aCopy.id === 'admin1')) {
-            if (typeof aCopy.adminEmail === 'string' && aCopy.adminEmail.trim().toLowerCase() === DEVELOPER_EMAIL) {
-              aCopy.adminEmail = '';
-              adminEmailCleaned = true;
-            }
-          }
-          mergedAdmins.push(aCopy);
-        });
-
-        store.keys['ota_admins'] = mergedAdmins;
-        if (adminEmailCleaned) {
-          syncOtaStoreDocToFirestore('ota_admins', mergedAdmins.map(sanitizeAdminRecord)).catch(() => {});
-        }
-        modified = true;
-        return;
-      }
-
-      if (key === 'ota_timetable_metadata_v1') {
-        const remoteMeta = data.payload;
-        const localMeta = store.keys['ota_timetable_metadata_v1'];
-        if (!localMeta || (remoteMeta && remoteMeta.revisionId >= (localMeta.revisionId || 0))) {
-          store.keys['ota_timetable_metadata_v1'] = remoteMeta;
-          modified = true;
-        }
-        return;
-      }
-
-      if (key === 'ota_timetable_v2') {
-        const remoteTimetable = data.payload;
-        const localTimetable = store.keys['ota_timetable_v2'];
-        const remoteRev = remoteTimetable?._revisionId || 0;
-        const localRev = localTimetable?._revisionId || 0;
-        if (!localTimetable || remoteRev >= localRev || Object.keys(localTimetable).length === 0) {
-          store.keys['ota_timetable_v2'] = remoteTimetable;
-          modified = true;
-        }
-        return;
-      }
-
-      if (Array.isArray(data.payload)) {
-        store.keys[key] = enforceListRetentionAndBudget(key, data.payload);
-      } else {
-        store.keys[key] = data.payload;
-      }
-      modified = true;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => reject(new Error('Firestore reachability timeout')), 10000);
     });
-
-    // Reconcile dedicated /schools collection docs with ota_schools_v1
-    if (schoolsSnap && !schoolsSnap.empty) {
-      hydratedDocIds.add('ota_schools_v1');
-      const existingSchools = Array.isArray(store.keys['ota_schools_v1'])
-        ? [...store.keys['ota_schools_v1']]
-        : Object.values(store.keys['ota_schools_v1'] || {});
-      schoolsSnap.docs.forEach(sDoc => {
-        const sData = sDoc.data();
-        if (sData && sData.id && (sData.id === 'ota_total_academy' || String(sData.id).startsWith('sch_'))) {
-          const idx = existingSchools.findIndex((x: any) => x && x.id === sData.id);
-          if (idx >= 0) existingSchools[idx] = sData;
-          else existingSchools.push(sData);
-          modified = true;
-        }
-      });
-      store.keys['ota_schools_v1'] = existingSchools;
-    }
-
-    if (modified) {
-      store.version = Date.now();
-      populateServerVaultFromMemory();
+    const [snap, schoolsSnap] = await Promise.race([fetchAllPromise, timeoutPromise]).finally(() => {
+      if (timeoutId) clearTimeout(timeoutId);
+    });
+    clearFirestoreQuotaState();
+    const applied = applyFullFirestoreDocsToStore(snap.docs, schoolsSnap?.docs || []);
+    storeHydrationState = 'hydrated';
+    lastHydrationError = '';
+    if (applied.modified) {
       console.log('[Server Startup] Successfully hydrated authoritative store from Firebase Firestore!');
     }
-    return { success: true, hydratedDocIds, modified };
+    return { success: true, hydratedDocIds: applied.hydratedDocIds, modified: applied.modified };
   } catch (err: any) {
-    console.warn('[Server Startup] Firestore hydration notice:', err?.message || err);
-    return { success: false, hydratedDocIds, modified: false };
+    const quotaExceeded = markFirestoreError(err);
+    storeHydrationState = quotaExceeded ? 'failed_quota' : 'failed_error';
+    lastHydrationError = err?.message || String(err);
+    console.warn('[Server Startup] Firestore hydration notice:', lastHydrationError);
+    return { success: false, hydratedDocIds, modified: false, quotaExceeded, error: lastHydrationError };
   }
 }
+
+// (hydration helper logic moved above)
 
 // Data Sanitization & Public vs Authorized Key Projections
 function sanitizeTeacherRecord(teacher: any, isPublic: boolean = false) {
@@ -1236,13 +1294,55 @@ app.post('/api/auth/admin-logout', requireAdmin, (req, res) => {
   return res.json({ success: true });
 });
 
-// One-Time First-Run Administrator Setup (only available when zero admins exist)
-app.get('/api/auth/setup-status', (_req, res) => {
+// One-Time First-Run Administrator Setup (only available when Firestore confirms zero admins exist)
+app.get('/api/auth/setup-status', async (_req, res) => {
   const adminsObj = store.keys['ota_admins'] || [];
   const adminList = Array.isArray(adminsObj) ? adminsObj : Object.values(adminsObj);
+  if (adminList.length > 0) {
+    return res.json({
+      success: true,
+      needsInitialSetup: false,
+      dbUnavailable: false,
+    });
+  }
+
+  const fsHealth = getFirestoreHealthState();
+  if (fsHealth.quotaExceeded || storeHydrationState !== 'hydrated') {
+    const quotaExceeded = fsHealth.quotaExceeded || storeHydrationState === 'failed_quota';
+    return res.json({
+      success: true,
+      needsInitialSetup: false,
+      dbUnavailable: true,
+      quotaExceeded,
+      message: getDbUnavailableMessage(quotaExceeded),
+    });
+  }
+
+  // Double-check directly against Firestore before ever showing First-Run Setup
+  const remoteCheck = await getOtaStoreDocWithStatus('ota_admins');
+  if (!remoteCheck.ok) {
+    const quotaExceeded = !!remoteCheck.quotaExceeded;
+    return res.json({
+      success: true,
+      needsInitialSetup: false,
+      dbUnavailable: true,
+      quotaExceeded,
+      message: getDbUnavailableMessage(quotaExceeded),
+    });
+  }
+  if (Array.isArray(remoteCheck.data) && remoteCheck.data.length > 0) {
+    store.keys['ota_admins'] = remoteCheck.data.map((ra: any) => rehydrateAdminRecord(ra, []));
+    return res.json({
+      success: true,
+      needsInitialSetup: false,
+      dbUnavailable: false,
+    });
+  }
+
   return res.json({
     success: true,
-    needsInitialSetup: adminList.length === 0
+    needsInitialSetup: true,
+    dbUnavailable: false,
   });
 });
 
@@ -1253,16 +1353,34 @@ app.post('/api/auth/first-run-setup', async (req, res) => {
     return res.status(429).json({ success: false, error: 'Too many setup attempts. Please wait a minute and try again.' });
   }
 
+  const fsHealth = getFirestoreHealthState();
+  if (fsHealth.quotaExceeded || storeHydrationState !== 'hydrated') {
+    const quotaExceeded = fsHealth.quotaExceeded || storeHydrationState === 'failed_quota';
+    return res.status(503).json({
+      success: false,
+      code: 'AUTH_DATA_UNAVAILABLE',
+      quotaExceeded,
+      error: getDbUnavailableMessage(quotaExceeded),
+    });
+  }
+
   const adminsObj = store.keys['ota_admins'] || [];
   let adminList: any[] = Array.isArray(adminsObj) ? adminsObj : Object.values(adminsObj);
   if (adminList.length === 0) {
-    try {
-      const remoteAdmins = await getOtaStoreDocFromFirestore('ota_admins');
-      if (Array.isArray(remoteAdmins) && remoteAdmins.length > 0) {
-        adminList = remoteAdmins.map((ra: any) => rehydrateAdminRecord(ra, []));
-        store.keys['ota_admins'] = adminList;
-      }
-    } catch {}
+    const remoteCheck = await getOtaStoreDocWithStatus('ota_admins');
+    if (!remoteCheck.ok) {
+      const quotaExceeded = !!remoteCheck.quotaExceeded;
+      return res.status(503).json({
+        success: false,
+        code: 'AUTH_DATA_UNAVAILABLE',
+        quotaExceeded,
+        error: getDbUnavailableMessage(quotaExceeded),
+      });
+    }
+    if (Array.isArray(remoteCheck.data) && remoteCheck.data.length > 0) {
+      adminList = remoteCheck.data.map((ra: any) => rehydrateAdminRecord(ra, []));
+      store.keys['ota_admins'] = adminList;
+    }
   }
 
   if (adminList.length > 0) {
@@ -1308,7 +1426,18 @@ app.post('/api/auth/first-run-setup', async (req, res) => {
     return [sanitized];
   }, { allowEmpty: true });
 
-  if (txAdmins && txAdmins.length > 0 && !txAdmins.some((a: any) => a && a.id === newAdmin.id)) {
+  if (!txAdmins) {
+    delete serverVault[newAdmin.id];
+    const quotaExceeded = getFirestoreHealthState().quotaExceeded;
+    return res.status(503).json({
+      success: false,
+      code: 'AUTH_DATA_UNAVAILABLE',
+      quotaExceeded,
+      error: getDbUnavailableMessage(quotaExceeded),
+    });
+  }
+
+  if (txAdmins.length > 0 && !txAdmins.some((a: any) => a && a.id === newAdmin.id)) {
     delete serverVault[newAdmin.id];
     return res.status(403).json({ success: false, error: 'An administrator account already exists.' });
   }
@@ -1595,7 +1724,7 @@ app.post('/api/auth/login', async (req, res) => {
     }
   }
 
-  if (!matchedAdmin && !matchedTeacher) {
+  if (!matchedAdmin && !matchedTeacher && shouldAllowDirectFirestoreFallbackRead()) {
     try {
       const [remoteTeachersPayload, remoteVaultPayload] = await Promise.all([
         getOtaStoreDocFromFirestore('ota_teachers_v3'),
@@ -1642,8 +1771,18 @@ app.post('/api/auth/login', async (req, res) => {
     }
   }
 
-  // If no account exists anywhere
+  // If no account exists in memory and Firestore is unavailable/quota-limited, report 503 honestly
   if (!matchedAdmin && !matchedTeacher) {
+    const fsHealth = getFirestoreHealthState();
+    if (fsHealth.quotaExceeded || storeHydrationState !== 'hydrated') {
+      const quotaExceeded = fsHealth.quotaExceeded || storeHydrationState === 'failed_quota';
+      return res.status(503).json({
+        success: false,
+        code: 'AUTH_DATA_UNAVAILABLE',
+        quotaExceeded,
+        error: getDbUnavailableMessage(quotaExceeded),
+      });
+    }
     recordLoginFailure(rateLimitKey);
     if (isEmail) {
       return res.status(404).json({
@@ -1915,10 +2054,28 @@ function stopServerFirestoreListeners() {
   }
 }
 
-function scheduleFirestoreListenerReconnect() {
+function scheduleFirestoreListenerReconnect(err?: any) {
   if (firestoreReconnectTimer) return;
-  const delayMs = Math.min(60000, 5000 * Math.pow(2, firestoreReconnectAttempt));
-  firestoreReconnectAttempt = Math.min(firestoreReconnectAttempt + 1, 4);
+  const isQuota = isFirestoreQuotaError(err) || getFirestoreHealthState().quotaExceeded;
+  if (isQuota) {
+    if (err) markFirestoreError(err);
+    const until = getFirestoreHealthState().quotaExceededUntil;
+    const waitMs = Math.max(15 * 60 * 1000, until > Date.now() ? until - Date.now() : 0);
+    firestoreReconnectAttempt = 0;
+    console.warn(`[Server Firestore Listener] Read quota reached; pausing listener reconnect for ${Math.round(waitMs / 60000)} minute(s) to protect database quota.`);
+    firestoreReconnectTimer = setTimeout(() => {
+      firestoreReconnectTimer = null;
+      setupServerFirestoreListeners();
+    }, waitMs);
+    if (typeof firestoreReconnectTimer.unref === 'function') {
+      firestoreReconnectTimer.unref();
+    }
+    return;
+  }
+
+  // Exponential backoff capped at 15 minutes so errors never trigger read storms
+  const delayMs = Math.min(15 * 60 * 1000, 15000 * Math.pow(2, firestoreReconnectAttempt));
+  firestoreReconnectAttempt = Math.min(firestoreReconnectAttempt + 1, 6);
   firestoreReconnectTimer = setTimeout(() => {
     firestoreReconnectTimer = null;
     setupServerFirestoreListeners();
@@ -1928,11 +2085,43 @@ function scheduleFirestoreListenerReconnect() {
   }
 }
 
-function setupServerFirestoreListeners() {
+function setupServerFirestoreListeners(initialHooks?: {
+  onStoreFirstSnapshot?: (docs: any[]) => void;
+  onSchoolsFirstSnapshot?: (docs: any[]) => void;
+  onError?: (err: any) => void;
+}) {
   stopServerFirestoreListeners();
+  if (getFirestoreHealthState().quotaExceeded) {
+    scheduleFirestoreListenerReconnect();
+    if (initialHooks?.onError) {
+      initialHooks.onError(new Error('Database read limit reached for today.'));
+    }
+    return;
+  }
+
+  let handledInitialStore = false;
+  let handledInitialSchools = false;
 
   const handleStoreSnapshot = (snapshot: any) => {
     firestoreReconnectAttempt = 0;
+    clearFirestoreQuotaState();
+    if (!handledInitialStore) {
+      handledInitialStore = true;
+      if (initialHooks?.onStoreFirstSnapshot) {
+        initialHooks.onStoreFirstSnapshot(snapshot.docs || []);
+        return;
+      }
+      if (storeHydrationState !== 'hydrated') {
+        const applied = applyFullFirestoreDocsToStore(snapshot.docs || []);
+        storeHydrationState = 'hydrated';
+        lastHydrationError = '';
+        if (applied.modified) {
+          console.log('[Server Firestore Listener] Re-hydrated authoritative store after recovery.');
+          broadcastToClients('init', { version: store.version, keys: getSanitizedKeys('ADMIN') });
+        }
+        return;
+      }
+    }
     let storeModified = false;
     const changedBatch: Record<string, any> = {};
 
@@ -2083,6 +2272,14 @@ function setupServerFirestoreListeners() {
 
   const handleSchoolsSnapshot = (snapshot: any) => {
     firestoreReconnectAttempt = 0;
+    clearFirestoreQuotaState();
+    if (!handledInitialSchools) {
+      handledInitialSchools = true;
+      if (initialHooks?.onSchoolsFirstSnapshot) {
+        initialHooks.onSchoolsFirstSnapshot(snapshot.docs || []);
+        return;
+      }
+    }
     const existingRaw = Array.isArray(store.keys['ota_schools_v1'])
       ? [...store.keys['ota_schools_v1']]
       : Object.values(store.keys['ota_schools_v1'] || {});
@@ -2122,29 +2319,108 @@ function setupServerFirestoreListeners() {
     }
   };
 
+  const handleListenerFailure = (label: string, err: any) => {
+    const isQuota = markFirestoreError(err);
+    console.warn(`[Server Firestore ${label} Listener Notice]`, err?.message || err);
+    if (storeHydrationState !== 'hydrated' || isQuota) {
+      storeHydrationState = isQuota ? 'failed_quota' : 'failed_error';
+      lastHydrationError = err?.message || String(err);
+    }
+    stopServerFirestoreListeners();
+    scheduleFirestoreListenerReconnect(err);
+    if (initialHooks?.onError) {
+      initialHooks.onError(err);
+    }
+  };
+
   try {
     if (hasAdminCredentials && adminDb) {
       unsubscribeStoreListener = adminDb.collection('ota_app_store').onSnapshot(
         handleStoreSnapshot,
-        (err) => {
-          console.warn('[Server Firestore Real-time Listener Notice]', err?.message || err);
-          scheduleFirestoreListenerReconnect();
-        }
+        (err) => handleListenerFailure('Real-time', err)
       );
       unsubscribeSchoolsListener = adminDb.collection('schools').onSnapshot(
         handleSchoolsSnapshot,
-        (err) => {
-          console.warn('[Server Firestore Schools Listener Notice]', err?.message || err);
-          scheduleFirestoreListenerReconnect();
-        }
+        (err) => handleListenerFailure('Schools', err)
       );
       return;
     }
     console.warn('[Server Firestore Listener] Admin SDK credentials unavailable; skipping direct Firestore listeners.');
+    if (initialHooks?.onError) {
+      initialHooks.onError(new Error('Firebase Admin SDK credentials unavailable'));
+    }
   } catch (err) {
-    console.warn('[Server Firestore Listener Setup Notice]', err);
-    scheduleFirestoreListenerReconnect();
+    handleListenerFailure('Setup', err);
   }
+}
+
+function hydrateAndListenOnce(timeoutMs: number = 12000): Promise<HydrationResult> {
+  return new Promise<HydrationResult>((resolve) => {
+    let settled = false;
+    let storeDocs: any[] | null = null;
+    let schoolDocs: any[] | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (result: HydrationResult) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+
+    const tryComplete = () => {
+      if (storeDocs !== null && schoolDocs !== null) {
+        const applied = applyFullFirestoreDocsToStore(storeDocs, schoolDocs);
+        storeHydrationState = 'hydrated';
+        lastHydrationError = '';
+        if (applied.modified) {
+          console.log('[Server Startup] Hydrated store via single-pass Firestore listener (no duplicate reads).');
+        }
+        finish({ success: true, hydratedDocIds: applied.hydratedDocIds, modified: applied.modified });
+      }
+    };
+
+    timer = setTimeout(() => {
+      if (storeDocs !== null) {
+        const applied = applyFullFirestoreDocsToStore(storeDocs, schoolDocs || []);
+        storeHydrationState = 'hydrated';
+        lastHydrationError = '';
+        finish({ success: true, hydratedDocIds: applied.hydratedDocIds, modified: applied.modified });
+        return;
+      }
+      storeHydrationState = getFirestoreHealthState().quotaExceeded ? 'failed_quota' : 'failed_error';
+      lastHydrationError = `Firestore initial snapshot timed out after ${timeoutMs}ms`;
+      console.warn(`[Server Startup] ${lastHydrationError}`);
+      finish({
+        success: false,
+        hydratedDocIds: new Set<string>(),
+        modified: false,
+        quotaExceeded: getFirestoreHealthState().quotaExceeded,
+        error: lastHydrationError,
+      });
+    }, timeoutMs);
+
+    setupServerFirestoreListeners({
+      onStoreFirstSnapshot: (docs) => {
+        storeDocs = docs;
+        tryComplete();
+      },
+      onSchoolsFirstSnapshot: (docs) => {
+        schoolDocs = docs;
+        tryComplete();
+      },
+      onError: (err) => {
+        const quotaExceeded = isFirestoreQuotaError(err) || getFirestoreHealthState().quotaExceeded;
+        finish({
+          success: false,
+          hydratedDocIds: new Set<string>(),
+          modified: false,
+          quotaExceeded,
+          error: err?.message || String(err),
+        });
+      },
+    });
+  });
 }
 
 // Lightweight Render / Load Balancer Health Check Endpoint
@@ -2443,7 +2719,7 @@ app.post('/api/auth/verify-code', async (req, res) => {
   const cleanCode = String(code).trim();
 
   let record = pendingEmailVerifications.get(cleanEmail);
-  if (!record) {
+  if (!record && shouldAllowDirectFirestoreFallbackRead()) {
     try {
       const payload = await getOtaStoreDocFromFirestore('ota_pending_verifications_v1');
       if (Array.isArray(payload)) {
@@ -2495,7 +2771,7 @@ app.get('/api/auth/approval-status', async (req, res) => {
   let list: any[] = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
   let match = list.find((t: any) => t && ((teacherId && t.id === teacherId) || (username && (t.username || '').toLowerCase() === username)));
 
-  if (!match) {
+  if (!match && shouldAllowDirectFirestoreFallbackRead()) {
     try {
       const remote = await getOtaStoreDocFromFirestore('ota_teachers_v3');
       if (Array.isArray(remote)) {
@@ -2546,7 +2822,7 @@ app.post('/api/auth/signup', async (req, res) => {
 
   // Verify the 6-digit code against pending verifications (Firestore-backed for multi-container support)
   let record = pendingEmailVerifications.get(cleanEmail);
-  if (!record) {
+  if (!record && shouldAllowDirectFirestoreFallbackRead()) {
     try {
       const payload = await getOtaStoreDocFromFirestore('ota_pending_verifications_v1');
       if (Array.isArray(payload)) {
@@ -2586,19 +2862,21 @@ app.post('/api/auth/signup', async (req, res) => {
     list.filter((i: any) => i && i.email !== cleanEmail && i.expiresAt > Date.now())
   );
 
-  // Pull latest teachers from Firestore first so duplicate check never uses stale container memory
-  try {
-    const latestRemoteTeachers = await getOtaStoreDocFromFirestore('ota_teachers_v3');
-    if (Array.isArray(latestRemoteTeachers)) {
-      const currentMem = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : [];
-      const merged: any[] = [];
-      latestRemoteTeachers.forEach((rt: any) => {
-        if (!rt || !rt.id) return;
-        merged.push(rehydrateTeacherRecord(rt, currentMem));
-      });
-      store.keys['ota_teachers_v3'] = merged;
-    }
-  } catch {}
+  // Pull latest teachers from Firestore only when live listener is not already hydrated in memory
+  if (shouldAllowDirectFirestoreFallbackRead()) {
+    try {
+      const latestRemoteTeachers = await getOtaStoreDocFromFirestore('ota_teachers_v3');
+      if (Array.isArray(latestRemoteTeachers)) {
+        const currentMem = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : [];
+        const merged: any[] = [];
+        latestRemoteTeachers.forEach((rt: any) => {
+          if (!rt || !rt.id) return;
+          merged.push(rehydrateTeacherRecord(rt, currentMem));
+        });
+        store.keys['ota_teachers_v3'] = merged;
+      }
+    } catch {}
+  }
 
   const teachersObj = store.keys['ota_teachers_v3'] || {};
   let currentTeacherList: any[] = Array.isArray(teachersObj) ? [...teachersObj] : Object.values(teachersObj);
@@ -2780,14 +3058,16 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
     return res.status(400).json({ success: false, error: 'teacherId and action are required' });
   }
 
-  // Ensure latest list from Firestore before deciding
-  try {
-    const remoteTeachers = await getOtaStoreDocFromFirestore('ota_teachers_v3');
-    if (Array.isArray(remoteTeachers)) {
-      const memList: any[] = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
-      store.keys['ota_teachers_v3'] = remoteTeachers.map((rt: any) => rehydrateTeacherRecord(rt, memList));
-    }
-  } catch {}
+  // Ensure latest list from Firestore only when live listener is not already hydrated
+  if (shouldAllowDirectFirestoreFallbackRead()) {
+    try {
+      const remoteTeachers = await getOtaStoreDocFromFirestore('ota_teachers_v3');
+      if (Array.isArray(remoteTeachers)) {
+        const memList: any[] = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'] : Object.values(store.keys['ota_teachers_v3'] || {});
+        store.keys['ota_teachers_v3'] = remoteTeachers.map((rt: any) => rehydrateTeacherRecord(rt, memList));
+      }
+    } catch {}
+  }
 
   const teachersObj = store.keys['ota_teachers_v3'] || {};
   let teacherList: any[] = Array.isArray(teachersObj) ? teachersObj : Object.values(teachersObj);
@@ -4514,7 +4794,7 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
               } else {
                 store.keys[k] = txUpdated;
               }
-            } else if (!txUpdated && !isFirestoreKeyWriteActive(k)) {
+            } else if (!txUpdated && !isFirestoreKeyWriteActive(k) && storeHydrationState === 'hydrated') {
               const fallbackPayload = (k === 'ota_teachers_v3' || k === 'ota_admins')
                 ? (Array.isArray(store.keys[k]) ? store.keys[k] : []).map((x: any) => sanitizeForKey(k, x))
                 : store.keys[k];
@@ -4584,7 +4864,7 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
             } else {
               store.keys[key] = txUpdated;
             }
-          } else if (!txUpdated && !isFirestoreKeyWriteActive(key)) {
+          } else if (!txUpdated && !isFirestoreKeyWriteActive(key) && storeHydrationState === 'hydrated') {
             const fallbackPayload = (key === 'ota_teachers_v3' || key === 'ota_admins')
               ? (Array.isArray(store.keys[key]) ? store.keys[key] : []).map((x: any) => sanitizeForKey(key, x))
               : store.keys[key];
@@ -4773,7 +5053,7 @@ async function findAccountForPasswordReset(identifier: string, preferredRole?: s
   let tMatch = matchTeacher(getTeachers());
   let aMatch = matchAdmin(getAdmins());
 
-  if (!tMatch && !aMatch) {
+  if (!tMatch && !aMatch && shouldAllowDirectFirestoreFallbackRead()) {
     try {
       const [remoteTeachers, remoteAdmins] = await Promise.all([
         getOtaStoreDocFromFirestore('ota_teachers_v3'),
@@ -4927,6 +5207,7 @@ async function loadPendingPasswordReset(accountKey: string): Promise<PendingPass
   let record = pendingPasswordResets.get(accountKey);
   if (record && record.expiresAt > now) return record;
 
+  if (!shouldAllowDirectFirestoreFallbackRead()) return undefined;
   try {
     const payload = await getOtaStoreDocFromFirestore('ota_pending_password_resets_v1');
     if (Array.isArray(payload)) {
@@ -5729,16 +6010,39 @@ app.post('/api/developer/force-sync', requireDeveloper, async (req, res) => {
 
   try {
     if (direction === 'pull') {
+      if (getFirestoreHealthState().quotaExceeded) {
+        return res.status(503).json({
+          success: false,
+          code: 'AUTH_DATA_UNAVAILABLE',
+          quotaExceeded: true,
+          error: getDbUnavailableMessage(true),
+        });
+      }
       const hydRes = await hydrateStoreFromFirestore();
       if (!hydRes.success) {
-        return res.status(503).json({ success: false, error: 'Failed to reach Firestore to pull authoritative state.' });
+        return res.status(503).json({
+          success: false,
+          quotaExceeded: !!hydRes.quotaExceeded,
+          error: hydRes.quotaExceeded
+            ? getDbUnavailableMessage(true)
+            : 'Failed to reach Firestore to pull authoritative state.',
+        });
       }
+      clearFirebaseExplorerCache();
       broadcastToClients('init', { version: store.version, keys: getSanitizedKeys('ADMIN') });
     } else if (direction === 'push') {
+      if (storeHydrationState !== 'hydrated') {
+        return res.status(503).json({
+          success: false,
+          code: 'AUTH_DATA_UNAVAILABLE',
+          error: 'Cannot push while database has not hydrated — blocked to protect existing timetables and accounts.',
+        });
+      }
       const sanitized = getSanitizedKeys();
       for (const [k, v] of Object.entries(sanitized)) {
         await syncOtaStoreDocToFirestore(k, v);
       }
+      clearFirebaseExplorerCache();
     }
     res.json({ success: true, direction });
   } catch (err: any) {
@@ -6251,13 +6555,36 @@ app.get('/api/developer/store-keys', requireDeveloper, (_req, res) => {
 const FIREBASE_ALLOWED_COLLECTIONS = ['ota_app_store', 'schools', 'ota_sync_diagnostics'] as const;
 type FirebaseCollectionName = typeof FIREBASE_ALLOWED_COLLECTIONS[number];
 
-app.get('/api/developer/firebase/explorer', requireDeveloper, async (req, res) => {
+const FIREBASE_EXPLORER_CACHE_TTL_MS = 30_000;
+const firebaseExplorerCache = new Map<string, { expiresAt: number; payload: any }>();
 
+function clearFirebaseExplorerCache(): void {
+  firebaseExplorerCache.clear();
+}
+
+app.get('/api/developer/firebase/explorer', requireDeveloper, async (req, res) => {
   const targetCol = req.query.collection as string | undefined;
   const includeData = req.query.includeData === '1';
+  const forceRefresh = req.query.refresh === '1';
   const collectionsToFetch: FirebaseCollectionName[] = targetCol && (FIREBASE_ALLOWED_COLLECTIONS as readonly string[]).includes(targetCol)
     ? [targetCol as FirebaseCollectionName]
     : [...FIREBASE_ALLOWED_COLLECTIONS];
+  const cacheKey = `${targetCol || 'ALL'}::${includeData ? '1' : '0'}`;
+
+  if (!forceRefresh) {
+    const cached = firebaseExplorerCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json(cached.payload);
+    }
+  }
+
+  if (getFirestoreHealthState().quotaExceeded) {
+    return res.status(503).json({
+      success: false,
+      quotaExceeded: true,
+      error: getDbUnavailableMessage(true),
+    });
+  }
 
   const documents: {
     collection: FirebaseCollectionName;
@@ -6275,6 +6602,13 @@ app.get('/api/developer/firebase/explorer', requireDeveloper, async (req, res) =
       collectionsToFetch.map(async (colName) => {
         let rows: { id: string; rawData: any }[] = [];
         try {
+          // Reuse live in-memory mirror for ota_app_store when hydrated to avoid full-collection Firestore reads
+          if (colName === 'ota_app_store' && storeHydrationState === 'hydrated' && !forceRefresh) {
+            rows = Object.keys(store.keys)
+              .filter((k) => k !== 'app_state' && !k.startsWith('ota_backup_chunk_'))
+              .map((k) => ({ id: k, rawData: { payload: store.keys[k], updatedAt: store.version } }));
+            return { colName, rows, error: null as any };
+          }
           if (hasAdminCredentials && adminDb) {
             const snap = await adminDb.collection(colName).get();
             rows = snap.docs.map(d => ({ id: d.id, rawData: d.data() }));
@@ -6283,6 +6617,7 @@ app.get('/api/developer/firebase/explorer', requireDeveloper, async (req, res) =
           }
           return { colName, rows, error: null as any };
         } catch (colErr: any) {
+          markFirestoreError(colErr);
           return { colName, rows: [], error: colErr };
         }
       })
@@ -6290,14 +6625,18 @@ app.get('/api/developer/firebase/explorer', requireDeveloper, async (req, res) =
 
     for (const r of results) {
       if (r.error) {
+        const isQuota = isFirestoreQuotaError(r.error);
         console.error(`[Firebase Explorer] Failed reading ${r.colName}:`, r.error?.message || r.error);
-        return res.status(500).json({
+        return res.status(isQuota ? 503 : 500).json({
           success: false,
-          error: JSON.stringify({
-            operationType: 'list',
-            path: r.colName,
-            error: r.error?.message || String(r.error)
-          })
+          quotaExceeded: isQuota,
+          error: isQuota
+            ? getDbUnavailableMessage(true)
+            : JSON.stringify({
+                operationType: 'list',
+                path: r.colName,
+                error: r.error?.message || String(r.error)
+              })
         });
       }
 
@@ -6338,15 +6677,21 @@ app.get('/api/developer/firebase/explorer', requireDeveloper, async (req, res) =
       return a.id.localeCompare(b.id);
     });
 
-    return res.json({
+    const responsePayload = {
       success: true,
       projectId: firebaseConfigJson.projectId || 'ota-smart-timetable',
       databaseId: firebaseConfigJson.firestoreDatabaseId || 'ai-studio-otasmarttimetabl-5b72f609-12f9-471e-8ea2-d4f3daede4d4',
       collections: FIREBASE_ALLOWED_COLLECTIONS,
       collectionStats,
       documents
+    };
+    firebaseExplorerCache.set(cacheKey, {
+      expiresAt: Date.now() + FIREBASE_EXPLORER_CACHE_TTL_MS,
+      payload: responsePayload,
     });
+    return res.json(responsePayload);
   } catch (err: any) {
+    markFirestoreError(err);
     return res.status(500).json({ success: false, error: err?.message || 'Failed to read Firebase Firestore' });
   }
 });
@@ -6361,11 +6706,21 @@ app.get('/api/developer/firebase/doc', requireDeveloper, async (req, res) => {
   if (!cleanId || !/^[a-zA-Z0-9_-]+$/.test(cleanId)) {
     return res.status(400).json({ success: false, error: 'Invalid document ID.' });
   }
+  if (getFirestoreHealthState().quotaExceeded && !(colName === 'ota_app_store' && store.keys[cleanId] !== undefined)) {
+    return res.status(503).json({
+      success: false,
+      quotaExceeded: true,
+      error: getDbUnavailableMessage(true),
+    });
+  }
 
   try {
     let rawData: any = null;
     let exists = false;
-    if (hasAdminCredentials && adminDb) {
+    if (colName === 'ota_app_store' && storeHydrationState === 'hydrated' && store.keys[cleanId] !== undefined && req.query.refresh !== '1') {
+      exists = true;
+      rawData = { payload: store.keys[cleanId], updatedAt: store.version };
+    } else if (hasAdminCredentials && adminDb) {
       const snap = await adminDb.collection(colName).doc(cleanId).get();
       exists = snap.exists;
       if (exists) rawData = snap.data();
@@ -6476,6 +6831,7 @@ app.post('/api/developer/firebase/set-doc', requireDeveloper, async (req, res) =
         if (dec && typeof dec === 'object') Object.assign(serverVault, dec);
       }
 
+      clearFirebaseExplorerCache();
       return res.json({
         success: true,
         collection: collectionName,
@@ -6512,6 +6868,7 @@ app.post('/api/developer/firebase/set-doc', requireDeveloper, async (req, res) =
       await syncOtaStoreDocToFirestore('ota_schools_v1', currentSchools);
       store.version = now;
       broadcastToClients('update', { version: store.version, key: 'ota_schools_v1', changedKeys: { ota_schools_v1: currentSchools } });
+      clearFirebaseExplorerCache();
       return res.json({ success: true, collection: collectionName, docId: cleanId, updatedAt: now, message: `Saved schools/${cleanId} to Cloud Firestore.` });
     }
 
@@ -6529,6 +6886,7 @@ app.post('/api/developer/firebase/set-doc', requireDeveloper, async (req, res) =
     } else {
       return res.status(503).json({ success: false, error: 'Firebase Admin SDK credentials unavailable.' });
     }
+    clearFirebaseExplorerCache();
     return res.json({ success: true, collection: collectionName, docId: cleanId, updatedAt: now, message: `Saved ota_sync_diagnostics/${cleanId} to Cloud Firestore.` });
   } catch (err: any) {
     return res.status(500).json({
@@ -6582,6 +6940,7 @@ app.post('/api/developer/firebase/delete-doc', requireDeveloper, async (req, res
         return res.status(503).json({ success: false, error: 'Firebase Admin SDK credentials unavailable.' });
       }
     }
+    clearFirebaseExplorerCache();
     return res.json({ success: true, message: `Deleted ${collectionName}/${cleanId} from Cloud Firestore.` });
   } catch (err: any) {
     return res.status(500).json({
@@ -6701,6 +7060,7 @@ async function deleteBackupArtifacts(bkp: BackupMetadata): Promise<void> {
 async function persistBackupChunks(metadata: BackupMetadata, chunks: BackupChunkDoc[]): Promise<void> {
   backupChunkMemoryCache.set(metadata.backupId, chunks);
 
+  let wroteAdminSubcollection = false;
   if (hasAdminCredentials && adminDb) {
     try {
       await adminDb.collection('ota_backups').doc(metadata.backupId).set(deepClone(metadata));
@@ -6714,26 +7074,34 @@ async function persistBackupChunks(metadata: BackupMetadata, chunks: BackupChunk
             .set(deepClone(c))
         )
       );
+      wroteAdminSubcollection = true;
     } catch (err) {
+      markFirestoreError(err);
       recordSyncError(`admin_backup_write_${metadata.backupId}`, err);
     }
   }
 
-  // Always persist AES-256-GCM encrypted chunks to ota_app_store so backups survive restarts on Starter Tier without Admin SDK keys
-  await Promise.all(
-    chunks.map((c) =>
-      syncOtaStoreDocToFirestore(`ota_backup_chunk_${metadata.backupId}_${c.chunkIndex}`, c).catch((err) => {
-        recordSyncError(`backup_chunk_write_${metadata.backupId}_${c.chunkIndex}`, err);
-        return false;
-      })
-    )
-  );
+  // Only mirror chunks into ota_app_store if ota_backups write failed (prevents ota_app_store onSnapshot from re-reading & discarding backup chunks on every boot)
+  if (!wroteAdminSubcollection) {
+    await Promise.all(
+      chunks.map((c) =>
+        syncOtaStoreDocToFirestore(`ota_backup_chunk_${metadata.backupId}_${c.chunkIndex}`, c).catch((err) => {
+          recordSyncError(`backup_chunk_write_${metadata.backupId}_${c.chunkIndex}`, err);
+          return false;
+        })
+      )
+    );
+  }
 }
 
 async function loadBackupChunks(metadata: BackupMetadata): Promise<BackupChunkDoc[]> {
   const cached = backupChunkMemoryCache.get(metadata.backupId);
   if (cached && cached.length === metadata.chunkCount) {
     return cached;
+  }
+
+  if (getFirestoreHealthState().quotaExceeded) {
+    return [];
   }
 
   if (hasAdminCredentials && adminDb) {
@@ -6749,8 +7117,13 @@ async function loadBackupChunks(metadata: BackupMetadata): Promise<BackupChunkDo
         }
       }
     } catch (err) {
+      markFirestoreError(err);
       recordSyncError(`admin_backup_read_${metadata.backupId}`, err);
     }
+  }
+
+  if (getFirestoreHealthState().quotaExceeded) {
+    return [];
   }
 
   const loaded: BackupChunkDoc[] = [];
@@ -7871,7 +8244,7 @@ function startServer() {
     }
   });
 
-  // Hydrate authoritative Firebase Firestore data and start listeners without blocking port binding
+  // Single-pass hydration via Firestore onSnapshot listener (cuts startup reads in half — no duplicate .get() + onSnapshot!)
   (async () => {
     const emptyHydration = (): HydrationResult => ({
       success: false,
@@ -7880,17 +8253,7 @@ function startServer() {
     });
     let hydResult: HydrationResult = emptyHydration();
     try {
-      let hydrationTimeoutId: ReturnType<typeof setTimeout> | undefined;
-      hydResult = await Promise.race([
-        hydrateStoreFromFirestore(),
-        new Promise<HydrationResult>((resolve) => {
-          hydrationTimeoutId = setTimeout(() => {
-            console.warn('[Server Startup] Firestore initial hydration exceeded 12s timeout; proceeding with read-only startup fallback and background retry.');
-            resolve(emptyHydration());
-          }, 12000);
-        })
-      ]);
-      if (hydrationTimeoutId) clearTimeout(hydrationTimeoutId);
+      hydResult = await hydrateAndListenOnce(12000);
       const hydrated = hydResult.success === true;
       const pwMigrated = runPasswordMigration();
       const preSeedTeachersCount = Array.isArray(store.keys['ota_teachers_v3']) ? store.keys['ota_teachers_v3'].length : 0;
@@ -7919,32 +8282,9 @@ function startServer() {
         }
       }
       await runStartupPreservationAndMigrations(hydrated);
-      setupServerFirestoreListeners();
-
-      // If startup Firestore read timed out or failed transiently, retry non-destructively in background until hydrated
-      if (!hydrated) {
-        const retryDelays = [5000, 12000, 25000, 45000, 60000];
-        let retryIdx = 0;
-        const scheduleNextHydrationRetry = () => {
-          if (retryIdx >= retryDelays.length) return;
-          const waitMs = retryDelays[retryIdx++];
-          const timer = setTimeout(async () => {
-            try {
-              const retryRes = await hydrateStoreFromFirestore();
-              if (retryRes.success) {
-                runPasswordMigration();
-                populateServerVaultFromMemory();
-                await runStartupPreservationAndMigrations(true);
-                setupServerFirestoreListeners();
-                broadcastToClients('init', { version: store.version, keys: getSanitizedKeys('ADMIN') });
-                return;
-              }
-            } catch {}
-            scheduleNextHydrationRetry();
-          }, waitMs);
-          if (typeof timer.unref === 'function') timer.unref();
-        };
-        scheduleNextHydrationRetry();
+      // Note: scheduleFirestoreListenerReconnect handles quota cooldown (15m) & transient backoff automatically
+      if (!hydrated && !hydResult.quotaExceeded && !getFirestoreHealthState().quotaExceeded && !unsubscribeStoreListener) {
+        scheduleFirestoreListenerReconnect();
       }
     } catch (err) {
       console.error('[Server Startup] Initialization notice:', err);

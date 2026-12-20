@@ -111,17 +111,122 @@ export function isFirestoreKeyWriteActive(key: string): boolean {
   return keyWriteQueues.has(key);
 }
 
-export async function getOtaStoreDocFromFirestore(key: string): Promise<any | undefined> {
-  try {
-    if (credential && adminDb) {
-      const snap = await adminDb.collection('ota_app_store').doc(key).get();
-      return snap.exists ? snap.data()?.payload : undefined;
-    }
-    return undefined;
-  } catch (err) {
-    console.warn(`[Firestore Cloud Sync] getOtaStoreDocFromFirestore(${key}) notice:`, err);
-    return undefined;
+const FIRESTORE_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
+const FIRESTORE_READ_TIMEOUT_MS = 7000;
+const FIRESTORE_TX_TIMEOUT_MS = 10000;
+
+let firestoreQuotaExceededUntil = 0;
+let lastFirestoreErrorMessage = '';
+
+export function isFirestoreQuotaError(err: any): boolean {
+  if (!err) return false;
+  const code = err?.code;
+  const status = err?.status;
+  const message = String(err?.message || err?.details || err || '');
+  return (
+    code === 8 ||
+    code === 'resource-exhausted' ||
+    status === 'RESOURCE_EXHAUSTED' ||
+    /RESOURCE_EXHAUSTED|Quota exceeded|read limit|daily limit/i.test(message)
+  );
+}
+
+export function markFirestoreError(err: any): boolean {
+  const isQuota = isFirestoreQuotaError(err);
+  lastFirestoreErrorMessage = String(err?.message || err || 'Firestore error');
+  if (isQuota) {
+    firestoreQuotaExceededUntil = Math.max(
+      firestoreQuotaExceededUntil,
+      Date.now() + FIRESTORE_QUOTA_COOLDOWN_MS
+    );
   }
+  return isQuota;
+}
+
+export function clearFirestoreQuotaState(): void {
+  firestoreQuotaExceededUntil = 0;
+  lastFirestoreErrorMessage = '';
+}
+
+export function getFirestoreHealthState(): {
+  quotaExceeded: boolean;
+  quotaExceededUntil: number;
+  lastError: string;
+} {
+  const now = Date.now();
+  return {
+    quotaExceeded: firestoreQuotaExceededUntil > now,
+    quotaExceededUntil: firestoreQuotaExceededUntil > now ? firestoreQuotaExceededUntil : 0,
+    lastError: lastFirestoreErrorMessage,
+  };
+}
+
+export interface FirestoreDocReadResult<T = any> {
+  ok: boolean;
+  exists: boolean;
+  data?: T;
+  quotaExceeded?: boolean;
+  error?: string;
+}
+
+function withTimeout<R>(promise: Promise<R>, timeoutMs: number, label: string): Promise<R> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<R>((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+export async function getOtaStoreDocWithStatus<T = any>(key: string): Promise<FirestoreDocReadResult<T>> {
+  if (!credential || !adminDb) {
+    return { ok: false, exists: false, error: 'Firebase Admin SDK credentials unavailable.' };
+  }
+  if (getFirestoreHealthState().quotaExceeded) {
+    return {
+      ok: false,
+      exists: false,
+      quotaExceeded: true,
+      error: 'Database read limit reached for today.',
+    };
+  }
+  try {
+    const snap = await withTimeout(
+      adminDb.collection('ota_app_store').doc(key).get(),
+      FIRESTORE_READ_TIMEOUT_MS,
+      `Firestore get(${key})`
+    );
+    clearFirestoreQuotaState();
+    return {
+      ok: true,
+      exists: snap.exists,
+      data: snap.exists ? (snap.data()?.payload as T) : undefined,
+    };
+  } catch (err: any) {
+    const quotaExceeded = markFirestoreError(err);
+    console.warn(`[Firestore Cloud Sync] getOtaStoreDocWithStatus(${key}) notice:`, err?.message || err);
+    return {
+      ok: false,
+      exists: false,
+      quotaExceeded,
+      error: err?.message || String(err),
+    };
+  }
+}
+
+export async function getOtaStoreDocFromFirestore(key: string): Promise<any | undefined> {
+  const res = await getOtaStoreDocWithStatus(key);
+  return res.ok && res.exists ? res.data : undefined;
 }
 
 export function syncOtaStoreDocToFirestore(key: string, payload: any): Promise<boolean> {
@@ -148,14 +253,19 @@ export function syncOtaStoreDocToFirestore(key: string, payload: any): Promise<b
       }
       const now = nextMonotonicWriteTimestamp(key);
       if (credential && adminDb) {
-        await adminDb.collection('ota_app_store').doc(key).set({
-          payload: cleanPayload,
-          updatedAt: now
-        });
+        await withTimeout(
+          adminDb.collection('ota_app_store').doc(key).set({
+            payload: cleanPayload,
+            updatedAt: now
+          }),
+          FIRESTORE_TX_TIMEOUT_MS,
+          `Firestore set(${key})`
+        );
         return true;
       }
       return false;
     } catch (err) {
+      markFirestoreError(err);
       console.warn(`[Firestore Cloud Sync] syncOtaStoreDocToFirestore(${key}) notice:`, err);
       return false;
     }
@@ -168,6 +278,11 @@ export function updateOtaStoreListInFirestore<T = any>(
   options?: { fallbackIfMissing?: T[]; allowEmpty?: boolean }
 ): Promise<T[] | null> {
   return enqueueFirestoreKeyWrite(key, async () => {
+    if (getFirestoreHealthState().quotaExceeded) {
+      console.warn(`[Firestore Cloud Sync] Skipping updateOtaStoreListInFirestore(${key}) during read quota cooldown.`);
+      return null;
+    }
+
     const normalizeList = (raw: any): T[] => {
       if (Array.isArray(raw)) return raw.filter((i: any) => i !== null && i !== undefined);
       if (raw && typeof raw === 'object') return Object.values(raw).filter((i: any) => i !== null && i !== undefined) as T[];
@@ -191,24 +306,32 @@ export function updateOtaStoreListInFirestore<T = any>(
       const now = nextMonotonicWriteTimestamp(key);
       if (credential && adminDb) {
         const docRef = adminDb.collection('ota_app_store').doc(key);
-        return await adminDb.runTransaction(async (tx) => {
-          const snap = await tx.get(docRef);
-          const current = resolveStartingList(snap.exists, snap.exists ? snap.data()?.payload : undefined);
-          const mutated = JSON.parse(JSON.stringify(mutator([...current])));
-          const next = enforceListRetentionAndBudget(key, Array.isArray(mutated) ? mutated : []);
-          tx.set(docRef, { payload: next, updatedAt: now });
-          return next;
-        });
+        return await withTimeout(
+          adminDb.runTransaction(async (tx) => {
+            const snap = await tx.get(docRef);
+            const current = resolveStartingList(snap.exists, snap.exists ? snap.data()?.payload : undefined);
+            const mutated = JSON.parse(JSON.stringify(mutator([...current])));
+            const next = enforceListRetentionAndBudget(key, Array.isArray(mutated) ? mutated : []);
+            tx.set(docRef, { payload: next, updatedAt: now });
+            return next;
+          }),
+          FIRESTORE_TX_TIMEOUT_MS,
+          `Firestore transaction(${key})`
+        );
       }
       return null;
     };
 
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        return await runOnce();
-      } catch (err) {
-        if (attempt === 2) {
-          console.warn(`[Firestore Cloud Sync] updateOtaStoreListInFirestore(${key}) notice:`, err);
+        const res = await runOnce();
+        if (res !== null) clearFirestoreQuotaState();
+        return res;
+      } catch (err: any) {
+        const quotaErr = markFirestoreError(err);
+        const isTimeout = /timed out/i.test(String(err?.message || ''));
+        if (quotaErr || isTimeout || attempt === 2) {
+          console.warn(`[Firestore Cloud Sync] updateOtaStoreListInFirestore(${key}) notice:`, err?.message || err);
           return null;
         }
         await new Promise(r => setTimeout(r, 100 * (attempt + 1)));
