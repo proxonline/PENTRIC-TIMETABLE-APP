@@ -117,6 +117,11 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
   const [mustChangePassUser, setMustChangePassUser] = useState<{ id: string; role: 'TEACHER' | 'ADMIN'; token: string } | null>(null);
   const [newMandatoryPass, setNewMandatoryPass] = useState('');
 
+  // One-time claim modal for an existing admin account with no password hash saved yet
+  const [claimAdminUser, setClaimAdminUser] = useState<string | null>(null);
+  const [claimPassword, setClaimPassword] = useState('');
+  const [claimConfirmPassword, setClaimConfirmPassword] = useState('');
+
   // Real-time automatic login upon administrator verification
   useEffect(() => {
     if (!pendingVerification) return;
@@ -384,7 +389,14 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
         } else if (data.code === 'ACCOUNT_DISABLED') {
           setError('This account has been disabled. Contact your administrator.');
         } else if (data.code === 'CREDENTIAL_MISSING') {
-          setError(data.error || 'No password is set for this account yet. Use Forgot Password to set a new password.');
+          if (data.canClaimPassword) {
+            setClaimAdminUser(data.username || formData.username.trim());
+            setClaimPassword('');
+            setClaimConfirmPassword('');
+            setError('');
+          } else {
+            setError(data.error || 'No password is set for this account yet. Use Forgot Password to set a new password.');
+          }
         } else if (data.code === 'AUTH_DATA_UNAVAILABLE') {
           const msg = data.error || 'Authentication service is temporarily unavailable. Please try again.';
           setDbStatusNotice({ quotaExceeded: Boolean(data.quotaExceeded), message: msg });
@@ -455,6 +467,47 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
       }
     } catch (e) {
       setError('Error communicating with server.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleClaimAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!claimAdminUser) return;
+    if (!claimPassword || claimPassword.length < 6) {
+      setError('Password must be at least 6 characters.');
+      return;
+    }
+    if (claimPassword !== claimConfirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setIsLoading(true);
+    setError('');
+    try {
+      const res = await fetch('/api/auth/claim-admin-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: claimAdminUser,
+          newPassword: claimPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        setError(data?.error || 'Could not set administrator password.');
+        return;
+      }
+      storage.setAuthToken(data.token);
+      if (data.customToken) storage.setFirebaseCustomToken(data.customToken);
+      storage.setAdminSession(data.user.id);
+      setClaimAdminUser(null);
+      setClaimPassword('');
+      setClaimConfirmPassword('');
+      onLogin('ADMIN');
+    } catch {
+      setError('Unable to reach the server. Please check your connection and try again.');
     } finally {
       setIsLoading(false);
     }
@@ -1616,6 +1669,76 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
             >
               {isLoading ? 'Updating Password...' : 'Save & Continue to Dashboard'}
             </button>
+          </form>
+        </div>
+      )}
+      {/* One-Time Unclaimed Admin Password Setup Modal */}
+      {claimAdminUser && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <form onSubmit={handleClaimAdminPassword} className="studio-popover rounded-3xl p-8 max-w-md w-full text-slate-900 dark:text-slate-100">
+            <div className="w-12 h-12 bg-blue-50 dark:bg-blue-500/15 border border-blue-200/80 dark:border-blue-500/30 text-blue-600 dark:text-blue-400 rounded-2xl flex items-center justify-center mb-4">
+              <ShieldCheck size={22} />
+            </div>
+            <h2 className="text-xl font-extrabold text-slate-900 dark:text-white mb-2 tracking-tight font-display">Set Administrator Password</h2>
+            <p className="text-slate-500 dark:text-slate-400 text-xs mb-6 leading-relaxed">
+              The account <span className="font-mono font-bold text-slate-800 dark:text-slate-200">@{claimAdminUser}</span> does not have a password saved yet. Choose a password now to lock and sign in to this account.
+            </p>
+
+            {error && (
+              <div className="mb-4 p-3 bg-red-50/90 dark:bg-red-950/50 border border-red-200/80 dark:border-red-800/50 text-red-600 dark:text-red-300 text-xs font-bold rounded-2xl flex items-center gap-2">
+                <AlertCircle size={15} /> {error}
+              </div>
+            )}
+
+            <div className="space-y-3.5 mb-6">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">New Password</label>
+                <input
+                  type="password"
+                  value={claimPassword}
+                  onChange={e => setClaimPassword(e.target.value)}
+                  className="w-full studio-input rounded-xl p-3 text-sm font-medium"
+                  placeholder="At least 6 characters"
+                  autoFocus
+                  required
+                  minLength={6}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">Confirm Password</label>
+                <input
+                  type="password"
+                  value={claimConfirmPassword}
+                  onChange={e => setClaimConfirmPassword(e.target.value)}
+                  className="w-full studio-input rounded-xl p-3 text-sm font-medium"
+                  placeholder="Re-enter your password"
+                  required
+                  minLength={6}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setClaimAdminUser(null);
+                  setClaimPassword('');
+                  setClaimConfirmPassword('');
+                  setError('');
+                }}
+                className="px-4 py-3.5 rounded-xl text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isLoading}
+                className="studio-btn-primary flex-1 py-3.5 rounded-xl text-sm cursor-pointer disabled:opacity-60"
+              >
+                {isLoading ? 'Saving...' : 'Set Password & Sign In'}
+              </button>
+            </div>
           </form>
         </div>
       )}

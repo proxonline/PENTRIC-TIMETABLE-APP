@@ -13,6 +13,7 @@ import { DEFAULT_JAMB_CONFIG, projectJambOntoClassGrid } from '../services/jamb'
 import { LATEST_RELEASE } from '../services/versioning';
 import { auditTimetableSchedule, suggestConflictFix, analyzeTimetableLightningFast } from '../services/ai';
 import { TimetableGrid } from './TimetableGrid';
+import { ClassSelectMenu } from './ClassSelectMenu';
 import { ManualTimetableBuilder } from './ManualTimetableBuilder';
 import { JambManagementView } from './JambManagementView';
 import { UserGuide } from './UserGuide';
@@ -3074,15 +3075,13 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         </div>
 
                         <div className="flex flex-col md:flex-row md:justify-between md:items-center bg-white dark:bg-slate-900 p-4 md:p-6 rounded-2xl border border-slate-200 dark:border-slate-800 gap-4 shadow-sm">
-                             <div className="flex items-center gap-4 w-full md:w-auto">
-                                <div className="bg-slate-100 dark:bg-slate-800 p-2 rounded-xl text-slate-500 dark:text-slate-400"><Filter size={20}/></div>
-                                <select 
-                                    value={selectedClassId} 
-                                    onChange={e => setSelectedClassId(e.target.value)} 
-                                    className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-5 py-3 font-bold text-sm text-slate-800 dark:text-slate-100 w-full md:min-w-[200px] outline-none focus:ring-2 focus:ring-blue-500/20"
-                                >
-                                    {classes.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                                </select>
+                             <div className="flex items-center gap-3 w-full md:w-auto">
+                                <div className="bg-slate-100 dark:bg-slate-800 p-2 rounded-xl text-slate-500 dark:text-slate-400 shrink-0"><Filter size={18}/></div>
+                                <ClassSelectMenu
+                                    classes={classes}
+                                    selectedClassId={selectedClassId}
+                                    onSelect={setSelectedClassId}
+                                />
                              </div>
                              
                              <div className="flex flex-col sm:flex-row gap-3 w-full md:w-auto items-center">
@@ -3438,6 +3437,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                     {jambConfig.enabled && (
                                         <button
                                             type="button"
+                                            data-export-hide="true"
                                             onClick={() => setShowJambOverlay(prev => !prev)}
                                             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
                                                 showJambOverlay

@@ -229,11 +229,26 @@ function expandScrollableContainers(clonedEl: HTMLElement, targetWidth: number, 
   clonedEl.style.setProperty('overflow', 'visible', 'important');
   clonedEl.style.setProperty('overflow-x', 'visible', 'important');
   clonedEl.style.setProperty('max-width', 'none', 'important');
+  clonedEl.style.setProperty('box-sizing', 'border-box', 'important');
   clonedEl.style.setProperty('width', `${targetWidth}px`, 'important');
   clonedEl.style.setProperty('background-color', bgColor, 'important');
 
   // Remove interactive/manual lock indicators marked for clean export
   clonedEl.querySelectorAll('[data-export-hide="true"]').forEach((node) => node.remove());
+
+  const view = clonedEl.ownerDocument?.defaultView;
+  let horizInset = 64;
+  if (view) {
+    try {
+      const cs = view.getComputedStyle(clonedEl);
+      horizInset =
+        (parseFloat(cs.paddingLeft) || 0) +
+        (parseFloat(cs.paddingRight) || 0) +
+        (parseFloat(cs.borderLeftWidth) || 0) +
+        (parseFloat(cs.borderRightWidth) || 0);
+    } catch {}
+  }
+  const innerWidth = Math.max(880, targetWidth - Math.ceil(horizInset) - 4);
 
   const wrappers = Array.from(clonedEl.querySelectorAll<HTMLElement>('*'));
   for (const el of wrappers) {
@@ -247,9 +262,16 @@ function expandScrollableContainers(clonedEl: HTMLElement, targetWidth: number, 
       el.style.setProperty('overflow-x', 'visible', 'important');
       el.style.setProperty('max-width', 'none', 'important');
     }
+    if (className.includes('truncate')) {
+      el.style.setProperty('overflow', 'visible', 'important');
+      el.style.setProperty('text-overflow', 'clip', 'important');
+      el.style.setProperty('white-space', 'normal', 'important');
+      el.style.setProperty('line-height', '1.35', 'important');
+    }
     if (el.tagName === 'TABLE') {
       el.style.setProperty('width', '100%', 'important');
-      el.style.setProperty('min-width', `${Math.max(960, targetWidth - 32)}px`, 'important');
+      el.style.setProperty('max-width', `${innerWidth}px`, 'important');
+      el.style.setProperty('table-layout', 'fixed', 'important');
     }
   }
 }
@@ -324,9 +346,241 @@ function wrapCanvasText(
   return lines.slice(0, maxLines);
 }
 
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+function parseColorSafe(raw: string | undefined | null, fallback: string): string {
+  if (!raw) return fallback;
+  const resolved = resolveCssColorToRgba(raw, fallback);
+  if (!resolved || resolved === 'transparent' || /rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)/.test(resolved)) {
+    return fallback;
+  }
+  return resolved;
+}
+
+interface ParsedCellBadge {
+  text: string;
+  bg: string;
+  color: string;
+}
+
+interface ParsedExportCell {
+  isBreak: boolean;
+  isEmpty: boolean;
+  cardBg: string;
+  cardBorder: string;
+  textColor: string;
+  secondaryColor: string;
+  badges: ParsedCellBadge[];
+  primary: string;
+  secondaryLines: string[];
+}
+
+interface ParsedHeaderCell {
+  title: string;
+  sub: string;
+  isBreak: boolean;
+}
+
+function collectElementTextLines(root: HTMLElement, out: string[] = []): string[] {
+  const children = Array.from(root.children) as HTMLElement[];
+  if (children.length === 0) {
+    const t = (root.textContent || '').replace(/\s+/g, ' ').trim();
+    if (t) out.push(t);
+    return out;
+  }
+  for (const child of children) {
+    const tag = child.tagName;
+    if (tag === 'SVG' || tag === 'svg') continue;
+    if (child.children.length === 0) {
+      const t = (child.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t) out.push(t);
+    } else {
+      collectElementTextLines(child, out);
+    }
+  }
+  return out;
+}
+
+function parseHeaderCell(th: HTMLElement): ParsedHeaderCell {
+  const clone = th.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll('[data-export-hide="true"]').forEach((n) => n.remove());
+  const rawLines = collectElementTextLines(clone);
+  const full = rawLines.join(' ');
+  const isBreak = /break|lunch/i.test(full);
+  if (rawLines.length >= 2) {
+    return {
+      title: rawLines[0],
+      sub: rawLines.slice(1).join(' '),
+      isBreak,
+    };
+  }
+  const timeMatch = full.match(/^(.+?)\s+(\d{1,2}:\d{2}\s*[-–]\s*\d{1,2}:\d{2}|\d+\s*MIN)$/i);
+  if (timeMatch) {
+    return { title: timeMatch[1].trim(), sub: timeMatch[2].trim(), isBreak };
+  }
+  return { title: full, sub: '', isBreak };
+}
+
+function parseBodyCell(
+  td: HTMLElement,
+  colIdx: number,
+  isBreak: boolean,
+  isDark: boolean,
+  view: Window | null
+): ParsedExportCell {
+  const defaultCardBg = isDark ? '#141d31' : '#f8fafc';
+  const defaultBorder = isDark ? '#334155' : '#e2e8f0';
+  const defaultText = isDark ? '#f1f5f9' : '#0f172a';
+  const defaultSecondary = isDark ? '#cbd5e1' : '#475569';
+
+  const cardEl = td.querySelector(':scope > div') as HTMLElement | null;
+  let cardBg = defaultCardBg;
+  let cardBorder = defaultBorder;
+  let textColor = defaultText;
+
+  if (view && cardEl) {
+    try {
+      const cs = view.getComputedStyle(cardEl);
+      cardBg = parseColorSafe(cs.backgroundColor, defaultCardBg);
+      cardBorder = parseColorSafe(cs.borderTopColor || cs.borderColor, defaultBorder);
+      textColor = parseColorSafe(cs.color, defaultText);
+    } catch {}
+  }
+
+  if (colIdx === 0) {
+    return {
+      isBreak: false,
+      isEmpty: false,
+      cardBg: isDark ? '#0f172a' : '#f1f5f9',
+      cardBorder: defaultBorder,
+      textColor: defaultText,
+      secondaryColor: defaultSecondary,
+      badges: [],
+      primary: ((td.textContent || '').replace(/\s+/g, ' ').trim() || '').toUpperCase(),
+      secondaryLines: [],
+    };
+  }
+
+  if (isBreak) {
+    return {
+      isBreak: true,
+      isEmpty: false,
+      cardBg: isDark ? '#271a07' : '#fffbeb',
+      cardBorder: defaultBorder,
+      textColor: isDark ? '#fcd34d' : '#b45309',
+      secondaryColor: defaultSecondary,
+      badges: [],
+      primary: (td.textContent || '').replace(/\s+/g, ' ').trim().toUpperCase() || 'BREAK',
+      secondaryLines: [],
+    };
+  }
+
+  const clone = (cardEl || td).cloneNode(true) as HTMLElement;
+  clone.querySelectorAll('[data-export-hide="true"]').forEach((n) => n.remove());
+
+  // Extract badge pills (2X, JAMB, JAMB • Shared, View, substitute today, clash tags) from live DOM
+  const badges: ParsedCellBadge[] = [];
+  const badgeNodes = Array.from(clone.querySelectorAll<HTMLElement>('span, div')).filter((el) => {
+    const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!t || el.children.length > 1) return false;
+    return /^(2X|JAMB(?:\s*[•·]\s*Shared)?|View|INTERCLASH|EXTRA CLASH|INTER \+ EXTRA|substitute today)$/i.test(t);
+  });
+
+  // Match live badge colors from original element when possible
+  const origBadgeNodes = cardEl
+    ? Array.from(cardEl.querySelectorAll<HTMLElement>('span, div')).filter((el) => {
+        const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!t || el.children.length > 1) return false;
+        return /^(2X|JAMB(?:\s*[•·]\s*Shared)?|View|INTERCLASH|EXTRA CLASH|INTER \+ EXTRA|substitute today)$/i.test(t);
+      })
+    : [];
+
+  badgeNodes.forEach((node, idx) => {
+    const label = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!label) return;
+    let bg = /jamb/i.test(label) ? '#4f46e5' : /shared/i.test(label) ? '#7c3aed' : /2x/i.test(label) ? '#2563eb' : /sub/i.test(label) ? '#d97706' : '#e11d48';
+    let color = '#ffffff';
+    if (view && origBadgeNodes[idx]) {
+      try {
+        const bcs = view.getComputedStyle(origBadgeNodes[idx]);
+        bg = parseColorSafe(bcs.backgroundColor, bg);
+        color = parseColorSafe(bcs.color, color);
+      } catch {}
+    }
+    badges.push({ text: label, bg, color });
+    node.remove();
+  });
+
+  // Extract remaining meaningful lines (subject name first, then teacher/class/room/Non-Teaching)
+  const rawLines: string[] = [];
+  const collectTextLines = (root: HTMLElement) => {
+    const children = Array.from(root.children) as HTMLElement[];
+    if (children.length === 0) {
+      const t = (root.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t) rawLines.push(t);
+      return;
+    }
+    for (const child of children) {
+      const tag = child.tagName;
+      if (tag === 'SVG' || tag === 'svg') continue;
+      if (child.children.length === 0) {
+        const t = (child.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t) rawLines.push(t);
+      } else {
+        collectTextLines(child);
+      }
+    }
+  };
+  collectTextLines(clone);
+
+  const lines = rawLines.filter((l) => l && l !== '—' && l !== '-');
+  if (lines.length === 0) {
+    return {
+      isBreak: false,
+      isEmpty: true,
+      cardBg: defaultCardBg,
+      cardBorder: isDark ? '#334155' : '#e2e8f0',
+      textColor: isDark ? '#64748b' : '#94a3b8',
+      secondaryColor: defaultSecondary,
+      badges: [],
+      primary: '—',
+      secondaryLines: [],
+    };
+  }
+
+  return {
+    isBreak: false,
+    isEmpty: false,
+    cardBg,
+    cardBorder,
+    textColor,
+    secondaryColor: parseColorSafe(cardEl && view ? view.getComputedStyle(cardEl).color : undefined, defaultSecondary),
+    badges,
+    primary: lines[0],
+    secondaryLines: lines.slice(1, 4),
+  };
+}
+
 /**
- * Pure Canvas2D timetable renderer used as a guaranteed fallback whenever
- * DOM screenshot capture fails on a device/browser/WebView.
+ * Pure Canvas2D high-DPI timetable renderer that reads the live table structure and
+ * computed subject colors directly from the DOM. Produces crisp, unclipped PNGs across
+ * desktop, iOS Safari, and Android Chrome with zero html2canvas text-slicing bugs.
  */
 function renderTableToCanvasFallback(
   rootEl: HTMLElement,
@@ -334,45 +588,105 @@ function renderTableToCanvasFallback(
 ): HTMLCanvasElement {
   const table = rootEl.querySelector('table');
   const isDark = Boolean(opts.isDark);
-  const bg = isDark ? '#0f172a' : '#ffffff';
-  const headerBg = isDark ? '#1e293b' : '#0f172a';
-  const headerText = '#ffffff';
-  const subHeaderText = isDark ? '#94a3b8' : '#cbd5e1';
-  const border = isDark ? '#334155' : '#cbd5e1';
-  const cellBg = isDark ? '#1e293b' : '#f8fafc';
-  const breakBg = isDark ? '#451a03' : '#fef3c7';
-  const breakText = isDark ? '#fcd34d' : '#92400e';
-  const dayBg = isDark ? '#1e293b' : '#f1f5f9';
-  const textPrimary = isDark ? '#f8fafc' : '#0f172a';
-  const textSecondary = isDark ? '#cbd5e1' : '#475569';
+  const view = typeof window !== 'undefined' ? window : null;
 
-  const headerCells = table
-    ? Array.from(table.querySelectorAll('thead tr th')).map((th) =>
-        (th.textContent || '').replace(/\s+/g, ' ').trim()
-      )
-    : [];
-  const bodyRows = table
-    ? Array.from(table.querySelectorAll('tbody tr')).map((tr) =>
-        Array.from(tr.querySelectorAll('td')).map((td) => {
-          const clone = td.cloneNode(true) as HTMLElement;
-          clone.querySelectorAll('[data-export-hide="true"]').forEach((n) => n.remove());
-          return (clone.innerText || clone.textContent || '')
-            .split('\n')
-            .map((line) => line.replace(/\s+/g, ' ').trim())
-            .filter(Boolean);
-        })
-      )
-    : [];
+  const pageBg = isDark ? '#0f172a' : '#ffffff';
+  const outerBorder = isDark ? '#1e293b' : '#e2e8f0';
+  const gridLine = isDark ? '#1e293b' : '#e2e8f0';
+  const headerRowBg = isDark ? '#0a192c' : '#f8fafc';
+  const dayHeaderBg = isDark ? '#0d1f36' : '#f1f5f9';
+  const breakHeaderBg = isDark ? '#1f160a' : '#fffbeb';
+  const breakHeaderText = isDark ? '#fcd34d' : '#b45309';
+  const titleColor = isDark ? '#f8fafc' : '#0f172a';
+  const subtitleColor = isDark ? '#94a3b8' : '#64748b';
 
-  const colCount = Math.max(headerCells.length, bodyRows[0]?.length || 1, 1);
-  const padding = 28;
-  const titleBarH = 74;
-  const colHeaderH = 54;
-  const rowH = 82;
-  const dayColW = 104;
-  const dataColW = Math.max(122, Math.min(160, Math.floor(1240 / Math.max(1, colCount - 1))));
-  const totalW = padding * 2 + dayColW + dataColW * Math.max(0, colCount - 1);
-  const totalH = padding * 2 + titleBarH + colHeaderH + Math.max(1, bodyRows.length) * rowH + 28;
+  const thEls = table ? Array.from(table.querySelectorAll<HTMLElement>('thead tr th')) : [];
+  const headers: ParsedHeaderCell[] = thEls.map(parseHeaderCell);
+  const trEls = table ? Array.from(table.querySelectorAll<HTMLElement>('tbody tr')) : [];
+  const bodyRows: ParsedExportCell[][] = trEls.map((tr) =>
+    Array.from(tr.querySelectorAll<HTMLElement>('td')).map((td, cIdx) =>
+      parseBodyCell(td, cIdx, Boolean(headers[cIdx]?.isBreak), isDark, view)
+    )
+  );
+
+  const fontStack = '"Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  const monoStack = '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+
+  const colCount = Math.max(headers.length, bodyRows[0]?.length || 1, 1);
+  const outerPad = 32;
+  const cardPadX = 28;
+  const cardPadY = 26;
+  const headerBarH = 66;
+  const colHeaderH = 58;
+  const dayColW = 78;
+  const breakColW = 76;
+  const periodColW = 132;
+
+  const colWidths: number[] = [];
+  let tableW = 0;
+  for (let c = 0; c < colCount; c++) {
+    const w = c === 0 ? dayColW : headers[c]?.isBreak ? breakColW : periodColW;
+    colWidths.push(w);
+    tableW += w;
+  }
+
+  // Ensure comfortable width for title header too
+  const contentW = Math.max(tableW, 1080);
+  if (contentW > tableW && colCount > 1) {
+    const extra = contentW - tableW;
+    const growCols = colWidths.filter((_, i) => i > 0 && !headers[i]?.isBreak).length || colCount - 1;
+    const perCol = Math.floor(extra / growCols);
+    let rem = extra - perCol * growCols;
+    for (let c = 1; c < colCount; c++) {
+      if (!headers[c]?.isBreak || growCols === colCount - 1) {
+        colWidths[c] += perCol + (rem > 0 ? 1 : 0);
+        if (rem > 0) rem -= 1;
+      }
+    }
+    tableW = colWidths.reduce((a, b) => a + b, 0);
+  }
+
+  // Measurement context for accurate dynamic row heights (prevents any vertical clipping)
+  const measureCanvas = document.createElement('canvas');
+  const mctx = measureCanvas.getContext('2d');
+  const cellPadInnerX = 8;
+  const cellGapY = 6;
+  const minRowH = 90;
+
+  const rowLayouts: Array<{
+    rowH: number;
+    cells: Array<{
+      pLines: string[];
+      sLines: string[];
+    }>;
+  }> = bodyRows.map((row) => {
+    let maxNeededH = minRowH;
+    const cellLayouts = row.map((cell, c) => {
+      if (!mctx || c === 0 || cell.isBreak || cell.isEmpty) {
+        return { pLines: [cell.primary], sLines: [] };
+      }
+      const maxTextW = Math.max(40, colWidths[c] - cellPadInnerX * 2 - 14);
+      mctx.font = `700 12px ${fontStack}`;
+      const pLines = wrapCanvasText(mctx, cell.primary, maxTextW, 3);
+      mctx.font = `600 10.5px ${monoStack}`;
+      const sLines: string[] = [];
+      for (const sl of cell.secondaryLines) {
+        const wrapped = wrapCanvasText(mctx, sl, maxTextW, 2);
+        sLines.push(...wrapped);
+      }
+      const badgeH = cell.badges.length > 0 ? 20 : 0;
+      const needed = 18 + badgeH + pLines.length * 16 + (sLines.length > 0 ? 4 + sLines.length * 14 : 0) + 12;
+      if (needed > maxNeededH) maxNeededH = needed;
+      return { pLines, sLines };
+    });
+    return { rowH: maxNeededH, cells: cellLayouts };
+  });
+
+  const totalTableH = colHeaderH + rowLayouts.reduce((sum, r) => sum + r.rowH, 0);
+  const cardW = tableW + cardPadX * 2;
+  const cardH = headerBarH + totalTableH + cardPadY * 2;
+  const totalW = cardW + outerPad * 2;
+  const totalH = cardH + outerPad * 2;
 
   const canvas = document.createElement('canvas');
   const scale = getSafeScale(totalW, totalH, 2);
@@ -383,11 +697,19 @@ function renderTableToCanvasFallback(
   if (!ctx) return canvas;
   ctx.scale(scale, scale);
 
-  // Background
-  ctx.fillStyle = bg;
+  // Outer canvas backdrop
+  ctx.fillStyle = isDark ? '#060a15' : '#f1f5f9';
   ctx.fillRect(0, 0, totalW, totalH);
 
-  // Header bar
+  // Main rounded card
+  drawRoundedRect(ctx, outerPad, outerPad, cardW, cardH, 18);
+  ctx.fillStyle = pageBg;
+  ctx.fill();
+  ctx.strokeStyle = outerBorder;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Header title bar
   const title =
     opts.title ||
     rootEl.querySelector('h1, h2, h3')?.textContent?.trim() ||
@@ -397,111 +719,244 @@ function renderTableToCanvasFallback(
     rootEl.querySelector('p')?.textContent?.trim() ||
     `Saved on ${new Date().toLocaleDateString()}`;
 
-  ctx.fillStyle = headerBg;
-  ctx.fillRect(padding, padding, totalW - padding * 2, titleBarH);
-  ctx.fillStyle = headerText;
-  ctx.font = 'bold 22px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-  ctx.textBaseline = 'middle';
+  const contentX = outerPad + cardPadX;
+  const headerY = outerPad + cardPadY;
+
+  ctx.textBaseline = 'top';
   ctx.textAlign = 'left';
-  ctx.fillText(title, padding + 20, padding + 27);
-  ctx.fillStyle = subHeaderText;
-  ctx.font = '500 13px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-  ctx.fillText(subtitle, padding + 20, padding + 53);
+  ctx.fillStyle = titleColor;
+  ctx.font = `800 22px ${fontStack}`;
+  ctx.fillText(title, contentX, headerY + 2);
 
-  const tableTop = padding + titleBarH;
+  ctx.fillStyle = subtitleColor;
+  ctx.font = `600 13px ${fontStack}`;
+  ctx.fillText(subtitle, contentX, headerY + 32);
 
-  // Column headers
-  let x = padding;
+  // Right-aligned date
+  ctx.textAlign = 'right';
+  ctx.fillStyle = isDark ? '#64748b' : '#94a3b8';
+  ctx.font = `700 10px ${fontStack}`;
+  ctx.fillText('LAST UPDATED', contentX + tableW, headerY + 8);
+  ctx.fillStyle = isDark ? '#cbd5e1' : '#334155';
+  ctx.font = `600 13px ${monoStack}`;
+  ctx.fillText(new Date().toLocaleDateString(), contentX + tableW, headerY + 26);
+
+  // Header divider
+  const dividerY = headerY + headerBarH - 12;
+  ctx.strokeStyle = gridLine;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(contentX, dividerY);
+  ctx.lineTo(contentX + tableW, dividerY);
+  ctx.stroke();
+
+  // Rounded clipped table frame
+  const tableTop = headerY + headerBarH;
+  ctx.save();
+  drawRoundedRect(ctx, contentX, tableTop, tableW, totalTableH, 12);
+  ctx.clip();
+
+  // Column header row
+  let x = contentX;
   for (let c = 0; c < colCount; c++) {
-    const w = c === 0 ? dayColW : dataColW;
-    const label = headerCells[c] || (c === 0 ? 'DAY' : `P${c}`);
-    const isBreak = /break|lunch/i.test(label);
-    ctx.fillStyle = isBreak ? breakBg : isDark ? '#0f172a' : '#e2e8f0';
+    const w = colWidths[c];
+    const hCell = headers[c] || { title: c === 0 ? 'DAY' : `P${c}`, sub: '', isBreak: false };
+    ctx.fillStyle = c === 0 ? dayHeaderBg : hCell.isBreak ? breakHeaderBg : headerRowBg;
     ctx.fillRect(x, tableTop, w, colHeaderH);
-    ctx.strokeStyle = border;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(x, tableTop, w, colHeaderH);
 
-    ctx.fillStyle = isBreak ? breakText : textPrimary;
-    ctx.font = 'bold 11px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    // Header cell border
+    ctx.strokeStyle = gridLine;
+    ctx.lineWidth = 1;
+    if (c < colCount - 1) {
+      ctx.beginPath();
+      ctx.moveTo(x + w, tableTop);
+      ctx.lineTo(x + w, tableTop + colHeaderH);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.moveTo(x, tableTop + colHeaderH);
+    ctx.lineTo(x + w, tableTop + colHeaderH);
+    ctx.stroke();
+
     ctx.textAlign = 'center';
-    const lines = wrapCanvasText(ctx, label, w - 12, 2);
-    lines.forEach((line, i) => {
-      const y = tableTop + colHeaderH / 2 + (i - (lines.length - 1) / 2) * 14;
-      ctx.fillText(line, x + w / 2, y);
-    });
+    ctx.textBaseline = 'middle';
+    if (hCell.isBreak) {
+      ctx.fillStyle = breakHeaderText;
+      ctx.font = `800 10px ${fontStack}`;
+      const bLines = wrapCanvasText(ctx, hCell.title.toUpperCase(), w - 10, 2);
+      const totalLines = bLines.length + (hCell.sub ? 1 : 0);
+      let idx = 0;
+      for (const bl of bLines) {
+        const ly = tableTop + colHeaderH / 2 + (idx - (totalLines - 1) / 2) * 13;
+        ctx.fillText(bl, x + w / 2, ly);
+        idx += 1;
+      }
+      if (hCell.sub) {
+        ctx.font = `700 9.5px ${monoStack}`;
+        ctx.fillText(hCell.sub.toUpperCase(), x + w / 2, tableTop + colHeaderH / 2 + (idx - (totalLines - 1) / 2) * 13);
+      }
+    } else {
+      ctx.fillStyle = titleColor;
+      ctx.font = `800 12px ${fontStack}`;
+      if (hCell.sub) {
+        ctx.fillText(hCell.title.toUpperCase(), x + w / 2, tableTop + colHeaderH / 2 - 9);
+        ctx.fillStyle = subtitleColor;
+        ctx.font = `600 10px ${monoStack}`;
+        ctx.fillText(hCell.sub, x + w / 2, tableTop + colHeaderH / 2 + 10);
+      } else {
+        ctx.fillText(hCell.title.toUpperCase(), x + w / 2, tableTop + colHeaderH / 2);
+      }
+    }
     x += w;
   }
 
   // Body rows
   let y = tableTop + colHeaderH;
-  for (const row of bodyRows) {
-    x = padding;
-    for (let c = 0; c < colCount; c++) {
-      const w = c === 0 ? dayColW : dataColW;
-      const headerLabel = headerCells[c] || '';
-      const isBreak = /break|lunch/i.test(headerLabel);
-      const cellLines = row[c] || [];
+  bodyRows.forEach((row, rIdx) => {
+    const { rowH, cells } = rowLayouts[rIdx];
+    const isLastRow = rIdx === bodyRows.length - 1;
+    x = contentX;
 
-      ctx.fillStyle = c === 0 ? dayBg : isBreak ? breakBg : cellBg;
-      ctx.fillRect(x, y, w, rowH);
-      ctx.strokeStyle = border;
+    row.forEach((cell, c) => {
+      const w = colWidths[c];
+      const layout = cells[c];
+
+      // Cell background
+      if (c === 0) {
+        ctx.fillStyle = isDark ? '#0d1f36' : '#f8fafc';
+        ctx.fillRect(x, y, w, rowH);
+      } else if (cell.isBreak) {
+        ctx.fillStyle = isDark ? '#1a1510' : '#fffbeb';
+        ctx.fillRect(x, y, w, rowH);
+      } else {
+        ctx.fillStyle = pageBg;
+        ctx.fillRect(x, y, w, rowH);
+      }
+
+      // Cell gridlines
+      ctx.strokeStyle = gridLine;
       ctx.lineWidth = 1;
-      ctx.strokeRect(x, y, w, rowH);
+      if (c < colCount - 1) {
+        ctx.beginPath();
+        ctx.moveTo(x + w, y);
+        ctx.lineTo(x + w, y + rowH);
+        ctx.stroke();
+      }
+      if (!isLastRow) {
+        ctx.beginPath();
+        ctx.moveTo(x, y + rowH);
+        ctx.lineTo(x + w, y + rowH);
+        ctx.stroke();
+      }
 
       if (c === 0) {
-        ctx.fillStyle = textPrimary;
-        ctx.font = 'bold 13px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.fillStyle = titleColor;
+        ctx.font = `800 12px ${fontStack}`;
         ctx.textAlign = 'center';
-        ctx.fillText((cellLines[0] || '').toUpperCase(), x + w / 2, y + rowH / 2);
-      } else if (isBreak) {
-        ctx.fillStyle = breakText;
-        ctx.font = 'bold 11px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(cell.primary, x + w / 2, y + rowH / 2);
+      } else if (cell.isBreak) {
+        ctx.fillStyle = breakHeaderText;
+        ctx.font = `800 10px ${fontStack}`;
         ctx.textAlign = 'center';
-        const label = cellLines.join(' ') || headerLabel || 'BREAK';
-        const lines = wrapCanvasText(ctx, label, w - 12, 2);
-        lines.forEach((line, i) => {
-          const ly = y + rowH / 2 + (i - (lines.length - 1) / 2) * 14;
-          ctx.fillText(line, x + w / 2, ly);
-        });
-      } else if (cellLines.length === 0 || (cellLines.length === 1 && cellLines[0] === '-')) {
-        ctx.fillStyle = isDark ? '#475569' : '#94a3b8';
-        ctx.font = '500 13px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(cell.primary, x + w / 2, y + rowH / 2);
+      } else if (cell.isEmpty) {
+        const innerX = x + 6;
+        const innerY = y + cellGapY;
+        const innerW = w - 12;
+        const innerH = rowH - cellGapY * 2;
+        drawRoundedRect(ctx, innerX, innerY, innerW, innerH, 8);
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.28)' : '#e2e8f0';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = cell.textColor;
+        ctx.font = `600 12px ${fontStack}`;
         ctx.textAlign = 'center';
-        ctx.fillText('-', x + w / 2, y + rowH / 2);
+        ctx.textBaseline = 'middle';
+        ctx.fillText('—', x + w / 2, y + rowH / 2);
       } else {
-        const primary = cellLines[0];
-        const secondary = cellLines.slice(1).join(' • ');
-        ctx.fillStyle = textPrimary;
-        ctx.font = 'bold 11px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-        ctx.textAlign = 'center';
-        const pLines = wrapCanvasText(ctx, primary, w - 14, 2);
-        const sLines = secondary ? wrapCanvasText(ctx, secondary, w - 14, 2) : [];
-        const allCount = pLines.length + sLines.length;
-        let lineIdx = 0;
-        for (const pl of pLines) {
-          const ly = y + rowH / 2 + (lineIdx - (allCount - 1) / 2) * 14;
-          ctx.fillText(pl, x + w / 2, ly);
-          lineIdx += 1;
+        const innerX = x + 6;
+        const innerY = y + cellGapY;
+        const innerW = w - 12;
+        const innerH = rowH - cellGapY * 2;
+        drawRoundedRect(ctx, innerX, innerY, innerW, innerH, 8);
+        ctx.fillStyle = cell.cardBg;
+        ctx.fill();
+        ctx.strokeStyle = cell.cardBorder;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // Draw badges centered cleanly at the top inside the card
+        let contentTop = innerY + 10;
+        if (cell.badges.length > 0) {
+          ctx.font = `800 8.5px ${fontStack}`;
+          const badgeItems = cell.badges.slice(0, 2).map((b) => {
+            const label = b.text.toUpperCase();
+            const tw = ctx.measureText(label).width;
+            return { ...b, label, bw: tw + 10 };
+          });
+          const gap = 4;
+          const totalBW = badgeItems.reduce((acc, b) => acc + b.bw, 0) + gap * (badgeItems.length - 1);
+          let bx = x + w / 2 - totalBW / 2;
+          for (const b of badgeItems) {
+            drawRoundedRect(ctx, bx, contentTop, b.bw, 15, 4);
+            ctx.fillStyle = b.bg;
+            ctx.fill();
+            ctx.fillStyle = b.color;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(b.label, bx + b.bw / 2, contentTop + 7.5);
+            bx += b.bw + gap;
+          }
+          contentTop += 19;
         }
-        ctx.fillStyle = textSecondary;
-        ctx.font = '500 10px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-        for (const sl of sLines) {
-          const ly = y + rowH / 2 + (lineIdx - (allCount - 1) / 2) * 13;
-          ctx.fillText(sl, x + w / 2, ly);
-          lineIdx += 1;
+
+        const availBottom = innerY + innerH - 8;
+        const pLineH = 16;
+        const sLineH = 14;
+        const textBlockH =
+          layout.pLines.length * pLineH +
+          (layout.sLines.length > 0 ? 4 + layout.sLines.length * sLineH : 0);
+        let ty = Math.max(contentTop, contentTop + (availBottom - contentTop - textBlockH) / 2);
+
+        // Primary subject title
+        ctx.fillStyle = cell.textColor;
+        ctx.font = `700 12px ${fontStack}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        for (const pl of layout.pLines) {
+          ctx.fillText(pl, x + w / 2, ty);
+          ty += pLineH;
+        }
+
+        // Secondary lines (teacher / class / room / Non-Teaching)
+        if (layout.sLines.length > 0) {
+          ty += 4;
+          ctx.globalAlpha = 0.85;
+          ctx.fillStyle = cell.secondaryColor;
+          ctx.font = `600 10.5px ${monoStack}`;
+          for (const sl of layout.sLines) {
+            ctx.fillText(sl, x + w / 2, ty);
+            ty += sLineH;
+          }
+          ctx.globalAlpha = 1;
         }
       }
       x += w;
-    }
+    });
     y += rowH;
-  }
+  });
 
-  // Footer
-  ctx.fillStyle = isDark ? '#64748b' : '#94a3b8';
-  ctx.font = '500 10px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText(`Generated on ${new Date().toLocaleDateString()}`, padding, totalH - 12);
+  ctx.restore();
+
+  // Outer border on top of clipped table corners
+  drawRoundedRect(ctx, contentX, tableTop, tableW, totalTableH, 12);
+  ctx.strokeStyle = outerBorder;
+  ctx.lineWidth = 1;
+  ctx.stroke();
 
   return canvas;
 }
@@ -592,31 +1047,51 @@ export async function exportTimetableElementAsPng(
   let canvas: HTMLCanvasElement | null = null;
   let usedFallback = false;
 
-  try {
-    canvas = await html2canvasFn(element, {
-      scale,
-      backgroundColor,
-      useCORS: true,
-      allowTaint: false,
-      logging: false,
-      foreignObjectRendering: false,
-      width: Math.ceil(captureWidth),
-      height: Math.ceil(captureHeight),
-      windowWidth: Math.max(Math.ceil(captureWidth) + 80, window.innerWidth || 1280),
-      scrollX: 0,
-      scrollY: 0,
-      onclone: (clonedDoc, clonedEl) => {
-        const clonedView = clonedDoc.defaultView || window;
-        expandScrollableContainers(clonedEl, Math.ceil(captureWidth), resolvedDark);
-        inlineSafeComputedStyles(clonedView, clonedEl, resolvedDark);
-        sanitizeDocumentStylesheets(clonedDoc);
-      },
-    });
-    if (isCanvasBlank(canvas)) {
+  // For timetable <table> views, prefer the native Canvas2D renderer for 100% crisp,
+  // unclipped typography, exact subject colors, and full P8 margin on every browser & device.
+  if (tableEl) {
+    try {
+      const rendered = renderTableToCanvasFallback(element, {
+        title,
+        subtitle,
+        isDark: resolvedDark,
+      });
+      if (!isCanvasBlank(rendered)) {
+        canvas = rendered;
+        usedFallback = true;
+      }
+    } catch {
       canvas = null;
     }
-  } catch {
-    canvas = null;
+  }
+
+  if (!canvas) {
+    try {
+      canvas = await html2canvasFn(element, {
+        scale,
+        backgroundColor,
+        useCORS: true,
+        allowTaint: false,
+        logging: false,
+        foreignObjectRendering: false,
+        width: Math.ceil(captureWidth),
+        height: Math.ceil(captureHeight),
+        windowWidth: Math.max(Math.ceil(captureWidth) + 80, window.innerWidth || 1280),
+        scrollX: 0,
+        scrollY: 0,
+        onclone: (clonedDoc, clonedEl) => {
+          const clonedView = clonedDoc.defaultView || window;
+          expandScrollableContainers(clonedEl, Math.ceil(captureWidth), resolvedDark);
+          inlineSafeComputedStyles(clonedView, clonedEl, resolvedDark);
+          sanitizeDocumentStylesheets(clonedDoc);
+        },
+      });
+      if (isCanvasBlank(canvas)) {
+        canvas = null;
+      }
+    } catch {
+      canvas = null;
+    }
   }
 
   if (!canvas) {

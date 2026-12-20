@@ -1473,6 +1473,147 @@ app.post('/api/auth/first-run-setup', async (req, res) => {
   });
 });
 
+// One-Time Claim Password route for an existing admin account that genuinely has NO stored password hash yet.
+// Strictly fails closed with 403 once any password hash exists in memory or Firestore vault.
+app.post('/api/auth/claim-admin-password', async (req, res) => {
+  const ipKey = getClientIp(req);
+  const rateLimit = checkLoginRateLimit(`claim_admin_${ipKey}`);
+  if (!rateLimit.allowed) {
+    return res.status(429).json({ success: false, error: 'Too many attempts. Please wait a minute and try again.' });
+  }
+
+  const fsHealth = getFirestoreHealthState();
+  if (fsHealth.quotaExceeded || storeHydrationState !== 'hydrated') {
+    const quotaExceeded = fsHealth.quotaExceeded || storeHydrationState === 'failed_quota';
+    return res.status(503).json({
+      success: false,
+      code: 'AUTH_DATA_UNAVAILABLE',
+      quotaExceeded,
+      error: getDbUnavailableMessage(quotaExceeded),
+    });
+  }
+
+  const { username, newPassword } = req.body || {};
+  const cleanUser = String(username || '').trim().toLowerCase();
+  const rawPass = typeof newPassword === 'string' ? newPassword : String(newPassword || '');
+  if (!cleanUser) {
+    return res.status(400).json({ success: false, error: 'Administrator username is required.' });
+  }
+  if (rawPass.length < 6) {
+    return res.status(400).json({ success: false, error: 'Password must be at least 6 characters.' });
+  }
+
+  // Always verify directly against Firestore vault & admins before allowing a one-time claim
+  const [remoteAdminsCheck, remoteVaultCheck] = await Promise.all([
+    getOtaStoreDocWithStatus('ota_admins'),
+    getOtaStoreDocWithStatus('ota_server_vault_v1'),
+  ]);
+  if (!remoteAdminsCheck.ok || !remoteVaultCheck.ok) {
+    const quotaExceeded = Boolean(remoteAdminsCheck.quotaExceeded || remoteVaultCheck.quotaExceeded);
+    return res.status(503).json({
+      success: false,
+      code: 'AUTH_DATA_UNAVAILABLE',
+      quotaExceeded,
+      error: getDbUnavailableMessage(quotaExceeded),
+    });
+  }
+
+  if (remoteVaultCheck.data?.encrypted) {
+    const decrypted = decryptVault(remoteVaultCheck.data);
+    if (decrypted && typeof decrypted === 'object') {
+      Object.assign(serverVault, decrypted);
+    }
+  }
+
+  const memAdmins: any[] = Array.isArray(store.keys['ota_admins'])
+    ? [...store.keys['ota_admins']]
+    : Object.values(store.keys['ota_admins'] || {});
+  const remoteAdmins: any[] = Array.isArray(remoteAdminsCheck.data)
+    ? remoteAdminsCheck.data
+    : Object.values(remoteAdminsCheck.data || {});
+
+  const mergedAdmins: any[] = remoteAdmins.length > 0
+    ? remoteAdmins.map((ra: any) => rehydrateAdminRecord(ra, memAdmins))
+    : memAdmins;
+
+  const targetIdx = mergedAdmins.findIndex((a: any) => {
+    if (!a) return false;
+    const uName = (a.username || '').trim().toLowerCase();
+    const aEmail = (a.adminEmail || a.email || a.contactEmail || '').trim().toLowerCase();
+    return uName === cleanUser || (cleanUser.includes('@') && aEmail === cleanUser);
+  });
+
+  if (targetIdx < 0) {
+    recordLoginFailure(`claim_admin_${ipKey}`);
+    return res.status(404).json({ success: false, error: 'Administrator account not found.' });
+  }
+
+  const targetAdmin = mergedAdmins[targetIdx];
+  const existingHash = targetAdmin.password || serverVault[targetAdmin.id]?.passwordHash;
+  if (existingHash) {
+    recordLoginFailure(`claim_admin_${ipKey}`);
+    return res.status(403).json({
+      success: false,
+      error: 'This account already has a password set. Sign in normally or use Forgot Password.'
+    });
+  }
+
+  // Claim & lock the account permanently with bcrypt hash
+  targetAdmin.password = bcrypt.hashSync(rawPass, 10);
+  targetAdmin.mustChangePassword = false;
+  targetAdmin.updatedAt = Date.now();
+  mergedAdmins[targetIdx] = targetAdmin;
+  store.keys['ota_admins'] = mergedAdmins;
+  store.version = Date.now();
+  upsertServerVaultEntry(targetAdmin, 'ADMIN');
+  saveStoreToDisk();
+
+  const sanitizedAdmins = mergedAdmins.map(sanitizeAdminRecord);
+  await Promise.all([
+    syncOtaStoreDocToFirestore('ota_admins', sanitizedAdmins),
+    syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault)),
+  ]);
+
+  recordLoginSuccess(`claim_admin_${ipKey}`);
+  const sessionToken = crypto.randomUUID();
+  activeAdminSession = {
+    adminId: targetAdmin.id,
+    username: targetAdmin.username || targetAdmin.name,
+    sessionToken,
+    lastActive: Date.now()
+  };
+
+  const { password: _p, ...safeAdmin } = targetAdmin;
+  const userPayload = { ...safeAdmin, role: 'ADMIN', mustChangePassword: false };
+  const token = jwt.sign(
+    { id: targetAdmin.id, username: targetAdmin.username || targetAdmin.name, role: 'ADMIN', sessionToken },
+    JWT_SECRET,
+    { expiresIn: '7d' }
+  );
+  let customToken: string | undefined;
+  try {
+    customToken = await adminAuth.createCustomToken(targetAdmin.id, {
+      role: 'ADMIN',
+      userId: targetAdmin.id,
+      username: targetAdmin.username || targetAdmin.name
+    });
+  } catch {}
+
+  broadcastToClients('update', {
+    version: store.version,
+    changedKeys: { ota_admins: sanitizedAdmins }
+  });
+
+  return res.json({
+    success: true,
+    token,
+    customToken,
+    role: 'ADMIN',
+    user: userPayload,
+    mustChangePassword: false
+  });
+});
+
 // Rate limiting map for login attempts: 5 failed attempts locks for 60 seconds
 interface LoginRateLimitEntry {
   attempts: number;
@@ -1886,12 +2027,49 @@ app.post('/api/auth/login', async (req, res) => {
   }
 
   if (!storedCredential) {
-    recordLoginFailure(rateLimitKey);
-    return res.status(400).json({
-      success: false,
-      code: 'CREDENTIAL_MISSING',
-      error: 'No password is set for this account yet. Use Forgot Password to set a new password.'
-    });
+    const envDefaultAdminPass = (process.env.DEFAULT_ADMIN_PASSWORD || '').trim();
+    if (matchedAdmin && envDefaultAdminPass.length > 0) {
+      const candDigest = crypto.createHash('sha256').update(rawPass).digest();
+      const envDigest = crypto.createHash('sha256').update(envDefaultAdminPass).digest();
+      if (crypto.timingSafeEqual(candDigest, envDigest)) {
+        // Persist bcrypt hash on first login using env-configured initial password
+        matchedAdmin.password = bcrypt.hashSync(rawPass, 10);
+        matchedAdmin.mustChangePassword = true;
+        upsertServerVaultEntry(matchedAdmin, 'ADMIN');
+        saveStoreToDisk();
+        const adminsArr = Array.isArray(store.keys['ota_admins'])
+          ? store.keys['ota_admins']
+          : Object.values(store.keys['ota_admins'] || {});
+        await Promise.all([
+          syncOtaStoreDocToFirestore('ota_admins', adminsArr.map(sanitizeAdminRecord)).catch(() => {}),
+          syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault)).catch(() => {}),
+        ]);
+        storedCredential = matchedAdmin.password;
+      } else {
+        recordLoginFailure(rateLimitKey);
+        return res.status(401).json({
+          success: false,
+          code: 'INVALID_PASSWORD',
+          error: 'Incorrect password.'
+        });
+      }
+    } else {
+      const canClaimPassword = Boolean(
+        matchedAdmin &&
+        storeHydrationState === 'hydrated' &&
+        !getFirestoreHealthState().quotaExceeded
+      );
+      recordLoginFailure(rateLimitKey);
+      return res.status(400).json({
+        success: false,
+        code: 'CREDENTIAL_MISSING',
+        canClaimPassword,
+        username: matchedAdmin?.username || cleanUser,
+        error: canClaimPassword
+          ? 'No password is set for this admin account yet. Set a password below to finish securing it.'
+          : 'No password is set for this account yet. Use Forgot Password to set a new password.'
+      });
+    }
   }
 
   let isPasswordCorrect = checkPasswordMatch(rawPass, storedCredential);

@@ -9,6 +9,7 @@ import { Calendar, School, ArrowLeft, Search, Clock, Sparkles, UserCheck, Shield
 import QRCode from 'qrcode';
 import html2canvas from 'html2canvas';
 import { ThemeToggle } from './ThemeToggle';
+import { ClassSelectMenu } from './ClassSelectMenu';
 
 interface Props {
   onBackToLogin: () => void;
@@ -300,22 +301,14 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
             <QrCode className="w-4 h-4" />
             <span className="hidden sm:inline">Share QR</span>
           </button>
-          <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider hidden sm:inline">Select Class:</label>
-          <div className="relative flex-1 sm:flex-initial min-w-0">
-            <select
-              value={selectedClassId}
-              onChange={(e) => setSelectedClassId(e.target.value)}
-              className="appearance-none w-full sm:w-auto max-w-full bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-bold text-sm px-3.5 sm:px-4 py-2.5 pr-9 sm:pr-10 rounded-xl border border-slate-200 dark:border-slate-700 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer truncate"
-            >
-              {classes.map((cls) => (
-                <option key={cls.id} value={cls.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
-                  {cls.name} ({cls.category})
-                </option>
-              ))}
-            </select>
-            <div className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-slate-400">
-              ▼
-            </div>
+          <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider hidden sm:inline">Class:</label>
+          <div className="flex-1 sm:flex-initial min-w-0">
+            <ClassSelectMenu
+              classes={classes}
+              selectedClassId={selectedClassId}
+              onSelect={setSelectedClassId}
+              align="right"
+            />
           </div>
           <ThemeToggle />
         </div>
