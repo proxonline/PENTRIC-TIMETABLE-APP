@@ -289,4 +289,24 @@ test('Export Quality & Cross-Device PNG: no Manual/Locked labels in downloads an
   assert.equal(/backdrop-filter/i.test(sanitized), false);
 });
 
+test('Admin Password Advisory: admins are advised inside dashboard without blocking login, and server fails closed on missing credentials', () => {
+  const serverSrc = readProjectFile('server.ts');
+  const authSrc = readProjectFile('components/Auth.tsx');
+  const adminSrc = readProjectFile('components/AdminDashboard.tsx');
 
+  // Auth.tsx skips blocking forced-password-change screen for ADMIN logins
+  assert.match(authSrc, /if \(data\.mustChangePassword && data\.user\?\.role !== 'ADMIN'\)/);
+
+  // AdminDashboard.tsx no longer auto-opens the blocking modal and shows a dismissible advisory banner
+  assert.equal(/if \(me\.mustChangePassword\)\s*\{\s*setShowMandatoryPasswordModal\(true\);/.test(adminSrc), false);
+  assert.match(adminSrc, /currentUser\?\.mustChangePassword && !dismissPasswordAdvice/);
+  assert.match(adminSrc, /Password change recommended\./);
+  assert.equal(/Password Update Required/.test(adminSrc), false);
+
+  // server.ts rehydrates ota_admins and vault during fallback read, and STILL fails closed when !storedCredential
+  assert.match(serverSrc, /getOtaStoreDocFromFirestore\('ota_admins'\)/);
+  assert.match(serverSrc, /if \(!storedCredential && shouldAllowDirectFirestoreFallbackRead\(\)\)/);
+  assert.match(serverSrc, /code:\s*'CREDENTIAL_MISSING'/);
+  assert.match(serverSrc, /No password is set for this account yet\. Use Forgot Password to set a new password\./);
+  assert.ok(serverSrc.includes("if (typeof targetAccount.password !== 'string' || !/^\\$2[aby]\\$/.test(targetAccount.password))"));
+});

@@ -558,6 +558,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
   // Mandatory Admin Password Change State
   const [showMandatoryPasswordModal, setShowMandatoryPasswordModal] = useState(false);
+  const [dismissPasswordAdvice, setDismissPasswordAdvice] = useState(false);
   const [newAdminPassword, setNewAdminPassword] = useState('');
   const [confirmAdminPassword, setConfirmAdminPassword] = useState('');
   const [showAdminPasswordPlain, setShowAdminPasswordPlain] = useState(false);
@@ -775,9 +776,6 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       const me = allAdmins.find(a => a.id === adminId);
       if (!me) { onLogout(); return; }
       setCurrentUser(me);
-      if (me.mustChangePassword) {
-        setShowMandatoryPasswordModal(true);
-      }
       setAdmins(allAdmins);
     }
 
@@ -1876,9 +1874,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
         </aside>
 
         {/* MAIN */}
-        <div className="flex-1 flex flex-col min-w-0 h-full relative">
+        <div className="flex-1 flex flex-col min-w-0 h-full relative overflow-hidden">
+             <div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-studio-grid transform-gpu" />
              {/* HEADER */}
-             <header className="h-20 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between px-4 md:px-8 z-10 gap-3 transition-colors">
+             <header className="relative z-20 shrink-0 h-20 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between px-4 md:px-8 gap-3 transition-colors">
                 <div className="flex items-center gap-3 sm:gap-4 min-w-0">
                     <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="p-2.5 text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors shrink-0"><Menu size={20}/></button>
                     {/* Universal Back Button */}
@@ -1923,8 +1922,43 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 </div>
             </header>
 
-            <main className="flex-1 overflow-y-auto p-3.5 sm:p-5 md:p-8 custom-scrollbar bg-studio-grid">
+            <main className="relative z-10 flex-1 overflow-y-auto overscroll-y-contain p-3.5 sm:p-5 md:p-8 custom-scrollbar">
                 
+                {/* --- NON-BLOCKING PASSWORD CHANGE ADVISORY BANNER --- */}
+                {currentUser?.mustChangePassword && !dismissPasswordAdvice && (
+                    <div className="mb-5 rounded-2xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm animate-in fade-in duration-200">
+                        <div className="flex items-start gap-3 min-w-0">
+                            <AlertTriangle size={18} className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                            <div className="text-xs sm:text-sm text-amber-950 dark:text-amber-100 leading-snug">
+                                <span className="font-bold">Password change recommended.</span>{' '}
+                                <span className="text-amber-900 dark:text-amber-200">
+                                    For stronger security, we advise updating your administrator password in Admin Settings when convenient.
+                                </span>
+                            </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
+                            {activeView !== 'ADMINS' && (
+                                <button
+                                    type="button"
+                                    onClick={() => setActiveView('ADMINS')}
+                                    className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
+                                >
+                                    Change Password
+                                </button>
+                            )}
+                            <button
+                                type="button"
+                                onClick={() => setDismissPasswordAdvice(true)}
+                                className="p-2 rounded-xl text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors cursor-pointer"
+                                title="Dismiss reminder"
+                                aria-label="Dismiss password change reminder"
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
+                    </div>
+                )}
+
                 {/* --- CLEAN EXECUTIVE ADMIN DASHBOARD --- */}
                 {activeView === 'DASHBOARD' && (() => {
                     const classIdSet = new Set(classes.map(c => c.id));
@@ -4337,7 +4371,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                         }`}></span>
                                         {!currentUser?.mustChangePassword
                                             ? 'Custom Password Secured'
-                                            : 'Password Update Required'}
+                                            : 'Password Change Recommended'}
                                     </div>
                                 </div>
                             </div>
@@ -4488,7 +4522,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             }`}>
                                                 {!currentUser?.mustChangePassword
                                                     ? 'Custom Password Active'
-                                                    : 'Password Update Required'}
+                                                    : 'Password Change Recommended'}
                                             </span>
                                         </div>
                                         <div className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-slate-600 dark:text-slate-400">

@@ -1726,7 +1726,8 @@ app.post('/api/auth/login', async (req, res) => {
 
   if (!matchedAdmin && !matchedTeacher && shouldAllowDirectFirestoreFallbackRead()) {
     try {
-      const [remoteTeachersPayload, remoteVaultPayload] = await Promise.all([
+      const [remoteAdminsPayload, remoteTeachersPayload, remoteVaultPayload] = await Promise.all([
+        getOtaStoreDocFromFirestore('ota_admins'),
         getOtaStoreDocFromFirestore('ota_teachers_v3'),
         getOtaStoreDocFromFirestore('ota_server_vault_v1')
       ]);
@@ -1736,6 +1737,32 @@ app.post('/api/auth/login', async (req, res) => {
         if (decrypted && typeof decrypted === 'object') {
           Object.assign(serverVault, decrypted);
         }
+      }
+
+      if (remoteAdminsPayload) {
+        const remoteAdminList = Array.isArray(remoteAdminsPayload) ? remoteAdminsPayload : Object.values(remoteAdminsPayload);
+        const mergedAdmins = Array.isArray(store.keys['ota_admins']) ? [...store.keys['ota_admins']] : Object.values(store.keys['ota_admins'] || {});
+
+        remoteAdminList.forEach((ra: any) => {
+          if (!ra || !ra.id) return;
+          const rehydrated = rehydrateAdminRecord(ra, mergedAdmins);
+          const idx = mergedAdmins.findIndex((la: any) => la && (la.id === ra.id || (ra.username && la.username === ra.username)));
+          if (idx >= 0) {
+            mergedAdmins[idx] = rehydrated;
+          } else {
+            mergedAdmins.push(rehydrated);
+          }
+        });
+
+        store.keys['ota_admins'] = mergedAdmins;
+        saveStoreToDisk();
+
+        matchedAdmin = mergedAdmins.find((a: any) => {
+          if (!a) return false;
+          const uName = (a.username || '').trim().toLowerCase();
+          const aEmail = (a.adminEmail || a.email || a.contactEmail || '').trim().toLowerCase();
+          return isEmail ? aEmail === cleanUser : uName === cleanUser;
+        });
       }
 
       if (remoteTeachersPayload) {
@@ -1843,12 +1870,27 @@ app.post('/api/auth/login', async (req, res) => {
   let targetAccount = matchedAdmin || matchedTeacher;
   let storedCredential = targetAccount.password || serverVault[targetAccount.id]?.passwordHash;
 
+  if (!storedCredential && shouldAllowDirectFirestoreFallbackRead()) {
+    try {
+      const remoteVaultPayload = await getOtaStoreDocFromFirestore('ota_server_vault_v1');
+      if (remoteVaultPayload?.encrypted) {
+        const decrypted = decryptVault(remoteVaultPayload);
+        if (decrypted && typeof decrypted === 'object') {
+          Object.assign(serverVault, decrypted);
+        }
+      }
+      storedCredential = targetAccount.password || serverVault[targetAccount.id]?.passwordHash;
+    } catch (vaultErr) {
+      console.warn('[Auth Login] Vault fallback read notice:', vaultErr);
+    }
+  }
+
   if (!storedCredential) {
     recordLoginFailure(rateLimitKey);
     return res.status(400).json({
       success: false,
       code: 'CREDENTIAL_MISSING',
-      error: 'Your account requires a password reset.'
+      error: 'No password is set for this account yet. Use Forgot Password to set a new password.'
     });
   }
 
@@ -1896,8 +1938,9 @@ app.post('/api/auth/login', async (req, res) => {
   recordLoginSuccess(rateLimitKey);
 
   // Upgrade unhashed passwords
-  if (!/^\$2[aby]\$/.test(targetAccount.password)) {
+  if (typeof targetAccount.password !== 'string' || !/^\$2[aby]\$/.test(targetAccount.password)) {
     targetAccount.password = bcrypt.hashSync(rawPass, 10);
+    upsertServerVaultEntry(targetAccount, matchedAdmin ? 'ADMIN' : 'TEACHER');
     saveStoreToDisk();
   }
 

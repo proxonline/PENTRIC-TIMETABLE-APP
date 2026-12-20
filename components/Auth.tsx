@@ -384,7 +384,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
         } else if (data.code === 'ACCOUNT_DISABLED') {
           setError('This account has been disabled. Contact your administrator.');
         } else if (data.code === 'CREDENTIAL_MISSING') {
-          setError('Your account requires a password reset.');
+          setError(data.error || 'No password is set for this account yet. Use Forgot Password to set a new password.');
         } else if (data.code === 'AUTH_DATA_UNAVAILABLE') {
           const msg = data.error || 'Authentication service is temporarily unavailable. Please try again.';
           setDbStatusNotice({ quotaExceeded: Boolean(data.quotaExceeded), message: msg });
@@ -407,7 +407,7 @@ export const Auth: React.FC<AuthProps> = ({ onLogin, onSelectPublicView }) => {
         storage.setTeacherSession(data.user.id);
       }
 
-      if (data.mustChangePassword) {
+      if (data.mustChangePassword && data.user?.role !== 'ADMIN') {
         setMustChangePassUser({ id: data.user.id, role: data.user.role, token: data.token });
         setIsLoading(false);
         return;

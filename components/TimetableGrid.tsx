@@ -19,51 +19,51 @@ interface Props {
 }
 
 const SUBJECT_COLOR_BY_KEY: Record<string, string> = {
-  MTH: 'bg-gradient-to-br from-blue-50 to-indigo-50/90 text-blue-950 border-blue-200/90 hover:from-blue-100/80 hover:to-indigo-100/80',
-  MATH: 'bg-gradient-to-br from-blue-50 to-indigo-50/90 text-blue-950 border-blue-200/90 hover:from-blue-100/80 hover:to-indigo-100/80',
-  ENG: 'bg-gradient-to-br from-indigo-50 to-violet-50/90 text-indigo-950 border-indigo-200/90 hover:from-indigo-100/80 hover:to-violet-100/80',
-  ENGL: 'bg-gradient-to-br from-indigo-50 to-violet-50/90 text-indigo-950 border-indigo-200/90 hover:from-indigo-100/80 hover:to-violet-100/80',
-  PHY: 'bg-gradient-to-br from-emerald-50 to-teal-50/90 text-emerald-950 border-emerald-200/90 hover:from-emerald-100/80 hover:to-teal-100/80',
-  PHYS: 'bg-gradient-to-br from-emerald-50 to-teal-50/90 text-emerald-950 border-emerald-200/90 hover:from-emerald-100/80 hover:to-teal-100/80',
-  CHM: 'bg-gradient-to-br from-teal-50 to-cyan-50/90 text-teal-950 border-teal-200/90 hover:from-teal-100/80 hover:to-cyan-100/80',
-  CHEM: 'bg-gradient-to-br from-teal-50 to-cyan-50/90 text-teal-950 border-teal-200/90 hover:from-teal-100/80 hover:to-cyan-100/80',
-  BIO: 'bg-gradient-to-br from-green-50 to-emerald-50/90 text-green-950 border-green-200/90 hover:from-green-100/80 hover:to-emerald-100/80',
-  BIOL: 'bg-gradient-to-br from-green-50 to-emerald-50/90 text-green-950 border-green-200/90 hover:from-green-100/80 hover:to-emerald-100/80',
-  GOV: 'bg-gradient-to-br from-slate-100 to-purple-50/60 text-slate-900 border-slate-300/80 hover:from-slate-200/70',
-  GOVE: 'bg-gradient-to-br from-slate-100 to-purple-50/60 text-slate-900 border-slate-300/80 hover:from-slate-200/70',
-  LIT: 'bg-gradient-to-br from-sky-50 to-cyan-50/90 text-sky-950 border-sky-200/90 hover:from-sky-100/80 hover:to-cyan-100/80',
-  LITE: 'bg-gradient-to-br from-sky-50 to-cyan-50/90 text-sky-950 border-sky-200/90 hover:from-sky-100/80 hover:to-cyan-100/80',
-  ACC: 'bg-gradient-to-br from-amber-50 to-orange-50/85 text-amber-950 border-amber-200/90 hover:from-amber-100/80 hover:to-orange-100/80',
-  ACCO: 'bg-gradient-to-br from-amber-50 to-orange-50/85 text-amber-950 border-amber-200/90 hover:from-amber-100/80 hover:to-orange-100/80',
-  ECO: 'bg-gradient-to-br from-rose-50 to-pink-50/85 text-rose-950 border-rose-200/90 hover:from-rose-100/80 hover:to-pink-100/80',
-  ECON: 'bg-gradient-to-br from-rose-50 to-pink-50/85 text-rose-950 border-rose-200/90 hover:from-rose-100/80 hover:to-pink-100/80',
-  DGT: 'bg-gradient-to-br from-cyan-50 to-sky-50/90 text-cyan-950 border-cyan-200/90 hover:from-cyan-100/80 hover:to-sky-100/80',
-  CIVI: 'bg-gradient-to-br from-stone-100 to-amber-50/50 text-stone-900 border-stone-200 hover:bg-stone-200/70',
-  BUSI: 'bg-gradient-to-br from-orange-50 to-amber-50/85 text-orange-950 border-orange-200/90 hover:from-orange-100/80',
+  MTH: 'bg-blue-50 text-blue-950 border-blue-200 hover:bg-blue-100/80',
+  MATH: 'bg-blue-50 text-blue-950 border-blue-200 hover:bg-blue-100/80',
+  ENG: 'bg-indigo-50 text-indigo-950 border-indigo-200 hover:bg-indigo-100/80',
+  ENGL: 'bg-indigo-50 text-indigo-950 border-indigo-200 hover:bg-indigo-100/80',
+  PHY: 'bg-emerald-50 text-emerald-950 border-emerald-200 hover:bg-emerald-100/80',
+  PHYS: 'bg-emerald-50 text-emerald-950 border-emerald-200 hover:bg-emerald-100/80',
+  CHM: 'bg-teal-50 text-teal-950 border-teal-200 hover:bg-teal-100/80',
+  CHEM: 'bg-teal-50 text-teal-950 border-teal-200 hover:bg-teal-100/80',
+  BIO: 'bg-green-50 text-green-950 border-green-200 hover:bg-green-100/80',
+  BIOL: 'bg-green-50 text-green-950 border-green-200 hover:bg-green-100/80',
+  GOV: 'bg-slate-100 text-slate-900 border-slate-300 hover:bg-slate-200/70',
+  GOVE: 'bg-slate-100 text-slate-900 border-slate-300 hover:bg-slate-200/70',
+  LIT: 'bg-sky-50 text-sky-950 border-sky-200 hover:bg-sky-100/80',
+  LITE: 'bg-sky-50 text-sky-950 border-sky-200 hover:bg-sky-100/80',
+  ACC: 'bg-amber-50 text-amber-950 border-amber-200 hover:bg-amber-100/80',
+  ACCO: 'bg-amber-50 text-amber-950 border-amber-200 hover:bg-amber-100/80',
+  ECO: 'bg-rose-50 text-rose-950 border-rose-200 hover:bg-rose-100/80',
+  ECON: 'bg-rose-50 text-rose-950 border-rose-200 hover:bg-rose-100/80',
+  DGT: 'bg-cyan-50 text-cyan-950 border-cyan-200 hover:bg-cyan-100/80',
+  CIVI: 'bg-stone-100 text-stone-900 border-stone-200 hover:bg-stone-200/70',
+  BUSI: 'bg-orange-50 text-orange-950 border-orange-200 hover:bg-orange-100/80',
 };
 
 const DARK_SUBJECT_COLOR_BY_KEY: Record<string, string> = {
-  MTH: 'bg-gradient-to-br from-violet-500/25 to-indigo-500/15 text-violet-100 border-violet-400/40 hover:from-violet-500/35',
-  MATH: 'bg-gradient-to-br from-violet-500/25 to-indigo-500/15 text-violet-100 border-violet-400/40 hover:from-violet-500/35',
-  ENG: 'bg-gradient-to-br from-indigo-500/25 to-blue-500/15 text-indigo-100 border-indigo-400/40 hover:from-indigo-500/35',
-  ENGL: 'bg-gradient-to-br from-indigo-500/25 to-blue-500/15 text-indigo-100 border-indigo-400/40 hover:from-indigo-500/35',
-  PHY: 'bg-gradient-to-br from-emerald-500/25 to-teal-500/15 text-emerald-100 border-emerald-400/40 hover:from-emerald-500/35',
-  PHYS: 'bg-gradient-to-br from-emerald-500/25 to-teal-500/15 text-emerald-100 border-emerald-400/40 hover:from-emerald-500/35',
-  CHM: 'bg-gradient-to-br from-teal-500/25 to-cyan-500/15 text-teal-100 border-teal-400/40 hover:from-teal-500/35',
-  CHEM: 'bg-gradient-to-br from-teal-500/25 to-cyan-500/15 text-teal-100 border-teal-400/40 hover:from-teal-500/35',
-  BIO: 'bg-gradient-to-br from-green-500/25 to-emerald-500/15 text-green-100 border-green-400/40 hover:from-green-500/35',
-  BIOL: 'bg-gradient-to-br from-green-500/25 to-emerald-500/15 text-green-100 border-green-400/40 hover:from-green-500/35',
-  GOV: 'bg-gradient-to-br from-purple-500/25 to-fuchsia-500/15 text-purple-100 border-purple-400/40 hover:from-purple-500/35',
-  GOVE: 'bg-gradient-to-br from-purple-500/25 to-fuchsia-500/15 text-purple-100 border-purple-400/40 hover:from-purple-500/35',
-  LIT: 'bg-gradient-to-br from-sky-500/25 to-cyan-500/15 text-sky-100 border-sky-400/40 hover:from-sky-500/35',
-  LITE: 'bg-gradient-to-br from-sky-500/25 to-cyan-500/15 text-sky-100 border-sky-400/40 hover:from-sky-500/35',
-  ACC: 'bg-gradient-to-br from-amber-500/25 to-orange-500/15 text-amber-100 border-amber-400/40 hover:from-amber-500/35',
-  ACCO: 'bg-gradient-to-br from-amber-500/25 to-orange-500/15 text-amber-100 border-amber-400/40 hover:from-amber-500/35',
-  ECO: 'bg-gradient-to-br from-rose-500/25 to-pink-500/15 text-rose-100 border-rose-400/40 hover:from-rose-500/35',
-  ECON: 'bg-gradient-to-br from-rose-500/25 to-pink-500/15 text-rose-100 border-rose-400/40 hover:from-rose-500/35',
-  DGT: 'bg-gradient-to-br from-cyan-500/25 to-sky-500/15 text-cyan-100 border-cyan-400/40 hover:from-cyan-500/35',
-  CIVI: 'bg-gradient-to-br from-fuchsia-500/25 to-purple-500/15 text-fuchsia-100 border-fuchsia-400/40 hover:from-fuchsia-500/35',
-  BUSI: 'bg-gradient-to-br from-orange-500/25 to-amber-500/15 text-orange-100 border-orange-400/40 hover:from-orange-500/35',
+  MTH: 'bg-[#1a1638] text-violet-100 border-violet-400/40 hover:bg-[#231d4a]',
+  MATH: 'bg-[#1a1638] text-violet-100 border-violet-400/40 hover:bg-[#231d4a]',
+  ENG: 'bg-[#131d3b] text-indigo-100 border-indigo-400/40 hover:bg-[#1a274e]',
+  ENGL: 'bg-[#131d3b] text-indigo-100 border-indigo-400/40 hover:bg-[#1a274e]',
+  PHY: 'bg-[#0b2a25] text-emerald-100 border-emerald-400/40 hover:bg-[#0f3831]',
+  PHYS: 'bg-[#0b2a25] text-emerald-100 border-emerald-400/40 hover:bg-[#0f3831]',
+  CHM: 'bg-[#0a272f] text-teal-100 border-teal-400/40 hover:bg-[#0e343e]',
+  CHEM: 'bg-[#0a272f] text-teal-100 border-teal-400/40 hover:bg-[#0e343e]',
+  BIO: 'bg-[#0d2a1e] text-green-100 border-green-400/40 hover:bg-[#123827]',
+  BIOL: 'bg-[#0d2a1e] text-green-100 border-green-400/40 hover:bg-[#123827]',
+  GOV: 'bg-[#211538] text-purple-100 border-purple-400/40 hover:bg-[#2c1c4b]',
+  GOVE: 'bg-[#211538] text-purple-100 border-purple-400/40 hover:bg-[#2c1c4b]',
+  LIT: 'bg-[#0b2438] text-sky-100 border-sky-400/40 hover:bg-[#0f314c]',
+  LITE: 'bg-[#0b2438] text-sky-100 border-sky-400/40 hover:bg-[#0f314c]',
+  ACC: 'bg-[#2c1e0d] text-amber-100 border-amber-400/40 hover:bg-[#3a2811]',
+  ACCO: 'bg-[#2c1e0d] text-amber-100 border-amber-400/40 hover:bg-[#3a2811]',
+  ECO: 'bg-[#2d1322] text-rose-100 border-rose-400/40 hover:bg-[#3b192d]',
+  ECON: 'bg-[#2d1322] text-rose-100 border-rose-400/40 hover:bg-[#3b192d]',
+  DGT: 'bg-[#0a2533] text-cyan-100 border-cyan-400/40 hover:bg-[#0e3144]',
+  CIVI: 'bg-[#261433] text-fuchsia-100 border-fuchsia-400/40 hover:bg-[#331a44]',
+  BUSI: 'bg-[#2d1b10] text-orange-100 border-orange-400/40 hover:bg-[#3b2415]',
 };
 
 function getSubjectStyle(subjectId: string, subjectCode?: string, isDark?: boolean): string {
@@ -133,14 +133,14 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
   const isDark = themeVariant !== 'light';
   const isPurpleDark = themeVariant === 'dark_purple';
   const darkSurface = isPurpleDark
-    ? 'bg-[#0E091C]/85 border-purple-400/25'
-    : 'bg-[#061322]/85 border-cyan-400/25';
+    ? 'bg-[#0E091C] border-purple-400/25'
+    : 'bg-[#061322] border-cyan-400/25';
   const darkHeaderRow = isPurpleDark
-    ? 'bg-[#170F2D]/95 border-purple-400/25 text-purple-200'
-    : 'bg-[#0A1D33]/95 border-cyan-400/25 text-cyan-200';
+    ? 'bg-[#170F2D] border-purple-400/25 text-purple-200'
+    : 'bg-[#0A1D33] border-cyan-400/25 text-cyan-200';
   const darkStickyCol = isPurpleDark
-    ? 'bg-[#150D29]/95 border-purple-400/25 text-purple-100'
-    : 'bg-[#091A2E]/95 border-cyan-400/25 text-cyan-100';
+    ? 'bg-[#150D29] border-purple-400/25 text-purple-100'
+    : 'bg-[#091A2E] border-cyan-400/25 text-cyan-100';
   const darkCellBorder = isPurpleDark ? 'border-purple-400/20' : 'border-cyan-400/20';
 
   if (isLoading) {
@@ -214,15 +214,15 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
           8 Periods
         </span>
       </div>
-      <div className={`overflow-x-auto rounded-xl border relative custom-scrollbar ${isDark ? darkSurface : 'border-slate-200 bg-white'}`}>
-        <table className="w-full border-collapse text-left">
+      <div className={`overflow-x-auto overscroll-x-contain rounded-xl border relative custom-scrollbar ${isDark ? darkSurface : 'border-slate-200 bg-white'}`}>
+        <table className="w-full border-separate border-spacing-0 text-left">
           <thead>
-            <tr className={`border-b text-[11px] font-semibold uppercase tracking-wider ${isDark ? darkHeaderRow : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
-              <th className={`p-2.5 sticky left-0 z-20 border-r w-16 text-center ${isDark ? darkStickyCol : 'bg-slate-100 border-slate-200'}`}>Day</th>
+            <tr className={`text-[11px] font-semibold uppercase tracking-wider ${isDark ? darkHeaderRow : 'bg-slate-50 text-slate-600'}`}>
+              <th className={`p-2.5 sticky left-0 z-20 transform-gpu border-b border-r w-16 text-center ${isDark ? darkStickyCol : 'bg-slate-100 border-slate-200'}`}>Day</th>
               {gridColumns.map((col, i) => (
                 <th
                   key={i}
-                  className={`p-2 border-r ${col.type === 'BREAK' ? 'min-w-[66px] w-16' : 'min-w-[88px] xl:min-w-[96px]'} text-center last:border-r-0 ${isDark ? darkCellBorder : 'border-slate-200'}`}
+                  className={`p-2 border-b border-r ${col.type === 'BREAK' ? 'min-w-[66px] w-16' : 'min-w-[88px] xl:min-w-[96px]'} text-center last:border-r-0 ${isDark ? darkCellBorder : 'border-slate-200'}`}
                 >
                   {col.type === 'PERIOD' ? (
                     <div>
@@ -241,16 +241,16 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
               ))}
             </tr>
           </thead>
-          <tbody className={`divide-y text-xs ${isDark ? (isPurpleDark ? 'divide-purple-400/15' : 'divide-cyan-400/15') : 'divide-slate-200/80'}`}>
+          <tbody className="text-xs">
             {DAYS.map((day, d) => (
-              <tr key={day} className={`transition-colors ${isDark ? 'hover:bg-white/[0.03]' : 'hover:bg-slate-50/40'}`}>
-                <td className={`sticky left-0 z-10 p-2.5 font-bold border-r text-center uppercase tracking-wide ${isDark ? darkStickyCol : 'text-slate-800 bg-slate-50 border-slate-200'}`}>
+              <tr key={day} className={isDark ? 'hover:bg-white/[0.03]' : 'hover:bg-slate-50/40'}>
+                <td className={`sticky left-0 z-10 transform-gpu p-2.5 font-bold border-r text-center uppercase tracking-wide ${d < DAYS.length - 1 ? 'border-b' : ''} ${isDark ? darkStickyCol : 'text-slate-800 bg-slate-50 border-slate-200'}`}>
                   {day.substring(0, 3)}
                 </td>
                 {gridColumns.map((col, i) => {
                   if (col.type === 'BREAK') {
                     return (
-                      <td key={i} className={`border-r text-center p-2 ${isDark ? `bg-amber-500/5 ${darkCellBorder}` : 'bg-amber-50/30 border-slate-200/70'}`}>
+                      <td key={i} className={`border-r text-center p-2 ${d < DAYS.length - 1 ? 'border-b' : ''} ${isDark ? `bg-[#141720] ${darkCellBorder}` : 'bg-amber-50/40 border-slate-200/70'}`}>
                         <div className={`h-16 flex items-center justify-center text-[10px] font-bold tracking-widest uppercase ${isDark ? 'text-amber-300/60' : 'text-amber-700/50'}`}>
                           {col.label.split(' ')[0]}
                         </div>
@@ -308,18 +308,18 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                         : isJambCell
                           ? isDark
                             ? isJambSharedCell
-                              ? 'bg-gradient-to-br from-violet-500/30 to-fuchsia-500/20 text-violet-100 border-violet-400/60'
-                              : 'bg-gradient-to-br from-indigo-500/30 to-sky-500/20 text-indigo-100 border-indigo-400/60'
+                              ? 'bg-[#26163a] text-violet-100 border-violet-400/60'
+                              : 'bg-[#12203b] text-indigo-100 border-indigo-400/60'
                             : isJambSharedCell
-                              ? 'bg-gradient-to-br from-violet-50 to-fuchsia-50 text-violet-950 border-violet-300'
-                              : 'bg-gradient-to-br from-indigo-50 to-sky-50 text-indigo-950 border-indigo-300'
+                              ? 'bg-violet-50 text-violet-950 border-violet-300'
+                              : 'bg-indigo-50 text-indigo-950 border-indigo-300'
                           : (cell ? getSubjectStyle(cell.subjectId, subObj?.code, isDark) : '');
 
                   return (
                     <td
                       key={i}
                       onClick={() => onCellClick && onCellClick(d, col.index!)}
-                      className={`p-1.5 border-r min-h-20 h-20 text-center relative transition-colors last:border-r-0 ${isDark ? darkCellBorder : 'border-slate-200/70'} ${
+                      className={`p-1.5 border-r ${d < DAYS.length - 1 ? 'border-b' : ''} min-h-20 h-20 text-center relative last:border-r-0 ${isDark ? darkCellBorder : 'border-slate-200/70'} ${
                         onCellClick ? (isDark ? 'cursor-pointer hover:bg-white/5' : 'cursor-pointer hover:bg-blue-50/50') : ''
                       }`}
                     >
@@ -332,10 +332,10 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                                 ? `${subName}${isJambSharedCell ? ` (Shared: ${cell.sharedClassNames?.join(' + ') || displayClass})` : ''}${isViewOnlyCell ? ' — Viewing only' : ''}${cell.jambTimeLabel ? ` • ${cell.jambTimeLabel}` : ''}`
                                 : undefined
                           }
-                          className={`min-h-full h-full w-full rounded-lg p-2 border flex flex-col justify-between transition-colors relative ${
+                          className={`min-h-full h-full w-full rounded-lg p-2 border flex flex-col justify-between relative ${
                             cell.subjectId === 'FREE'
                               ? isDark
-                                ? 'bg-white/5 border-white/10 text-slate-400'
+                                ? 'bg-[#121a2d] border-white/10 text-slate-400'
                                 : 'bg-slate-50 border-slate-200/70 text-slate-400'
                               : styleClass
                           }`}
@@ -430,7 +430,7 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                         </div>
                       ) : (
                         <div
-                          className={`h-full w-full rounded-lg border border-dashed flex items-center justify-center transition-colors ${
+                          className={`h-full w-full rounded-lg border border-dashed flex items-center justify-center ${
                             isDark
                               ? 'border-white/15 hover:border-purple-400/50 text-slate-500'
                               : 'border-slate-200 hover:border-blue-300 text-slate-300'

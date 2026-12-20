@@ -203,9 +203,11 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
   };
 
   return (
-    <div className="min-h-screen bg-[#f4f6fb] dark:bg-[#050814] bg-studio-grid text-slate-900 dark:text-slate-100 font-sans p-3 sm:p-4 md:p-8 transition-colors duration-200">
+    <div className="relative min-h-screen text-slate-900 dark:text-slate-100 font-sans p-3 sm:p-4 md:p-8 transition-colors duration-200">
+      <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-0 bg-[#f4f6fb] dark:bg-[#050814] bg-studio-grid transform-gpu" />
+      <div className="relative z-10">
       {/* Top Navigation */}
-      <div className="max-w-7xl mx-auto mb-5 sm:mb-6 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 bg-white/95 dark:bg-slate-900/95 p-4 sm:p-6 rounded-2xl shadow-sm border border-slate-200/90 dark:border-slate-800">
+      <div className="max-w-7xl mx-auto mb-5 sm:mb-6 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl shadow-sm border border-slate-200/90 dark:border-slate-800">
         <div className="flex items-center gap-3 sm:gap-4 min-w-0">
           <button
             onClick={onBackToLogin}
@@ -340,13 +342,13 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
             <p className="text-xs text-slate-500 dark:text-slate-400">A timetable has not yet been published for this class.</p>
           </div>
         ) : (
-          <div ref={timetableTableRef} className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs custom-scrollbar">
-            <table className="w-full border-collapse text-left">
+          <div ref={timetableTableRef} className="overflow-x-auto overscroll-x-contain rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs custom-scrollbar">
+            <table className="w-full border-separate border-spacing-0 text-left">
               <thead>
-                <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
-                  <th className="p-2 sm:p-3.5 sticky left-0 z-20 bg-slate-200 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700 w-16 sm:w-24 text-center">Day</th>
+                <tr className="bg-slate-100 dark:bg-slate-800 text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
+                  <th className="p-2 sm:p-3.5 sticky left-0 z-20 transform-gpu bg-slate-200 dark:bg-slate-800 border-b border-r border-slate-200 dark:border-slate-700 w-16 sm:w-24 text-center">Day</th>
                   {gridColumns.map((col, i) => (
-                    <th key={i} className="p-2 sm:p-3.5 border-r border-slate-200 dark:border-slate-700 min-w-[96px] sm:min-w-[130px] text-center last:border-r-0">
+                    <th key={i} className="p-2 sm:p-3.5 border-b border-r border-slate-200 dark:border-slate-700 min-w-[96px] sm:min-w-[130px] text-center last:border-r-0">
                       {col.type === 'PERIOD' ? (
                         <div>
                           <div className="text-xs font-black text-slate-800 dark:text-slate-100">{col.label}</div>
@@ -363,16 +365,16 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
                   ))}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+              <tbody className="text-xs">
                 {DAYS.map((day, d) => (
                   <tr key={day} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
-                    <td className="sticky left-0 z-10 p-2 sm:p-3.5 font-black text-slate-700 dark:text-slate-200 bg-slate-100/90 dark:bg-slate-800/95 border-r border-slate-200 dark:border-slate-700 text-center uppercase tracking-wider">
+                    <td className={`sticky left-0 z-10 transform-gpu p-2 sm:p-3.5 font-black text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700 text-center uppercase tracking-wider ${d < DAYS.length - 1 ? 'border-b' : ''}`}>
                       {day.substring(0, 3)}
                     </td>
                     {gridColumns.map((col, i) => {
                       if (col.type === 'BREAK') {
                         return (
-                          <td key={i} className="bg-slate-50/60 dark:bg-amber-500/5 border-r border-slate-100 dark:border-slate-800 text-center p-2">
+                          <td key={i} className={`bg-slate-50 dark:bg-[#111827] border-r border-slate-100 dark:border-slate-800 text-center p-2 ${d < DAYS.length - 1 ? 'border-b' : ''}`}>
                             <div className="h-16 flex items-center justify-center opacity-50 text-amber-600 dark:text-amber-400 text-[10px] font-black uppercase tracking-widest">
                               {col.label}
                             </div>
@@ -385,7 +387,7 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
                       const styleClass = cell && SUBJECT_COLORS[cell.subjectId] ? SUBJECT_COLORS[cell.subjectId] : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700';
 
                       return (
-                        <td key={i} className="p-2 border-r border-slate-100 dark:border-slate-800 h-20 text-center relative last:border-r-0">
+                        <td key={i} className={`p-2 border-r border-slate-100 dark:border-slate-800 h-20 text-center relative last:border-r-0 ${d < DAYS.length - 1 ? 'border-b' : ''}`}>
                           {cell ? (
                             <div className={`min-h-20 h-full w-full rounded-lg p-2 border flex flex-col justify-between gap-1 ${
                               cell.subjectId === 'FREE' ? 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500' : styleClass
@@ -425,6 +427,7 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
       </div>
 
       {/* QR CODE MODAL */}
+      </div>
       {showQRModal && (
         <div className="fixed inset-0 z-[100] bg-slate-950/60 dark:bg-slate-950/80 flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 sm:p-8 max-w-sm w-full text-center shadow-lg relative border border-slate-200 dark:border-slate-800 max-h-[90dvh] overflow-y-auto">
