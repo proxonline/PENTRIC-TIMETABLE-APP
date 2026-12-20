@@ -54,7 +54,7 @@ function triggerBlobDownload(blob: Blob, filename: string) {
   document.body.removeChild(a);
   setTimeout(() => {
     try { URL.revokeObjectURL(url); } catch {}
-  }, 1500);
+  }, 10000);
 }
 
 function escapeCsvField(val: string): string {
@@ -189,7 +189,6 @@ export function generatePDF(
           const roomStr = getRoomName(cellData.roomId, rooms);
           let text = `${sub}${roomStr}`;
           if (tName) text += `\n${tName}`;
-          if (cellData.isManual) text += ' (Manual)';
           row.push(text);
         } else {
           row.push('-');
@@ -297,7 +296,6 @@ export function generateMasterPDFBooklet(
             const roomStr = getRoomName(cellData.roomId, rooms);
             let text = `${sub}${roomStr}`;
             if (tName) text += `\n${tName}`;
-            if (cellData.isManual) text += ' (Locked)';
             row.push(text);
           } else {
             row.push('-');
@@ -419,7 +417,6 @@ export function generateMasterTeacherPDFBooklet(
               const roomStr = getRoomName(cell.roomId, rooms);
               let text = `${sub}${roomStr}`;
               if (clsName) text += `\nClass: ${clsName}`;
-              if (cell.isManual) text += ' (Locked)';
               matches.push(text);
             }
           }

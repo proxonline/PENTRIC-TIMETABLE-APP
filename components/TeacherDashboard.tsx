@@ -52,6 +52,7 @@ import { VersionHistoryModal } from './VersionHistoryModal';
 import { ThemeToggle } from './ThemeToggle';
 import { getSavedColorMode, setGlobalColorMode } from '../services/themeMode';
 import { generatePDF, generateExcelWorkbook, generateEntityCSV } from '../services/export_utils';
+import { exportTimetableElementAsPng } from '../services/imageExport';
 import html2canvas from 'html2canvas';
 import {
   Check,
@@ -700,16 +701,15 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
     }
     setIsExportingPng(true);
     try {
-      const canvas = await html2canvas(ref.current, { scale: 2 });
-      const dataUrl = canvas.toDataURL('image/png');
-      const link = document.createElement('a');
       const safePrefix = filenamePrefix.replace(/[^a-zA-Z0-9_-]/g, '_');
-      link.download = `${safePrefix}_${Date.now()}.png`;
-      link.href = dataUrl;
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      await exportTimetableElementAsPng({
+        element: ref.current,
+        filename: `${safePrefix}_${Date.now()}.png`,
+        html2canvasFn: html2canvas,
+        title: filenamePrefix.replace(/_/g, ' '),
+        subtitle: `${currentSchool.name || 'School'} • ${settings.currentTerm || ''}`.trim(),
+        isDark: theme.isDark,
+      });
       showToast('Timetable saved as PNG.', 'SUCCESS');
     } catch {
       showToast('Failed to export timetable image.', 'ALERT');

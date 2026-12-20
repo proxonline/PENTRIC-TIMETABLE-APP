@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeUniqueSheetName, generateEntityCSV, generateAllTeachersCSV, generateMasterTeacherPDFBooklet } from './export_utils';
+import { sanitizeCssTextForHtml2Canvas } from './imageExport';
 import { Class, Subject, Teacher, TimetableGrid } from '../types';
 
 function readProjectFile(relPath: string): string {
@@ -259,4 +260,33 @@ test('Quota & Setup Safety: Firestore quota errors never trigger false First-Run
   assert.match(serverSrc, /wroteAdminSubcollection/);
   assert.match(serverSrc, /!txUpdated && !isFirestoreKeyWriteActive\(k\) && storeHydrationState === 'hydrated'/);
 });
+
+test('Export Quality & Cross-Device PNG: no Manual/Locked labels in downloads and oklch/color-mix CSS is sanitized', () => {
+  const exportSrc = readProjectFile('services/export_utils.ts');
+  const adminSrc = readProjectFile('components/AdminDashboard.tsx');
+  const teacherSrc = readProjectFile('components/TeacherDashboard.tsx');
+  const publicSrc = readProjectFile('components/PublicTimetable.tsx');
+  const gridSrc = readProjectFile('components/TimetableGrid.tsx');
+
+  // PDF/booklet exports must never print (Manual) or (Locked) under subjects
+  assert.equal(/\(Manual\)/.test(exportSrc), false);
+  assert.equal(/\(Locked\)/.test(exportSrc), false);
+
+  // Manual lock corner icon is marked hidden for PNG export snapshots
+  assert.match(gridSrc, /data-export-hide="true"/);
+
+  // All PNG export call sites use the cross-device imageExport helper
+  assert.match(adminSrc, /exportTimetableElementAsPng/);
+  assert.match(teacherSrc, /exportTimetableElementAsPng/);
+  assert.match(publicSrc, /exportTimetableElementAsPng/);
+  assert.match(publicSrc, /exportNotice/);
+
+  // Nested Tailwind v4 color functions and backdrop-filter are stripped cleanly
+  const sampleCss =
+    ':root { --c1: oklch(0.6 0.2 250 / 0.5); --c2: color-mix(in oklab, oklch(0.5 0.1 120) 40%, transparent); } .card { backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); color: oklch(0.2 0.05 260); }';
+  const sanitized = sanitizeCssTextForHtml2Canvas(sampleCss, 'rgb(15, 23, 42)');
+  assert.equal(/(?:oklch|oklab|color-mix)\s*\(/i.test(sanitized), false);
+  assert.equal(/backdrop-filter/i.test(sanitized), false);
+});
+
 

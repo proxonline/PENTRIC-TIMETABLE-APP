@@ -341,7 +341,11 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                           }`}
                         >
                           {cell.isManual && !isWorship && !hasClash && (
-                            <div className={`absolute top-1 right-1 ${isDark ? 'text-amber-300' : 'text-amber-600'}`} title="Manual Lock">
+                            <div
+                              data-export-hide="true"
+                              className={`absolute top-1 right-1 ${isDark ? 'text-amber-300' : 'text-amber-600'}`}
+                              title="Manual Lock"
+                            >
                               <Lock className="w-3 h-3" />
                             </div>
                           )}

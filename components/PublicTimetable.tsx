@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { storage } from '../services/storage';
 import { buildBellSchedule } from '../services/bellSchedule';
 import { generatePDF, generateEntityCSV } from '../services/export_utils';
+import { exportTimetableElementAsPng } from '../services/imageExport';
 import { AppSettings, Class, Room, Subject, Teacher, TimetableGrid as TGridType } from '../types';
 import { ALL_SUBJECTS, DAYS } from '../constants';
 import { Calendar, School, ArrowLeft, Search, Clock, Sparkles, UserCheck, ShieldCheck, QrCode, X, Download, FileText, ClipboardList, Image as ImageIcon, ChevronDown } from 'lucide-react';
@@ -38,6 +39,7 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
   const [showQRModal, setShowQRModal] = useState(false);
   const [showDownloadMenu, setShowDownloadMenu] = useState(false);
   const [isExportingPng, setIsExportingPng] = useState(false);
+  const [exportNotice, setExportNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const timetableTableRef = useRef<HTMLDivElement>(null);
   const downloadMenuRef = useRef<HTMLDivElement>(null);
@@ -179,19 +181,22 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
     if (!timetableTableRef.current || !selectedClassId) return;
     setShowDownloadMenu(false);
     setIsExportingPng(true);
+    setExportNotice(null);
     try {
-      const canvas = await html2canvas(timetableTableRef.current, { scale: 2 });
-      const dataUrl = canvas.toDataURL('image/png');
-      const link = document.createElement('a');
-      const classLabel = (selectedClass?.name || selectedClassId).replace(/[^a-zA-Z0-9_-]/g, '_');
-      link.download = `Timetable_${classLabel}_${Date.now()}.png`;
-      link.href = dataUrl;
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      const displayClassName = selectedClass?.name || selectedClassId;
+      const classLabel = displayClassName.replace(/[^a-zA-Z0-9_-]/g, '_');
+      await exportTimetableElementAsPng({
+        element: timetableTableRef.current,
+        filename: `Timetable_${classLabel}_${Date.now()}.png`,
+        html2canvasFn: html2canvas,
+        title: `${displayClassName} Timetable`,
+        subtitle: `${displaySchoolName} • ${settings.currentTerm || ''}`.trim(),
+      });
+      setExportNotice({ type: 'success', message: 'Timetable image saved.' });
+      setTimeout(() => setExportNotice(null), 3500);
     } catch {
-      // Silently ignore snapshot errors
+      setExportNotice({ type: 'error', message: 'Could not save image on this device. Try PDF instead.' });
+      setTimeout(() => setExportNotice(null), 5000);
     } finally {
       setIsExportingPng(false);
     }
@@ -439,6 +444,19 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
             </div>
             <p className="text-[11px] text-slate-400 font-mono break-all">{window.location.href}</p>
           </div>
+        </div>
+      )}
+
+      {exportNotice && (
+        <div
+          className={`fixed bottom-4 left-1/2 -translate-x-1/2 z-[120] px-4 py-2.5 rounded-xl text-xs font-semibold shadow-lg border ${
+            exportNotice.type === 'success'
+              ? 'bg-emerald-600 text-white border-emerald-500'
+              : 'bg-rose-600 text-white border-rose-500'
+          }`}
+          role="status"
+        >
+          {exportNotice.message}
         </div>
       )}
     </div>

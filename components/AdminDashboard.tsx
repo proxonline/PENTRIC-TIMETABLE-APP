@@ -25,6 +25,7 @@ import { ConflictAnalyticsView } from './ConflictAnalyticsView';
 import { ThemeToggle } from './ThemeToggle';
 import { useThemeMode } from '../services/themeMode';
 import { generatePDF, generateExcelWorkbook, generateMasterPDFBooklet, generateMasterTeacherPDFBooklet, generateAllClassesCSV, generateAllTeachersCSV, generateEntityCSV } from '../services/export_utils';
+import { exportTimetableElementAsPng } from '../services/imageExport';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, PieChart, Pie, Legend } from 'recharts';
 import * as XLSX from 'xlsx';
 import html2canvas from 'html2canvas';
@@ -1044,23 +1045,23 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   };
 
   const handleSaveAsPNG = async () => {
-      if (timetableRef.current) {
-          try {
-              const canvas = await html2canvas(timetableRef.current, { scale: 2 });
-              const link = document.createElement('a');
-              const clsName = (classes.find(c => c.id === selectedClassId)?.name || selectedClassId).replace(/[^a-zA-Z0-9_-]/g, '_');
-              link.download = `Timetable_${clsName}_${activeScheduleTab}_${Date.now()}.png`;
-              link.href = canvas.toDataURL('image/png');
-              link.style.display = 'none';
-              document.body.appendChild(link);
-              link.click();
-              document.body.removeChild(link);
-              showToast('Schedule Saved as PNG', 'SUCCESS');
-          } catch (err) {
-              showToast('Failed to export PNG', 'ALERT');
-          }
-      } else {
+      if (!timetableRef.current) {
           showToast('Timetable view not ready', 'INFO');
+          return;
+      }
+      try {
+          const clsLabel = classes.find(c => c.id === selectedClassId)?.name || selectedClassId;
+          const clsName = clsLabel.replace(/[^a-zA-Z0-9_-]/g, '_');
+          await exportTimetableElementAsPng({
+              element: timetableRef.current,
+              filename: `Timetable_${clsName}_${activeScheduleTab}_${Date.now()}.png`,
+              html2canvasFn: html2canvas,
+              title: `${clsLabel} Timetable`,
+              subtitle: `${settings.schoolName || 'School'} • ${settings.currentSession || ''} ${settings.currentTerm || ''}`.trim(),
+          });
+          showToast('Schedule Saved as PNG', 'SUCCESS');
+      } catch {
+          showToast('Failed to export PNG', 'ALERT');
       }
   };
 
@@ -1071,15 +1072,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       }
       setIsExportingTeacherPng(true);
       try {
-          const canvas = await html2canvas(teacherModalGridRef.current, { scale: 2 });
-          const link = document.createElement('a');
           const safeName = (teacherName || 'Teacher').replace(/[^a-zA-Z0-9_-]/g, '_');
-          link.download = `Teacher_Timetable_${safeName}_${Date.now()}.png`;
-          link.href = canvas.toDataURL('image/png');
-          link.style.display = 'none';
-          document.body.appendChild(link);
-          link.click();
-          document.body.removeChild(link);
+          await exportTimetableElementAsPng({
+              element: teacherModalGridRef.current,
+              filename: `Teacher_Timetable_${safeName}_${Date.now()}.png`,
+              html2canvasFn: html2canvas,
+              title: `${teacherName || 'Teacher'} — Personal Timetable`,
+              subtitle: `${settings.schoolName || 'School'} • ${settings.currentTerm || ''}`.trim(),
+          });
           showToast('Teacher schedule saved as PNG', 'SUCCESS');
       } catch {
           showToast('Failed to export teacher schedule PNG', 'ALERT');
