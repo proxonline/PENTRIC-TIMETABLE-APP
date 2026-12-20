@@ -27,8 +27,10 @@ import { buildBellSchedule } from '../services/bellSchedule';
 import {
   checkJambSubjectDeletion,
   formatJambPeriodTimeLabel,
+  getOrphanedJambTeacherIds,
   validateJambAssignment,
 } from '../services/jamb';
+import { isPlaceholderOrSystemTeacherId } from '../services/clashDetection';
 
 interface JambManagementViewProps {
   config: JambConfig;
@@ -45,6 +47,8 @@ interface JambManagementViewProps {
   onDeleteSubject: (id: string, cascadeAssignments: boolean) => Promise<void> | void;
   onSaveAssignment: (assignment: JambAssignment) => Promise<void> | void;
   onDeleteAssignment: (id: string) => Promise<void> | void;
+  onCleanupOrphanedTeachers?: () => Promise<{ removedCount: number } | void> | void;
+  onOpenMasterSchedule?: (classId?: string) => void;
   showToast: (message: string, type?: 'SUCCESS' | 'ALERT' | 'INFO') => void;
   canEdit?: boolean;
 }
@@ -69,6 +73,8 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
   onDeleteSubject,
   onSaveAssignment,
   onDeleteAssignment,
+  onCleanupOrphanedTeachers,
+  onOpenMasterSchedule,
   showToast,
   canEdit = true,
 }) => {
@@ -85,6 +91,7 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
     periods: [...config.periods],
   }));
   const [isSavingConfig, setIsSavingConfig] = useState(false);
+  const [isCleaningOrphans, setIsCleaningOrphans] = useState(false);
   const [showAdvancedTiming, setShowAdvancedTiming] = useState(() =>
     Boolean(config.startTime || config.periodDuration)
   );
@@ -146,6 +153,36 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
   const teacherMap = useMemo(() => new Map(teachers.map((t) => [t.id, t])), [teachers]);
   const subjectMap = useMemo(() => new Map(jambSubjects.map((s) => [s.id, s])), [jambSubjects]);
   const roomMap = useMemo(() => new Map(rooms.map((r) => [r.id, r])), [rooms]);
+
+  const orphanedJambTeacherIds = useMemo(
+    () => getOrphanedJambTeacherIds(jambSubjects, assignments, teachers),
+    [jambSubjects, assignments, teachers]
+  );
+
+  const subMissingTeacherIds = useMemo(
+    () => subTeacherIds.filter((tid) => !isPlaceholderOrSystemTeacherId(tid) && !teacherMap.has(tid)),
+    [subTeacherIds, teacherMap]
+  );
+
+  const asgMissingTeacherIds = useMemo(
+    () => asgTeacherIds.filter((tid) => !isPlaceholderOrSystemTeacherId(tid) && !teacherMap.has(tid)),
+    [asgTeacherIds, teacherMap]
+  );
+
+  const formatTeacherLabels = (ids: string[]): string[] => {
+    const knownNames: string[] = [];
+    let removedCount = 0;
+    for (const tid of ids || []) {
+      if (isPlaceholderOrSystemTeacherId(tid)) continue;
+      const teacher = teacherMap.get(tid);
+      if (teacher) knownNames.push(teacher.name);
+      else removedCount += 1;
+    }
+    if (removedCount > 0) {
+      knownNames.push(`${removedCount} removed teacher${removedCount === 1 ? '' : 's'}`);
+    }
+    return knownNames;
+  };
 
   React.useEffect(() => {
     setSettingsDraft({
@@ -311,13 +348,16 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
     const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
     const id = existing?.id || `jamb_${slug || 'sub'}_${Date.now().toString(36)}`;
     const parsedPeriods = Number(subPeriodsPerWeek);
+    const cleanTeacherIds = subTeacherIds.filter(
+      (tid) => !isPlaceholderOrSystemTeacherId(tid) && teacherMap.has(tid)
+    );
     const payload: JambSubject = {
       id,
       name: cleanName,
       code: subCode.trim().toUpperCase() || cleanName.slice(0, 4).toUpperCase(),
       isShared: subIsShared,
       participatingClassIds: [...subClassIds],
-      assignedTeacherIds: [...subTeacherIds],
+      assignedTeacherIds: cleanTeacherIds,
       ...(Number.isFinite(parsedPeriods) && parsedPeriods > 0
         ? { defaultPeriodsPerWeek: Math.round(parsedPeriods) }
         : {}),
@@ -325,12 +365,16 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
       createdAt: existing?.createdAt || Date.now(),
       updatedAt: Date.now(),
     };
-    await onSaveSubject(payload);
-    setShowSubjectModal(false);
-    showToast(
-      existing ? `Updated "${payload.name}".` : `Added "${payload.name}". You can now place it on the timetable.`,
-      'SUCCESS'
-    );
+    try {
+      await onSaveSubject(payload);
+      setShowSubjectModal(false);
+      showToast(
+        existing ? `Updated "${payload.name}".` : `Added "${payload.name}". You can now place it on the timetable.`,
+        'SUCCESS'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Could not save JAMB subject.', 'ALERT');
+    }
   };
 
   const openCreateAssignment = (presetDay?: number, presetPeriod?: number, presetSubjectId?: string) => {
@@ -406,12 +450,15 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
       ? assignments.find((a) => a.id === editingAssignmentId)
       : undefined;
     const durationNum = Number(asgDuration);
+    const cleanTeacherIds = asgTeacherIds.filter(
+      (tid) => !isPlaceholderOrSystemTeacherId(tid) && teacherMap.has(tid)
+    );
     const payload: JambAssignment = {
       id: existing?.id || `jamb_asg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       jambSubjectId: asgSubjectId,
       isShared: asgIsShared && asgClassIds.length > 1,
       classIds: [...asgClassIds],
-      teacherIds: [...asgTeacherIds],
+      teacherIds: cleanTeacherIds,
       day: asgDay,
       period: asgPeriod,
       ...(Number.isFinite(durationNum) && durationNum >= 15
@@ -424,13 +471,17 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
       createdAt: existing?.createdAt || Date.now(),
       updatedAt: Date.now(),
     };
-    await onSaveAssignment(payload);
-    setShowAssignmentModal(false);
-    setActiveTab('SCHEDULE');
-    showToast(
-      existing ? 'Lesson updated for all linked classes.' : 'Lesson added to the timetable.',
-      'SUCCESS'
-    );
+    try {
+      await onSaveAssignment(payload);
+      setShowAssignmentModal(false);
+      setActiveTab('SCHEDULE');
+      showToast(
+        existing ? 'Lesson updated for all linked classes.' : 'Lesson added to the timetable.',
+        'SUCCESS'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Could not save JAMB lesson.', 'ALERT');
+    }
   };
 
   const toggleIdInList = (list: string[], id: string, setter: (next: string[]) => void) => {
@@ -455,7 +506,7 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
       endTimeLabel: asgEndTime.trim() || undefined,
     });
     const classNames = asgClassIds.map((id) => classMap.get(id)?.name || id);
-    const teacherNames = asgTeacherIds.map((id) => teacherMap.get(id)?.name || id);
+    const teacherNames = formatTeacherLabels(asgTeacherIds);
     const classLabel =
       classNames.length === 0
         ? 'no class picked yet'
@@ -547,6 +598,46 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
               Show Now
             </button>
           )}
+        </div>
+      )}
+
+      {/* Orphaned / Removed Teacher Reference Banner */}
+      {canEdit && orphanedJambTeacherIds.length > 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-sm text-amber-900 dark:text-amber-200">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle size={17} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <span>
+              <strong>
+                {orphanedJambTeacherIds.length} removed teacher reference{orphanedJambTeacherIds.length === 1 ? ' is' : 's are'}
+              </strong>{' '}
+              still attached to saved JAMB subjects or lessons. Clean them up so old teacher accounts never linger on schedules.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={isCleaningOrphans || !onCleanupOrphanedTeachers}
+            onClick={async () => {
+              if (!onCleanupOrphanedTeachers) return;
+              setIsCleaningOrphans(true);
+              try {
+                const res = await onCleanupOrphanedTeachers();
+                const count = res && typeof res.removedCount === 'number' ? res.removedCount : orphanedJambTeacherIds.length;
+                showToast(
+                  count > 0
+                    ? `Removed ${count} missing teacher reference${count === 1 ? '' : 's'}.`
+                    : 'No missing teacher references remained.',
+                  'SUCCESS'
+                );
+              } catch (err: any) {
+                showToast(err?.message || 'Could not remove missing teacher references.', 'ALERT');
+              } finally {
+                setIsCleaningOrphans(false);
+              }
+            }}
+            className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {isCleaningOrphans ? 'Cleaning...' : 'Remove Missing Teachers'}
+          </button>
         </div>
       )}
 
@@ -863,7 +954,7 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
               {jambSubjects.map((sub) => {
                 const linkedCount = assignments.filter((a) => a.jambSubjectId === sub.id).length;
                 const classLabels = sub.participatingClassIds.map((cid) => classMap.get(cid)?.name || cid);
-                const teacherLabels = sub.assignedTeacherIds.map((tid) => teacherMap.get(tid)?.name || tid);
+                const teacherLabels = formatTeacherLabels(sub.assignedTeacherIds);
                 return (
                   <div
                     key={sub.id}
@@ -1151,9 +1242,7 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
                                   const classNames = asg.classIds
                                     .map((cid) => classMap.get(cid)?.name || cid)
                                     .join(isCombined ? ' + ' : ', ');
-                                  const teacherNames = asg.teacherIds
-                                    .map((tid) => teacherMap.get(tid)?.name || tid)
-                                    .join(', ');
+                                  const teacherNames = formatTeacherLabels(asg.teacherIds).join(', ');
                                   return (
                                     <div
                                       key={asg.id}
@@ -1242,9 +1331,7 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
                         const classNames = asg.classIds
                           .map((cid) => classMap.get(cid)?.name || cid)
                           .join(isCombined ? ' + ' : ', ');
-                        const teacherNames = asg.teacherIds
-                          .map((tid) => teacherMap.get(tid)?.name || tid)
-                          .join(', ');
+                        const teacherNames = formatTeacherLabels(asg.teacherIds).join(', ');
                         const timeLabel = formatJambPeriodTimeLabel(asg.period, config, settings, asg);
                         const roomName = asg.roomId ? roomMap.get(asg.roomId)?.name || asg.roomId : '';
                         return (
@@ -1416,10 +1503,28 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
                   <div className="text-sm font-medium text-slate-800 dark:text-slate-200">
                     Who teaches it?{' '}
                     <span className="text-xs font-normal text-slate-500 dark:text-slate-400 tabular-nums">
-                      ({subTeacherIds.length} picked)
+                      ({subTeacherIds.length - subMissingTeacherIds.length} picked)
                     </span>
                   </div>
                 </div>
+                {subMissingTeacherIds.length > 0 && (
+                  <div className="mb-2 flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-200">
+                    <span>
+                      {subMissingTeacherIds.length} removed teacher reference{subMissingTeacherIds.length === 1 ? ' is' : 's are'} still linked to this subject.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSubTeacherIds((prev) =>
+                          prev.filter((tid) => !isPlaceholderOrSystemTeacherId(tid) && teacherMap.has(tid))
+                        )
+                      }
+                      className="font-semibold underline hover:text-amber-700 dark:hover:text-amber-100 whitespace-nowrap cursor-pointer"
+                    >
+                      Remove missing
+                    </button>
+                  </div>
+                )}
                 {activeTeachers.length > 8 && (
                   <div className="relative mb-2">
                     <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -1714,9 +1819,27 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
                 <div className="text-sm font-medium text-slate-800 dark:text-slate-200 mb-2">
                   Who teaches this lesson?{' '}
                   <span className="text-xs font-normal text-slate-500 dark:text-slate-400 tabular-nums">
-                    ({asgTeacherIds.length} picked)
+                    ({asgTeacherIds.length - asgMissingTeacherIds.length} picked)
                   </span>
                 </div>
+                {asgMissingTeacherIds.length > 0 && (
+                  <div className="mb-2 flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-200">
+                    <span>
+                      {asgMissingTeacherIds.length} removed teacher reference{asgMissingTeacherIds.length === 1 ? ' is' : 's are'} still linked to this lesson.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAsgTeacherIds((prev) =>
+                          prev.filter((tid) => !isPlaceholderOrSystemTeacherId(tid) && teacherMap.has(tid))
+                        )
+                      }
+                      className="font-semibold underline hover:text-amber-700 dark:hover:text-amber-100 whitespace-nowrap cursor-pointer"
+                    >
+                      Remove missing
+                    </button>
+                  </div>
+                )}
                 {activeTeachers.length > 8 && (
                   <div className="relative mb-2">
                     <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -1729,23 +1852,29 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
                   </div>
                 )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
-                  {filteredAsgTeachers.map((t) => {
-                    const selected = asgTeacherIds.includes(t.id);
-                    return (
-                      <button
-                        key={t.id}
-                        type="button"
-                        onClick={() => toggleIdInList(asgTeacherIds, t.id, setAsgTeacherIds)}
-                        className={`px-3 py-2 rounded-lg text-xs font-medium border text-left truncate transition cursor-pointer ${
-                          selected
-                            ? 'bg-emerald-600 border-emerald-600 text-white'
-                            : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        {t.name}
-                      </button>
-                    );
-                  })}
+                  {filteredAsgTeachers.length === 0 ? (
+                    <span className="text-xs text-slate-500 dark:text-slate-400 col-span-full py-2">
+                      {activeTeachers.length === 0 ? 'No teachers added yet.' : 'No matching teacher.'}
+                    </span>
+                  ) : (
+                    filteredAsgTeachers.map((t) => {
+                      const selected = asgTeacherIds.includes(t.id);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => toggleIdInList(asgTeacherIds, t.id, setAsgTeacherIds)}
+                          className={`px-3 py-2 rounded-lg text-xs font-medium border text-left truncate transition cursor-pointer ${
+                            selected
+                              ? 'bg-emerald-600 border-emerald-600 text-white'
+                              : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {t.name}
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
               </div>
 
@@ -1857,7 +1986,21 @@ export const JambManagementView: React.FC<JambManagementViewProps> = ({
                     )}
                   </div>
                   {candidateValidation.errors.map((err, i) => (
-                    <div key={i} className="pl-5">• {err.message}</div>
+                    <div key={i} className="pl-5 flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span>• {err.message}</span>
+                      {err.kind === 'CLASS_REGULAR_CLASH' && onOpenMasterSchedule && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowAssignmentModal(false);
+                            onOpenMasterSchedule(err.classId);
+                          }}
+                          className="font-semibold underline hover:text-rose-700 dark:hover:text-rose-100 cursor-pointer"
+                        >
+                          Open Master Schedule
+                        </button>
+                      )}
+                    </div>
                   ))}
                   {candidateValidation.warnings.map((w, i) => (
                     <div key={`w-${i}`} className="pl-5 text-amber-800 dark:text-amber-300">

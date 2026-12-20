@@ -2206,6 +2206,44 @@ export const storage = {
       throw new Error('Server could not delete this JAMB lesson. Please try again.');
     }
   },
+  cleanupOrphanedTeachers: async (): Promise<{
+    success: boolean;
+    removedCount: number;
+    removedFromTimetable: number;
+    removedFromDraft: number;
+    removedFromJambSubjects: number;
+    removedFromJambAssignments: number;
+    removedTeacherIds: string[];
+  }> => {
+    const token = memGet(KEYS.AUTH_TOKEN);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await fetch('/api/jamb/cleanup-orphaned-teachers', {
+      method: 'POST',
+      headers
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || 'Could not remove missing teacher references.');
+    }
+    await cloud.fetchLatestFromApi(true);
+    cloud.notify();
+    const removedCount =
+      Number(data.removedFromTimetable || 0) +
+      Number(data.removedFromDraft || 0) +
+      Number(data.removedFromJambSubjects || 0) +
+      Number(data.removedFromJambAssignments || 0);
+    return {
+      success: true,
+      removedCount,
+      removedFromTimetable: Number(data.removedFromTimetable || 0),
+      removedFromDraft: Number(data.removedFromDraft || 0),
+      removedFromJambSubjects: Number(data.removedFromJambSubjects || 0),
+      removedFromJambAssignments: Number(data.removedFromJambAssignments || 0),
+      removedTeacherIds: Array.isArray(data.removedTeacherIds) ? data.removedTeacherIds : [],
+    };
+  },
 
   // --- EMAIL DISPATCH ---
   sendEmailNotification: async (recipientEmail: string, title: string, message: string) => {

@@ -10,7 +10,7 @@ import {
   TimetableGrid,
 } from '../types';
 import { buildBellSchedule } from './bellSchedule';
-import { extractUniqueCellTeacherIds } from './clashDetection';
+import { extractUniqueCellTeacherIds, isPlaceholderOrSystemTeacherId } from './clashDetection';
 
 export const DEFAULT_JAMB_CONFIG: JambConfig = {
   enabled: false,
@@ -76,7 +76,8 @@ function resolveClassName(classId: string, classes?: Class[]): string {
 }
 
 function resolveTeacherName(teacherId: string, teachers?: Teacher[]): string {
-  return teachers?.find((t) => t.id === teacherId)?.name || teacherId;
+  if (!Array.isArray(teachers)) return teacherId;
+  return teachers.find((t) => t.id === teacherId)?.name || 'Removed teacher';
 }
 
 function resolveJambSubjectName(subjectId: string, jambSubjects?: JambSubject[]): string {
@@ -297,6 +298,9 @@ export function validateJambAssignment(params: {
 
   const classIds = normalizeIdList(candidate.classIds);
   const teacherIds = normalizeIdList(candidate.teacherIds);
+  const knownTeacherIds = Array.isArray(teachers)
+    ? new Set(teachers.filter((t) => t && t.id).map((t) => t.id))
+    : null;
 
   if (classIds.length === 0) {
     errors.push({
@@ -332,8 +336,9 @@ export function validateJambAssignment(params: {
 
     const otherSubName = resolveJambSubjectName(other.jambSubjectId, jambSubjects);
 
-    // Genuine teacher clash: same teacher in two DIFFERENT assignments at the same time
+    // Genuine teacher clash: same existing teacher in two DIFFERENT assignments at the same time
     for (const tid of teacherIds) {
+      if (knownTeacherIds && !knownTeacherIds.has(tid)) continue;
       if (other.teacherIds.includes(tid)) {
         errors.push({
           kind: 'TEACHER_JAMB_CLASH',
@@ -377,6 +382,7 @@ export function validateJambAssignment(params: {
       if (!cell || typeof cell !== 'object') continue;
       const sid = typeof cell.subjectId === 'string' ? cell.subjectId.trim() : '';
       if (!sid || sid === 'FREE' || sid === 'WORSHIP') continue;
+      if (cell.isJamb) continue;
       if (candidate.id && cell.jambAssignmentId === candidate.id) continue;
 
       const className = resolveClassName(cid, classes);
@@ -388,19 +394,20 @@ export function validateJambAssignment(params: {
           kind: 'CLASS_REGULAR_CLASH',
           severity: 'ERROR',
           classId: cid,
-          message: `Class ${className} already has a regular lesson (${cell.subjectId}) on ${dayLabel} ${periodLabel}.`,
+          message: `Class ${className} already has a lesson (${cell.subjectId}) in the Master Schedule on ${dayLabel} ${periodLabel}.`,
         });
       }
 
       // Teacher busy with regular lesson at the same slot
       for (const tid of teacherIds) {
+        if (knownTeacherIds && !knownTeacherIds.has(tid)) continue;
         if (cellTeachers.includes(tid)) {
           errors.push({
             kind: 'TEACHER_REGULAR_CLASH',
             severity: 'ERROR',
             teacherId: tid,
             classId: cid,
-            message: `Teacher ${resolveTeacherName(tid, teachers)} is already scheduled to teach ${cell.subjectId} in ${className} on ${dayLabel} ${periodLabel}.`,
+            message: `Teacher ${resolveTeacherName(tid, teachers)} is already scheduled to teach ${cell.subjectId} in ${className} (Master Schedule) on ${dayLabel} ${periodLabel}.`,
           });
         }
       }
@@ -952,4 +959,29 @@ export function syncJambSubjectTeacherDeltaToAssignments(params: {
     skippedConflicts: allConflicts,
   };
 }
+
+/**
+ * Finds non-system teacher IDs referenced by JAMB subjects or assignments that
+ * no longer exist in the current teachers list.
+ */
+export function getOrphanedJambTeacherIds(
+  jambSubjects: JambSubject[],
+  assignments: JambAssignment[],
+  teachers: Teacher[]
+): string[] {
+  const known = new Set((teachers || []).filter((t) => t && t.id).map((t) => t.id));
+  const orphaned = new Set<string>();
+  for (const sub of jambSubjects || []) {
+    for (const tid of sub?.assignedTeacherIds || []) {
+      if (!isPlaceholderOrSystemTeacherId(tid) && !known.has(tid)) orphaned.add(tid);
+    }
+  }
+  for (const asg of assignments || []) {
+    for (const tid of asg?.teacherIds || []) {
+      if (!isPlaceholderOrSystemTeacherId(tid) && !known.has(tid)) orphaned.add(tid);
+    }
+  }
+  return Array.from(orphaned);
+}
+
 

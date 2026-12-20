@@ -46,7 +46,7 @@ import {
   clearFirestoreQuotaState,
 } from './services/firebaseAdmin';
 import { bindTeacherToTimetableGrid } from './services/teacherAutoBind';
-import { findTimetableClashes } from './services/clashDetection';
+import { findTimetableClashes, isPlaceholderOrSystemTeacherId } from './services/clashDetection';
 import {
   DEFAULT_JAMB_CONFIG,
   filterJambAssignmentsForTeacher,
@@ -3021,34 +3021,141 @@ app.post('/api/auth/signup', async (req, res) => {
   });
 });
 
-// Helper to remove any deleted teacher reference from timetable slots
-function scrubTeacherFromTimetable(teacherId: string): boolean {
-  let changed = false;
-  const timetable = store.keys['ota_timetable_v2'];
-  if (timetable && typeof timetable === 'object') {
-    for (const classId in timetable) {
-      const days = timetable[classId];
-      if (!days || typeof days !== 'object') continue;
-      for (const day in days) {
-        const periods = days[day];
-        if (!periods || typeof periods !== 'object') continue;
-        for (const period in periods) {
-          const cell = periods[period];
-          if (cell) {
-            if (cell.teacherId === teacherId) {
-              cell.teacherId = '';
-              changed = true;
-            }
-            if (Array.isArray(cell.teacherIds) && cell.teacherIds.includes(teacherId)) {
-              cell.teacherIds = cell.teacherIds.filter((tid: string) => tid !== teacherId);
-              changed = true;
+interface TeacherScrubResult {
+  changed: boolean;
+  timetableChanged: boolean;
+  draftChanged: boolean;
+  jambSubjectsChanged: boolean;
+  jambAssignmentsChanged: boolean;
+  removedFromTimetable: number;
+  removedFromDraft: number;
+  removedFromJambSubjects: number;
+  removedFromJambAssignments: number;
+  removedTeacherIds: string[];
+  changedKeys: string[];
+}
+
+function scrubTeacherIdsFromGrid(
+  grid: any,
+  shouldRemove: (tid: string) => boolean,
+  removedIds: Set<string>
+): number {
+  let removedCount = 0;
+  if (!grid || typeof grid !== 'object') return 0;
+  for (const classId in grid) {
+    if (classId === '_revisionId') continue;
+    const days = grid[classId];
+    if (!days || typeof days !== 'object') continue;
+    for (const day in days) {
+      const periods = days[day];
+      if (!periods || typeof periods !== 'object') continue;
+      for (const period in periods) {
+        const rawSlot = periods[period];
+        if (!rawSlot) continue;
+        const cells = Array.isArray(rawSlot) ? rawSlot : [rawSlot];
+        for (const cell of cells) {
+          if (!cell || typeof cell !== 'object') continue;
+          if (typeof cell.teacherId === 'string' && shouldRemove(cell.teacherId)) {
+            removedIds.add(cell.teacherId);
+            cell.teacherId = '';
+            removedCount += 1;
+          }
+          if (Array.isArray(cell.teacherIds)) {
+            const nextIds = cell.teacherIds.filter((tid: any) => {
+              if (typeof tid === 'string' && shouldRemove(tid)) {
+                removedIds.add(tid);
+                removedCount += 1;
+                return false;
+              }
+              return true;
+            });
+            if (nextIds.length !== cell.teacherIds.length) {
+              cell.teacherIds = nextIds;
             }
           }
         }
       }
     }
   }
-  return changed;
+  return removedCount;
+}
+
+function scrubTeachersFromStore(shouldRemove: (tid: string) => boolean): TeacherScrubResult {
+  const removedIds = new Set<string>();
+  const now = Date.now();
+
+  const removedFromTimetable = scrubTeacherIdsFromGrid(store.keys['ota_timetable_v2'], shouldRemove, removedIds);
+  const removedFromDraft = scrubTeacherIdsFromGrid(store.keys['ota_timetable_draft_v1'], shouldRemove, removedIds);
+
+  let removedFromJambSubjects = 0;
+  const rawJambSubs = store.keys['ota_jamb_subjects_v1'];
+  if (Array.isArray(rawJambSubs)) {
+    for (const sub of rawJambSubs) {
+      if (!sub || typeof sub !== 'object' || !Array.isArray(sub.assignedTeacherIds)) continue;
+      const nextIds = sub.assignedTeacherIds.filter((tid: any) => {
+        if (typeof tid === 'string' && shouldRemove(tid)) {
+          removedIds.add(tid);
+          removedFromJambSubjects += 1;
+          return false;
+        }
+        return true;
+      });
+      if (nextIds.length !== sub.assignedTeacherIds.length) {
+        sub.assignedTeacherIds = nextIds;
+        sub.updatedAt = now;
+      }
+    }
+  }
+
+  let removedFromJambAssignments = 0;
+  const rawJambAsgs = store.keys['ota_jamb_assignments_v1'];
+  if (Array.isArray(rawJambAsgs)) {
+    for (const asg of rawJambAsgs) {
+      if (!asg || typeof asg !== 'object' || !Array.isArray(asg.teacherIds)) continue;
+      const nextIds = asg.teacherIds.filter((tid: any) => {
+        if (typeof tid === 'string' && shouldRemove(tid)) {
+          removedIds.add(tid);
+          removedFromJambAssignments += 1;
+          return false;
+        }
+        return true;
+      });
+      if (nextIds.length !== asg.teacherIds.length) {
+        asg.teacherIds = nextIds;
+        asg.updatedAt = now;
+      }
+    }
+  }
+
+  const timetableChanged = removedFromTimetable > 0;
+  const draftChanged = removedFromDraft > 0;
+  const jambSubjectsChanged = removedFromJambSubjects > 0;
+  const jambAssignmentsChanged = removedFromJambAssignments > 0;
+
+  const changedKeys: string[] = [];
+  if (timetableChanged) changedKeys.push('ota_timetable_v2');
+  if (draftChanged) changedKeys.push('ota_timetable_draft_v1');
+  if (jambSubjectsChanged) changedKeys.push('ota_jamb_subjects_v1');
+  if (jambAssignmentsChanged) changedKeys.push('ota_jamb_assignments_v1');
+
+  return {
+    changed: changedKeys.length > 0,
+    timetableChanged,
+    draftChanged,
+    jambSubjectsChanged,
+    jambAssignmentsChanged,
+    removedFromTimetable,
+    removedFromDraft,
+    removedFromJambSubjects,
+    removedFromJambAssignments,
+    removedTeacherIds: Array.from(removedIds),
+    changedKeys,
+  };
+}
+
+// Helper to remove any deleted teacher reference from all timetables and JAMB schedules
+function scrubTeacherFromTimetable(teacherId: string): TeacherScrubResult {
+  return scrubTeachersFromStore((tid) => tid === teacherId);
 }
 
 // Admin Teacher Approval Endpoint (Anti-Imposter Protection)
@@ -3080,7 +3187,7 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
   const actor = adminName || 'School Administrator';
   let newNotif: any = null;
   let newAudit: any = null;
-  let timetableChanged = false;
+  let scrubResult: TeacherScrubResult | null = null;
 
   if (action === 'APPROVE' && teacher) {
     teacher.isApproved = true;
@@ -3152,7 +3259,7 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
     store.keys['ota_teachers_v3'] = (txTeachers || teacherList.filter((t: any) => t && t.id !== teacherId)).map((rt: any) =>
       rehydrateTeacherRecord(rt, teacherList)
     );
-    timetableChanged = scrubTeacherFromTimetable(teacherId);
+    scrubResult = scrubTeacherFromTimetable(teacherId);
   }
 
   if (newNotif) {
@@ -3165,8 +3272,10 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
   }
   if (action === 'DELETE') {
     await syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault));
-    if (timetableChanged) {
-      await syncOtaStoreDocToFirestore('ota_timetable_v2', store.keys['ota_timetable_v2']);
+    if (scrubResult?.changed) {
+      for (const sKey of scrubResult.changedKeys) {
+        await syncOtaStoreDocToFirestore(sKey, store.keys[sKey]);
+      }
     }
   }
 
@@ -3179,6 +3288,12 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
 
   store.version = Date.now();
   const sanitized = getSanitizedKeys('ADMIN');
+  const scrubbedChangedKeys: Record<string, any> = {};
+  if (scrubResult?.changed) {
+    for (const sKey of scrubResult.changedKeys) {
+      scrubbedChangedKeys[sKey] = sanitized[sKey];
+    }
+  }
 
   broadcastToClients('update', {
     version: store.version,
@@ -3190,7 +3305,7 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
       ota_teachers_v3: sanitized['ota_teachers_v3'],
       ota_notifications_v2: sanitized['ota_notifications_v2'],
       ota_audit_logs_v1: sanitized['ota_audit_logs_v1'],
-      ...(timetableChanged ? { ota_timetable_v2: sanitized['ota_timetable_v2'] } : {}),
+      ...scrubbedChangedKeys,
       ...autoBindResult.changedKeys
     }
   });
@@ -3218,7 +3333,7 @@ app.delete('/api/teachers/:id', requireAdmin, async (req, res) => {
     rehydrateTeacherRecord(rt, prevTeachers)
   );
 
-  const timetableChanged = scrubTeacherFromTimetable(teacherId);
+  const scrubResult = scrubTeacherFromTimetable(teacherId);
 
   const txAbsences = await updateOtaStoreListInFirestore('ota_absences_v1', (list: any[]) =>
     list.filter((a: any) => a && a.teacherId !== teacherId)
@@ -3231,12 +3346,16 @@ app.delete('/api/teachers/:id', requireAdmin, async (req, res) => {
   if (txRequests) store.keys['ota_requests_v2'] = txRequests;
 
   await syncOtaStoreDocToFirestore('ota_server_vault_v1', encryptVault(serverVault));
-  if (timetableChanged) {
-    await syncOtaStoreDocToFirestore('ota_timetable_v2', store.keys['ota_timetable_v2']);
+  for (const sKey of scrubResult.changedKeys) {
+    await syncOtaStoreDocToFirestore(sKey, store.keys[sKey]);
   }
 
   store.version = Date.now();
   const sanitized = getSanitizedKeys('ADMIN');
+  const scrubbedChangedKeys: Record<string, any> = {};
+  for (const sKey of scrubResult.changedKeys) {
+    scrubbedChangedKeys[sKey] = sanitized[sKey];
+  }
 
   // Broadcast deletion to all connected clients immediately
   broadcastToClients('update', {
@@ -3249,7 +3368,7 @@ app.delete('/api/teachers/:id', requireAdmin, async (req, res) => {
       ota_teachers_v3: sanitized['ota_teachers_v3'],
       ota_absences_v1: sanitized['ota_absences_v1'],
       ota_requests_v2: sanitized['ota_requests_v2'],
-      ...(timetableChanged ? { ota_timetable_v2: sanitized['ota_timetable_v2'] } : {})
+      ...scrubbedChangedKeys
     }
   });
 
@@ -3262,25 +3381,8 @@ app.post('/api/teachers/clear-all', requireAdmin, async (req, res) => {
   store.keys['ota_teachers_v3'] = [];
   store.keys['ota_pending_verifications_v1'] = [];
 
-  // Scrub all teacher assignments from timetable
-  const timetable = store.keys['ota_timetable_v2'];
-  if (timetable && typeof timetable === 'object') {
-    for (const classId in timetable) {
-      const days = timetable[classId];
-      if (!days || typeof days !== 'object') continue;
-      for (const day in days) {
-        const periods = days[day];
-        if (!periods || typeof periods !== 'object') continue;
-        for (const period in periods) {
-          const cell = periods[period];
-          if (cell && cell.teacherId && cell.teacherId !== 'SYSTEM') {
-            cell.teacherId = '';
-            cell.teacherIds = [];
-          }
-        }
-      }
-    }
-  }
+  // Scrub all non-system teacher assignments from published/draft timetables and JAMB schedules
+  const scrubResult = scrubTeachersFromStore((tid) => !isPlaceholderOrSystemTeacherId(tid));
 
   // Clear teacher credentials from serverVault
   for (const vKey of Object.keys(serverVault)) {
@@ -3294,10 +3396,16 @@ app.post('/api/teachers/clear-all', requireAdmin, async (req, res) => {
   try {
     await syncTeachersAndVaultToFirestore([]);
     await syncOtaStoreDocToFirestore('ota_pending_verifications_v1', []);
-    await syncOtaStoreDocToFirestore('ota_timetable_v2', store.keys['ota_timetable_v2']);
+    for (const sKey of scrubResult.changedKeys) {
+      await syncOtaStoreDocToFirestore(sKey, store.keys[sKey]);
+    }
   } catch (err) {}
 
   const sanitized = getSanitizedKeys('ADMIN');
+  const scrubbedChangedKeys: Record<string, any> = {};
+  for (const sKey of scrubResult.changedKeys) {
+    scrubbedChangedKeys[sKey] = sanitized[sKey];
+  }
 
   broadcastToClients('update', {
     version: store.version,
@@ -3305,12 +3413,71 @@ app.post('/api/teachers/clear-all', requireAdmin, async (req, res) => {
     changedKeys: {
       ota_teachers_v3: [],
       ota_pending_verifications_v1: [],
-      ota_timetable_v2: sanitized['ota_timetable_v2']
+      ...scrubbedChangedKeys
     }
   });
 
-  console.log('[Teachers] Clear all completed: all faculty records and pending verifications wiped.');
-  return res.json({ success: true, message: 'All teachers and pending verifications successfully cleared.' });
+  console.log('[Teachers] Clear all completed: all faculty records, pending verifications, and schedule teacher links wiped.');
+  return res.json({
+    success: true,
+    removedFromTimetable: scrubResult.removedFromTimetable,
+    removedFromDraft: scrubResult.removedFromDraft,
+    removedFromJambSubjects: scrubResult.removedFromJambSubjects,
+    removedFromJambAssignments: scrubResult.removedFromJambAssignments,
+    message: 'All teachers and pending verifications successfully cleared.'
+  });
+});
+
+// Cleanup orphaned/deleted teacher IDs left behind in JAMB subjects, JAMB lessons, or timetables
+app.post('/api/jamb/cleanup-orphaned-teachers', requireAdmin, async (_req, res) => {
+  if (storeHydrationState !== 'hydrated') {
+    return res.status(503).json({
+      success: false,
+      dbUnavailable: true,
+      error: getDbUnavailableMessage(storeHydrationState === 'failed_quota' || getFirestoreHealthState().quotaExceeded)
+    });
+  }
+  const rawTeachers = store.keys['ota_teachers_v3'];
+  if (!Array.isArray(rawTeachers)) {
+    return res.status(409).json({
+      success: false,
+      error: 'Teachers list is not ready for cleanup yet.'
+    });
+  }
+
+  const knownTeacherIds = new Set(
+    rawTeachers.filter((t: any) => t && typeof t.id === 'string' && t.id.trim()).map((t: any) => t.id.trim())
+  );
+
+  const scrubResult = scrubTeachersFromStore(
+    (tid) => !isPlaceholderOrSystemTeacherId(tid) && !knownTeacherIds.has(tid.trim())
+  );
+
+  if (scrubResult.changed) {
+    store.version = Date.now();
+    for (const sKey of scrubResult.changedKeys) {
+      await syncOtaStoreDocToFirestore(sKey, store.keys[sKey]);
+    }
+    const sanitized = getSanitizedKeys('ADMIN');
+    const broadcastKeys: Record<string, any> = {};
+    for (const sKey of scrubResult.changedKeys) {
+      broadcastKeys[sKey] = sanitized[sKey];
+    }
+    broadcastToClients('update', {
+      version: store.version,
+      changedKeys: broadcastKeys
+    });
+  }
+
+  return res.json({
+    success: true,
+    removedFromTimetable: scrubResult.removedFromTimetable,
+    removedFromDraft: scrubResult.removedFromDraft,
+    removedFromJambSubjects: scrubResult.removedFromJambSubjects,
+    removedFromJambAssignments: scrubResult.removedFromJambAssignments,
+    removedTeacherIds: scrubResult.removedTeacherIds,
+    changedKeys: scrubResult.changedKeys
+  });
 });
 
 // Dedicated Teacher Profile & Picture Update Endpoint
@@ -4647,13 +4814,25 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
   // Server-side validation & normalization for JAMB configuration, subjects, and assignments
   let normalizedBodyData = data;
   let jambSubjectTeacherDelta: { subjectId: string; addedTeacherIds: string[]; removedTeacherIds: string[] } | null = null;
+  const knownTeacherIdSet =
+    storeHydrationState === 'hydrated' && Array.isArray(store.keys['ota_teachers_v3'])
+      ? new Set(
+          store.keys['ota_teachers_v3']
+            .filter((t: any) => t && typeof t.id === 'string' && t.id.trim())
+            .map((t: any) => t.id.trim())
+        )
+      : null;
+
   if (key === 'ota_jamb_config_v1' && !isDelete && data && typeof data === 'object') {
     normalizedBodyData = normalizeJambConfig({ ...data, updatedBy: user.name || user.username || 'Admin' });
   } else if (key === 'ota_jamb_subjects_v1' && item_id && item_id !== 'fixed' && !isDelete && data && typeof data === 'object') {
-    const normSub = normalizeJambSubject({ ...data, id: item_id });
-    if (!normSub) {
+    const rawNormSub = normalizeJambSubject({ ...data, id: item_id });
+    if (!rawNormSub) {
       return res.status(400).json({ success: false, error: 'Invalid JAMB subject payload: name is required.' });
     }
+    const normSub = knownTeacherIdSet
+      ? { ...rawNormSub, assignedTeacherIds: rawNormSub.assignedTeacherIds.filter((tid) => knownTeacherIdSet.has(tid)) }
+      : rawNormSub;
     const rawExistingSubs = store.keys['ota_jamb_subjects_v1'] || [];
     const existingSubList = Array.isArray(rawExistingSubs) ? rawExistingSubs : Object.values(rawExistingSubs);
     const prevSub = existingSubList.find((s: any) => s && s.id === item_id);
@@ -4668,10 +4847,13 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
     }
     normalizedBodyData = normSub;
   } else if (key === 'ota_jamb_assignments_v1' && item_id && item_id !== 'fixed' && !isDelete && data && typeof data === 'object') {
-    const normAssignment = normalizeJambAssignment({ ...data, id: item_id, createdBy: data.createdBy || user.name || user.username || 'Admin' });
-    if (!normAssignment) {
+    const rawNormAssignment = normalizeJambAssignment({ ...data, id: item_id, createdBy: data.createdBy || user.name || user.username || 'Admin' });
+    if (!rawNormAssignment) {
       return res.status(400).json({ success: false, error: 'Invalid JAMB lesson payload.' });
     }
+    const normAssignment = knownTeacherIdSet
+      ? { ...rawNormAssignment, teacherIds: rawNormAssignment.teacherIds.filter((tid) => knownTeacherIdSet.has(tid)) }
+      : rawNormAssignment;
     const config = normalizeJambConfig(store.keys['ota_jamb_config_v1'] || DEFAULT_JAMB_CONFIG);
     const jambSubjects = (Array.isArray(store.keys['ota_jamb_subjects_v1']) ? store.keys['ota_jamb_subjects_v1'] : Object.values(store.keys['ota_jamb_subjects_v1'] || {}))
       .map((s: any) => normalizeJambSubject(s))
@@ -4702,7 +4884,7 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
 
   const now = Date.now();
   store.version = now;
-  let timetableAffected = false;
+  const scrubbedKeys = new Set<string>();
   const touchedRoots = new Set<string>();
 
   const syncCredentialsIfIncluded = async (targetKey: string, itemId: string, itemObj: any, isRemoval: boolean = false) => {
@@ -4763,7 +4945,8 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
           touchedRoots.add(k);
           await syncCredentialsIfIncluded(k, id, val, isRemoval);
           if (k === 'ota_teachers_v3' && isRemoval) {
-            if (scrubTeacherFromTimetable(id)) timetableAffected = true;
+            const scrubRes = scrubTeacherFromTimetable(id);
+            for (const sKey of scrubRes.changedKeys) scrubbedKeys.add(sKey);
           }
           if (LIST_KEYS.includes(k)) {
             const itemPayload = sanitizeForKey(k, val);
@@ -4835,7 +5018,8 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
         applyItemUpdate(key, item_id, normalizedBodyData, !!isDelete);
         await syncCredentialsIfIncluded(key, item_id, normalizedBodyData, !!isDelete);
         if (key === 'ota_teachers_v3' && isDelete) {
-          if (scrubTeacherFromTimetable(item_id)) timetableAffected = true;
+          const scrubRes = scrubTeacherFromTimetable(item_id);
+          for (const sKey of scrubRes.changedKeys) scrubbedKeys.add(sKey);
         }
         if (LIST_KEYS.includes(key)) {
           const itemPayload = sanitizeForKey(key, normalizedBodyData);
@@ -4976,9 +5160,11 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
     changedKeys['ota_jamb_assignments_v1'] = store.keys['ota_jamb_assignments_v1'];
   }
 
-  if (timetableAffected && store.keys['ota_timetable_v2'] !== undefined) {
-    changedKeys['ota_timetable_v2'] = store.keys['ota_timetable_v2'];
-    await syncOtaStoreDocToFirestore('ota_timetable_v2', store.keys['ota_timetable_v2']);
+  for (const sKey of scrubbedKeys) {
+    if (store.keys[sKey] !== undefined) {
+      changedKeys[sKey] = store.keys[sKey];
+      await syncOtaStoreDocToFirestore(sKey, store.keys[sKey]);
+    }
   }
 
   // If teacher record(s) updated/completed via /api/sync/update, auto-bind unassigned timetable slots

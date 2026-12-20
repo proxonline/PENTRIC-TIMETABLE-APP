@@ -2770,6 +2770,20 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                             await storage.deleteJambAssignment(id);
                             setJambAssignments(storage.getJambAssignments());
                         }}
+                        onCleanupOrphanedTeachers={async () => {
+                            const result = await storage.cleanupOrphanedTeachers();
+                            setJambSubjects(storage.getJambSubjects());
+                            setJambAssignments(storage.getJambAssignments());
+                            setGrid(storage.getTimetable());
+                            setDraftGrid(storage.getDraftTimetable());
+                            return { removedCount: result.removedCount };
+                        }}
+                        onOpenMasterSchedule={(classId) => {
+                            if (classId) {
+                                setSelectedClassId(classId);
+                            }
+                            setActiveView('TIMETABLE');
+                        }}
                         showToast={showToast}
                     />
                 )}

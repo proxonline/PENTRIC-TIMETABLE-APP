@@ -6,6 +6,7 @@ import {
   filterJambAssignmentsForTeacher,
   formatJambPeriodTimeLabel,
   getJambVisibilityForTeacher,
+  getOrphanedJambTeacherIds,
   getTeacherSelectedJambSubjectIds,
   normalizeJambAssignment,
   normalizeJambConfig,
@@ -730,4 +731,107 @@ test('Personal timetable projects JAMB lessons cleanly onto MY_SCHEDULE even whe
   assert.equal(summary.todayAgenda.length, 1);
   assert.equal(summary.todayAgenda[0].subjectName, 'JAMB English');
 });
+
+test('Deleted/orphaned teacher IDs never cause ghost JAMB clashes and stale isJamb grid cells are ignored', () => {
+  const ghostId = 'teacher_91281803';
+  const existingWithGhost: JambAssignment = {
+    id: 'asg_ghost_1',
+    jambSubjectId: 'j_eng',
+    isShared: true,
+    classIds: ['SS3A1'],
+    teacherIds: [ghostId],
+    day: 0,
+    period: 0,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  // Detect orphaned IDs while ignoring SYSTEM/placeholder and valid teachers
+  const subjectsWithGhost: JambSubject[] = [
+    { ...JAMB_SUBJECTS[0], assignedTeacherIds: [ghostId, 'SYSTEM', 't_eng'] },
+  ];
+  assert.deepEqual(getOrphanedJambTeacherIds(subjectsWithGhost, [existingWithGhost], TEACHERS), [ghostId]);
+  assert.deepEqual(getOrphanedJambTeacherIds(subjectsWithGhost, [existingWithGhost], []), [ghostId, 't_eng']);
+
+  // No ghost TEACHER_JAMB_CLASH or TEACHER_REGULAR_CLASH when teachers list is empty
+  const gridWithGhost: TimetableGrid = {
+    SS3BC: {
+      0: {
+        0: { subjectId: 'MTH', teacherId: ghostId, teacherIds: [ghostId] },
+      },
+    },
+    SS3A2: {
+      1: {
+        0: { subjectId: 'JENG', teacherId: 'SYSTEM', isJamb: true, jambAssignmentId: 'stale_jamb_id' },
+      },
+    },
+  };
+  const vGhost = validateJambAssignment({
+    candidate: {
+      jambSubjectId: 'j_chem',
+      isShared: false,
+      classIds: ['SS3A2'],
+      teacherIds: [ghostId],
+      day: 0,
+      period: 0,
+    },
+    config: ACTIVE_CONFIG,
+    jambSubjects: JAMB_SUBJECTS,
+    existingAssignments: [existingWithGhost],
+    regularGrid: gridWithGhost,
+    classes: CLASSES,
+    teachers: [],
+  });
+  assert.equal(vGhost.valid, true);
+  assert.equal(vGhost.errors.some((e) => e.kind === 'TEACHER_JAMB_CLASH'), false);
+  assert.equal(vGhost.errors.some((e) => e.kind === 'TEACHER_REGULAR_CLASH'), false);
+
+  // Stale isJamb cell on Tuesday P1 must NOT block scheduling a new JAMB lesson
+  const vStaleJamb = validateJambAssignment({
+    candidate: {
+      jambSubjectId: 'j_chem',
+      isShared: false,
+      classIds: ['SS3A2'],
+      teacherIds: [],
+      day: 1,
+      period: 0,
+    },
+    config: { ...ACTIVE_CONFIG, days: [0, 1, 2, 3, 4] },
+    jambSubjects: JAMB_SUBJECTS,
+    existingAssignments: [],
+    regularGrid: gridWithGhost,
+    classes: CLASSES,
+    teachers: [],
+  });
+  assert.equal(vStaleJamb.valid, true);
+
+  // Real non-JAMB Master Schedule lesson on Tuesday P1 still blocks and names Master Schedule
+  const realMasterGrid: TimetableGrid = {
+    SS3A2: {
+      1: {
+        0: { subjectId: 'JENG', teacherId: 'SYSTEM' },
+      },
+    },
+  };
+  const vRealClash = validateJambAssignment({
+    candidate: {
+      jambSubjectId: 'j_chem',
+      isShared: false,
+      classIds: ['SS3A2'],
+      teacherIds: [],
+      day: 1,
+      period: 0,
+    },
+    config: { ...ACTIVE_CONFIG, days: [0, 1, 2, 3, 4] },
+    jambSubjects: JAMB_SUBJECTS,
+    existingAssignments: [],
+    regularGrid: realMasterGrid,
+    classes: CLASSES,
+    teachers: [],
+  });
+  assert.equal(vRealClash.valid, false);
+  assert.equal(vRealClash.errors[0]?.kind, 'CLASS_REGULAR_CLASH');
+  assert.match(vRealClash.errors[0]?.message || '', /Master Schedule/);
+});
+
 
