@@ -209,100 +209,49 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
       <div className="relative z-10">
       {/* Top Navigation */}
       <div className="max-w-7xl mx-auto mb-5 sm:mb-6 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl shadow-sm border border-slate-200/90 dark:border-slate-800">
-        <div className="flex items-center gap-3 sm:gap-4 min-w-0">
-          <button
-            onClick={onBackToLogin}
-            className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white transition flex items-center justify-center cursor-pointer shrink-0"
-            title="Back to Staff Login"
-          >
-            <ArrowLeft className="w-5 h-5" />
-          </button>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap">
-              <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
-                <School className="w-4 h-4" />
+        <div className="flex items-start sm:items-center justify-between gap-3 min-w-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              onClick={onBackToLogin}
+              className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white transition flex items-center justify-center cursor-pointer shrink-0"
+              title="Back to Staff Login"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
+                  <School className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                </div>
+                <h1 className="text-base sm:text-xl font-bold text-slate-900 dark:text-white tracking-tight truncate">{displaySchoolName}</h1>
+                {!grid || meta.revisionId === 0 || meta.status === 'DRAFT' ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] sm:text-[11px] font-bold bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30 shrink-0">
+                    <Clock className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                    Draft #{meta.revisionId ?? 0}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] sm:text-[11px] font-bold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30 shrink-0">
+                    <ShieldCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                    Rev #{meta.revisionId}
+                  </span>
+                )}
               </div>
-              <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white tracking-tight">{displaySchoolName}</h1>
-              {!grid || meta.revisionId === 0 || meta.status === 'DRAFT' ? (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30">
-                  <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                  Draft #{meta.revisionId ?? 0}
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  Rev #{meta.revisionId}
-                </span>
-              )}
+              <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 font-medium mt-0.5 truncate">
+                {!grid || meta.revisionId === 0 || meta.status === 'DRAFT'
+                  ? 'No Published Timetable Yet'
+                  : 'Published Timetable'}
+              </p>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mt-0.5">
-              {!grid || meta.revisionId === 0 || meta.status === 'DRAFT'
-                ? `${displaySchoolName} Timetable • No Published Timetable Yet`
-                : `${displaySchoolName} Timetable • Published Revision`}
-            </p>
+          </div>
+          <div className="md:hidden shrink-0">
+            <ThemeToggle />
           </div>
         </div>
 
         {/* Class Selection Dropdown, Download Menu, QR Code & Top-Right Theme Toggle */}
-        <div className="flex items-center gap-2 sm:gap-3 flex-wrap w-full md:w-auto md:justify-end">
-          {classData && (
-            <div className="relative" ref={downloadMenuRef}>
-              <button
-                type="button"
-                onClick={() => setShowDownloadMenu(prev => !prev)}
-                disabled={isExportingPng}
-                className="flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
-                title="Download Class Timetable"
-              >
-                <Download className="w-4 h-4" />
-                <span>{isExportingPng ? 'Saving...' : 'Download'}</span>
-                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showDownloadMenu ? 'rotate-180' : ''}`} />
-              </button>
-
-              {showDownloadMenu && (
-                <div className="absolute left-0 md:left-auto md:right-0 mt-2 w-56 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-200 dark:border-slate-700 py-2 z-50">
-                  <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-slate-800 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
-                    {selectedClass?.name || selectedClassId} Export
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleDownloadPDF}
-                    className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-                  >
-                    <FileText className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-                    <span>Download PDF</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDownloadCSV}
-                    className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-                  >
-                    <ClipboardList className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                    <span>Download CSV</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDownloadPNG}
-                    className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-                  >
-                    <ImageIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    <span>Save PNG Image</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          <button
-            onClick={() => setShowQRModal(true)}
-            className="flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-blue-500/15 dark:to-indigo-500/15 text-blue-700 dark:text-blue-300 hover:from-blue-100 hover:to-indigo-100 font-bold text-xs rounded-xl border border-blue-200 dark:border-blue-400/30 transition cursor-pointer whitespace-nowrap shrink-0"
-            title="Scan or Share Timetable QR Code"
-          >
-            <QrCode className="w-4 h-4" />
-            <span className="hidden sm:inline">Share QR</span>
-          </button>
-          <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider hidden sm:inline">Class:</label>
-          <div className="flex-1 sm:flex-initial min-w-0">
+        <div className="flex flex-col md:flex-row md:items-center gap-2.5 sm:gap-3 w-full md:w-auto md:justify-end">
+          <div className="w-full md:w-auto md:order-2 flex items-center gap-2">
+            <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider hidden md:inline">Class:</label>
             <ClassSelectMenu
               classes={classes}
               selectedClassId={selectedClassId}
@@ -310,7 +259,69 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
               align="right"
             />
           </div>
-          <ThemeToggle />
+
+          <div className="flex items-center gap-2 w-full md:w-auto md:order-1">
+            {classData && (
+              <div className="relative flex-1 md:flex-initial" ref={downloadMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => setShowDownloadMenu(prev => !prev)}
+                  disabled={isExportingPng}
+                  className="w-full md:w-auto flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer whitespace-nowrap disabled:opacity-60"
+                  title="Download Class Timetable"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>{isExportingPng ? 'Saving...' : 'Download'}</span>
+                  <ChevronDown className={`w-3.5 h-3.5 shrink-0 transition-transform ${showDownloadMenu ? 'rotate-180' : ''}`} />
+                </button>
+
+                {showDownloadMenu && (
+                  <div className="absolute left-0 md:left-auto md:right-0 mt-2 w-56 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-200 dark:border-slate-700 py-2 z-50">
+                    <div className="px-3.5 py-1.5 border-b border-slate-100 dark:border-slate-800 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                      {selectedClass?.name || selectedClassId} Export
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDownloadPDF}
+                      className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      <FileText className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                      <span>Download PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadCSV}
+                      className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      <ClipboardList className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <span>Download CSV</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadPNG}
+                      className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      <ImageIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span>Save PNG Image</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <button
+              onClick={() => setShowQRModal(true)}
+              className="flex-1 md:flex-initial flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2.5 bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-blue-500/15 dark:to-indigo-500/15 text-blue-700 dark:text-blue-300 hover:from-blue-100 hover:to-indigo-100 font-bold text-xs rounded-xl border border-blue-200 dark:border-blue-400/30 transition cursor-pointer whitespace-nowrap"
+              title="Scan or Share Timetable QR Code"
+            >
+              <QrCode className="w-4 h-4 shrink-0" />
+              <span>Share QR</span>
+            </button>
+          </div>
+
+          <div className="hidden md:block md:order-3 shrink-0">
+            <ThemeToggle />
+          </div>
         </div>
       </div>
 
@@ -348,9 +359,12 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
                           <div className="text-[10px] font-semibold text-slate-400 dark:text-slate-400 font-mono mt-0.5">{col.time}</div>
                         </div>
                       ) : (
-                        <div className="py-1">
-                          <span className="text-[10px] font-extrabold text-amber-700 dark:text-amber-300 bg-amber-100 dark:bg-amber-500/20 px-2 py-0.5 rounded-md border border-amber-300 dark:border-amber-500/30">
+                        <div className="py-0.5 flex flex-col items-center gap-0.5">
+                          <span className="inline-block whitespace-nowrap text-[10px] font-extrabold text-amber-700 dark:text-amber-300 bg-amber-100 dark:bg-amber-500/20 px-2 py-0.5 rounded-md border border-amber-300 dark:border-amber-500/30">
                             {col.label}
+                          </span>
+                          <span className="text-[10px] font-semibold text-amber-600/80 dark:text-amber-400/80 font-mono whitespace-nowrap">
+                            {col.time}
                           </span>
                         </div>
                       )}

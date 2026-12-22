@@ -117,7 +117,7 @@ export function buildBellSchedule(settings?: Partial<AppSettings> | null): BellS
     { type: 'PERIOD', index: 4, label: 'P5', time: periods[4].time },
     { type: 'PERIOD', index: 5, label: 'P6', time: periods[5].time },
     { type: 'PERIOD', index: 6, label: 'P7', time: periods[6].time },
-    { type: 'BREAK', label: 'LUNCH BREAK', time: lunchBreakTime },
+    { type: 'BREAK', label: 'LONG BREAK', time: lunchBreakTime },
     { type: 'PERIOD', index: 7, label: 'P8', time: periods[7].time },
   ];
 
@@ -126,7 +126,7 @@ export function buildBellSchedule(settings?: Partial<AppSettings> | null): BellS
   return {
     periods,
     shortBreak: { label: 'SHORT BREAK', duration: breakShort, time: shortBreakTime },
-    lunchBreak: { label: 'LUNCH BREAK', duration: breakLong, time: lunchBreakTime },
+    lunchBreak: { label: 'LONG BREAK', duration: breakLong, time: lunchBreakTime },
     columns,
     periodHeaders,
   };

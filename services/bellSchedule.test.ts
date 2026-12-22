@@ -30,7 +30,9 @@ test('buildBellSchedule reflects custom school start, period duration, and break
   assert.equal(schedule.shortBreak.time, '11:00 – 11:20');
   assert.equal(schedule.periods[4].time, '11:20 – 12:05');
   assert.equal(schedule.periods[6].time, '12:50 – 1:35');
+  assert.equal(schedule.lunchBreak.label, 'LONG BREAK');
   assert.equal(schedule.lunchBreak.time, '1:35 – 2:10');
+  assert.equal(schedule.columns[8].label, 'LONG BREAK');
   assert.equal(schedule.periods[7].time, '2:10 – 2:55');
   assert.equal(schedule.periodHeaders[0], 'P1 (8:00-8:45)');
 });

@@ -77,7 +77,7 @@ function getExportColumnHeaders(settings?: Partial<AppSettings>, multiline = tru
   return {
     headers,
     shortBreakText: `SHORT BREAK${sep}(${schedule.shortBreak.time.replace(' – ', ' - ')})`,
-    lunchBreakText: `LUNCH BREAK${sep}(${schedule.lunchBreak.time.replace(' – ', ' - ')})`,
+    lunchBreakText: `LONG BREAK${sep}(${schedule.lunchBreak.time.replace(' – ', ' - ')})`,
   };
 }
 
@@ -220,7 +220,7 @@ export function generatePDF(
     columnStyles: {
       0: { fontStyle: 'bold', fillColor: [241, 245, 249], cellWidth: 20 },
       5: { fillColor: [254, 243, 199], textColor: [180, 83, 9], fontStyle: 'bold', cellWidth: 20 }, // Short Break
-      9: { fillColor: [254, 243, 199], textColor: [180, 83, 9], fontStyle: 'bold', cellWidth: 20 }  // Lunch Break
+      9: { fillColor: [254, 243, 199], textColor: [180, 83, 9], fontStyle: 'bold', cellWidth: 20 }  // Long Break
     }
   });
 
@@ -499,7 +499,7 @@ export function generateEntityCSV(
       if (colIdx === 'BREAK') {
         row.push(escapeCsvField('SHORT BREAK'));
       } else if (colIdx === 'LUNCH') {
-        row.push(escapeCsvField('LUNCH BREAK'));
+        row.push(escapeCsvField('LONG BREAK'));
       } else {
         const p = colIdx as number;
         let cell: any = null;
@@ -566,7 +566,7 @@ export function generateAllClassesCSV(
         if (colIdx === 'BREAK') {
           row.push('"SHORT BREAK"');
         } else if (colIdx === 'LUNCH') {
-          row.push('"LUNCH BREAK"');
+          row.push('"LONG BREAK"');
         } else {
           const p = colIdx as number;
           const cell = timetable[cls.id]?.[d]?.[p];
@@ -624,7 +624,7 @@ export function generateAllTeachersCSV(
         if (colIdx === 'BREAK') {
           row.push('"SHORT BREAK"');
         } else if (colIdx === 'LUNCH') {
-          row.push('"LUNCH BREAK"');
+          row.push('"LONG BREAK"');
         } else {
           const p = colIdx as number;
           const entries: string[] = [];
@@ -680,7 +680,7 @@ export function generateExcelWorkbook(
 
         colIndices.forEach(colIdx => {
           if (colIdx === 'BREAK') row.push('SHORT BREAK');
-          else if (colIdx === 'LUNCH') row.push('LUNCH BREAK');
+          else if (colIdx === 'LUNCH') row.push('LONG BREAK');
           else {
             const p = colIdx as number;
             const cell = timetable[cls.id]?.[d]?.[p];
@@ -717,7 +717,7 @@ export function generateExcelWorkbook(
 
         colIndices.forEach(colIdx => {
           if (colIdx === 'BREAK') row.push('SHORT BREAK');
-          else if (colIdx === 'LUNCH') row.push('LUNCH BREAK');
+          else if (colIdx === 'LUNCH') row.push('LONG BREAK');
           else {
             const p = colIdx as number;
             let foundCell: any = null;

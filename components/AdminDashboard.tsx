@@ -2349,7 +2349,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                             />
                                         </div>
                                         <div>
-                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Lunch Break (After P7)</label>
+                                            <label className="text-xs font-bold text-slate-400 uppercase ml-1 mb-1.5 block">Long Break (After P7)</label>
                                             <input
                                                 type="number"
                                                 min="0"

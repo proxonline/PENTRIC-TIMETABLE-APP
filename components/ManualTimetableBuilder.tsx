@@ -187,7 +187,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
         ...col,
         sub: col.label.includes('SHORT')
           ? `${bellSchedule.shortBreak.duration}m`
-          : col.label.includes('LUNCH')
+          : col.label.includes('LONG') || col.label.includes('LUNCH')
             ? `${bellSchedule.lunchBreak.duration}m`
             : '',
       })),

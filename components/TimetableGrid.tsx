@@ -100,7 +100,7 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
       ...col,
       sub: col.label.includes('SHORT')
         ? `${bellSchedule.shortBreak.duration} MIN`
-        : col.label.includes('LUNCH')
+        : col.label.includes('LONG') || col.label.includes('LUNCH')
           ? `${bellSchedule.lunchBreak.duration} MIN`
           : '',
     }));
