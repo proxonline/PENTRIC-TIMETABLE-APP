@@ -2755,6 +2755,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                         classes={classes}
                         teachers={teachers}
                         subjects={subjects}
+                        rooms={rooms}
                         settings={settings}
                         onJumpToClassInSchedule={(classId, useDraft) => {
                             setSelectedClassId(classId);

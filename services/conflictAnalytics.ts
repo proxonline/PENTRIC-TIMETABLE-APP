@@ -1,14 +1,28 @@
 import { ALL_CLASSES, ALL_SUBJECTS, DAYS, PERIODS, TIMETABLE_CONFIG } from '../constants';
-import { Class, Conflict, Subject, Teacher, TimetableGrid } from '../types';
+import { AppSettings, Class, Conflict, Room, Subject, Teacher, TimetableGrid } from '../types';
+import { buildBellSchedule } from './bellSchedule';
 import {
   extractActiveCellSubjectIds,
   extractUniqueCellTeacherIds,
   findTimetableClashes
 } from './clashDetection';
 import { detectGridConflicts } from './generator';
-import { resolveMaxPerDay } from './curriculum_eligibility';
 
-export type ConflictFilterKind = 'ALL' | 'INTER_CLASH' | 'EXTRA_CLASH' | 'ROOM_CLASH' | 'BALANCE';
+export type ConflictFilterKind = 'ALL' | 'INTER_CLASH' | 'EXTRA_CLASH' | 'ROOM_CLASH';
+
+export interface ConflictOccurrence {
+  classId?: string;
+  className: string;
+  subjectId?: string;
+  subjectName: string;
+  teacherId?: string;
+  teacherName?: string;
+  roomId?: string;
+  roomName?: string;
+  isDouble?: boolean;
+  isJamb?: boolean;
+  isManual?: boolean;
+}
 
 export interface SlotConflictItem {
   id: string;
@@ -17,13 +31,23 @@ export interface SlotConflictItem {
   severity: 'CRITICAL' | 'WARNING';
   day: number;
   period: number;
+  dayLabel: string;
+  periodLabel: string;
+  periodTime: string;
   classId?: string;
   classIds?: string[];
   classNames: string[];
   teacherId?: string;
   teacherIds?: string[];
   teacherNames: string[];
+  roomId?: string;
+  roomNames: string[];
   subjectNames: string[];
+  occurrences: ConflictOccurrence[];
+  repeatPeriods?: string[];
+  freePeriodsSameDay: string[];
+  plainSummary: string;
+  howToFix: string;
   message: string;
 }
 
@@ -120,16 +144,100 @@ function resolveSubjectName(subjectId: string, subjects: Subject[]): string {
   return subjects.find(s => s.id === subjectId)?.name || ALL_SUBJECTS.find(s => s.id === subjectId)?.name || subjectId;
 }
 
+function resolveRoomName(roomId: string | undefined, rooms: Room[]): string | undefined {
+  if (!roomId) return undefined;
+  return rooms.find(r => r.id === roomId)?.name || roomId;
+}
+
+function formatList(items: string[]): string {
+  if (items.length === 0) return '';
+  if (items.length === 1) return items[0];
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+}
+
+function getTeacherFreePeriodsForDay(
+  grid: TimetableGrid,
+  gridClassIds: string[],
+  teacherId: string | undefined,
+  day: number,
+  periodsCount: number,
+  periodLabels: string[]
+): string[] {
+  if (!teacherId) return [];
+  const free: string[] = [];
+  for (let p = 0; p < periodsCount; p++) {
+    if (day === TIMETABLE_CONFIG.WORSHIP_DAY && p >= TIMETABLE_CONFIG.WORSHIP_START_PERIOD) continue;
+    let busy = false;
+    for (const cId of gridClassIds) {
+      const rawCell = grid[cId]?.[day]?.[p];
+      if (!rawCell) continue;
+      const entries = Array.isArray(rawCell) ? rawCell : [rawCell];
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue;
+        const sid = typeof entry.subjectId === 'string' ? entry.subjectId.trim() : '';
+        if (!sid || sid === 'FREE' || sid === 'WORSHIP') continue;
+        if (extractUniqueCellTeacherIds(entry).includes(teacherId)) {
+          busy = true;
+          break;
+        }
+      }
+      if (busy) break;
+    }
+    if (!busy) free.push(periodLabels[p] || `P${p + 1}`);
+  }
+  return free;
+}
+
+function buildOccurrenceFromCell(
+  cell: any,
+  classId: string,
+  classes: Class[],
+  teachers: Teacher[],
+  subjects: Subject[],
+  rooms: Room[]
+): ConflictOccurrence {
+  const cName = resolveClassName(classId, classes);
+  const sids = extractActiveCellSubjectIds(cell);
+  const displaySubject =
+    typeof cell?._displaySubject === 'string' && cell._displaySubject.trim()
+      ? cell._displaySubject.trim()
+      : sids.length > 0
+        ? sids.map(sid => resolveSubjectName(sid, subjects)).join(' / ')
+        : 'Unassigned subject';
+  const tids = extractUniqueCellTeacherIds(cell);
+  const tName = tids.length > 0 ? tids.map(tid => resolveTeacherName(tid, teachers)).join(' & ') : undefined;
+  const rId = typeof cell?.roomId === 'string' && cell.roomId.trim() ? cell.roomId.trim() : undefined;
+  return {
+    classId,
+    className: cName,
+    subjectId: sids[0],
+    subjectName: displaySubject,
+    teacherId: tids[0],
+    teacherName: tName,
+    roomId: rId,
+    roomName: resolveRoomName(rId, rooms),
+    isDouble: Boolean(cell?.isDouble),
+    isJamb: Boolean(cell?.isJamb),
+    isManual: Boolean(cell?.isManual)
+  };
+}
+
 export function buildConflictAnalyticsData(
   grid: TimetableGrid | null | undefined,
   classes: Class[],
   teachers: Teacher[],
-  subjects: Subject[]
+  subjects: Subject[],
+  rooms: Room[] = [],
+  settings?: Partial<AppSettings>
 ): ConflictAnalyticsSummary {
   const daysCount = TIMETABLE_CONFIG.DAYS_COUNT;
   const periodsCount = TIMETABLE_CONFIG.PERIODS_PER_DAY;
   const effectiveClasses = classes.length > 0 ? classes : ALL_CLASSES;
   const effectiveSubjects = subjects.length > 0 ? subjects : ALL_SUBJECTS;
+  const bellPeriods = settings ? buildBellSchedule(settings).periods : PERIODS;
+  const periodLabels = Array.from({ length: periodsCount }, (_, p) => bellPeriods[p]?.label || PERIODS[p]?.label || `P${p + 1}`);
+  const periodTimes = Array.from({ length: periodsCount }, (_, p) => bellPeriods[p]?.time || PERIODS[p]?.time || '');
 
   const matrix: SlotConflictBucket[][] = [];
   for (let d = 0; d < daysCount; d++) {
@@ -139,8 +247,8 @@ export function buildConflictAnalyticsData(
         day: d,
         period: p,
         dayLabel: DAYS[d] || `Day ${d + 1}`,
-        periodLabel: PERIODS[p]?.label || `P${p + 1}`,
-        periodTime: PERIODS[p]?.time || '',
+        periodLabel: periodLabels[p],
+        periodTime: periodTimes[p],
         isWorshipSlot: d === TIMETABLE_CONFIG.WORSHIP_DAY && p >= TIMETABLE_CONFIG.WORSHIP_START_PERIOD,
         interclashCount: 0,
         extraclashTeacherCount: 0,
@@ -194,10 +302,10 @@ export function buildConflictAnalyticsData(
         total: 0,
         critical: 0
       })),
-      byPeriod: PERIODS.slice(0, periodsCount).map((per, p) => ({
+      byPeriod: Array.from({ length: periodsCount }, (_, p) => ({
         period: p,
-        periodLabel: per.label,
-        periodTime: per.time,
+        periodLabel: periodLabels[p],
+        periodTime: periodTimes[p],
         avgActiveClasses: 0,
         maxActiveClasses: 0,
         avgDistinctTeachers: 0,
@@ -271,34 +379,55 @@ export function buildConflictAnalyticsData(
   const clashReport = findTimetableClashes(grid, effectiveClasses, teachers, effectiveSubjects);
   const gridConflicts: Conflict[] = detectGridConflicts(grid, effectiveClasses, effectiveSubjects, teachers);
 
-  // 1. Interclashes (detailed with all conflicting classIds)
+  // 1. Interclashes (Teacher Double-Booked in 2+ classes at the same time)
   clashReport.interclashes.forEach((ic, idx) => {
     const classIds = ic.classIds || [];
     const classNames = classIds.map(cId => resolveClassName(cId, effectiveClasses));
     const teacherIds = ic.teacherId ? [ic.teacherId] : [];
     const teacherNames = teacherIds.map(tid => resolveTeacherName(tid, teachers));
-    const subjectNames = Array.from(
-      new Set(
-        classIds.flatMap(cId => {
-          const cell = grid[cId]?.[ic.day]?.[ic.period];
-          return extractActiveCellSubjectIds(cell).map(sid => resolveSubjectName(sid, effectiveSubjects));
-        })
-      )
-    );
+    const primaryTeacherName = teacherNames[0] || 'A teacher';
+    const dayLabel = DAYS[ic.day] || `Day ${ic.day + 1}`;
+    const pLabel = periodLabels[ic.period] || `P${ic.period + 1}`;
+    const pTime = periodTimes[ic.period] || '';
+
+    const occurrences: ConflictOccurrence[] = classIds.map(cId => {
+      const cell = grid[cId]?.[ic.day]?.[ic.period];
+      const occ = buildOccurrenceFromCell(cell, cId, effectiveClasses, teachers, effectiveSubjects, rooms);
+      return { ...occ, teacherId: ic.teacherId, teacherName: primaryTeacherName };
+    });
+
+    const subjectNames = Array.from(new Set(occurrences.map(o => o.subjectName).filter(Boolean)));
+    const roomNames = Array.from(new Set(occurrences.map(o => o.roomName).filter((r): r is string => Boolean(r))));
+    const freePeriodsSameDay = getTeacherFreePeriodsForDay(grid, gridClassIds, ic.teacherId, ic.day, periodsCount, periodLabels);
+
+    const occSummary = occurrences.map(o => `${o.className} (${o.subjectName}${o.roomName ? ` · ${o.roomName}` : ''})`);
+    const plainSummary = `${primaryTeacherName} is scheduled in ${classIds.length} classes at the same time: ${formatList(occSummary)}.`;
+    const howToFix =
+      freePeriodsSameDay.length > 0
+        ? `Move one of these classes to a free ${dayLabel} period for ${primaryTeacherName} (e.g. ${freePeriodsSameDay.slice(0, 4).join(', ')}), or assign another teacher.`
+        : `Move one of these classes to another day/period, or assign a different available teacher.`;
 
     const item: SlotConflictItem = {
       id: `inter-${ic.day}-${ic.period}-${ic.teacherId || idx}`,
       category: 'INTER_CLASH',
-      kindLabel: 'Interclash (Teacher Double-Booked)',
+      kindLabel: 'Teacher Double-Booked',
       severity: 'CRITICAL',
       day: ic.day,
       period: ic.period,
+      dayLabel,
+      periodLabel: pLabel,
+      periodTime: pTime,
       classIds,
       classNames,
       teacherId: ic.teacherId,
       teacherIds,
       teacherNames,
+      roomNames,
       subjectNames,
+      occurrences,
+      freePeriodsSameDay,
+      plainSummary,
+      howToFix,
       message: ic.message
     };
     allItems.push(item);
@@ -318,29 +447,70 @@ export function buildConflictAnalyticsData(
     }
   });
 
-  // 2. Extraclash Multi-Teacher
+  // 2. Extraclash Multi-Teacher (2+ teachers in the same class slot)
   clashReport.extraclashMultiTeacher.forEach((ec, idx) => {
     const cId = ec.classId || '';
     const classIds = cId ? [cId] : [];
     const classNames = classIds.map(id => resolveClassName(id, effectiveClasses));
+    const cName = classNames[0] || cId || 'This class';
     const teacherIds = ec.teacherIds || [];
     const teacherNames = teacherIds.map(tid => resolveTeacherName(tid, teachers));
     const cell = cId ? grid[cId]?.[ec.day]?.[ec.period] : null;
-    const subjectNames = extractActiveCellSubjectIds(cell).map(sid => resolveSubjectName(sid, effectiveSubjects));
+    const dayLabel = DAYS[ec.day] || `Day ${ec.day + 1}`;
+    const pLabel = periodLabels[ec.period] || `P${ec.period + 1}`;
+    const pTime = periodTimes[ec.period] || '';
+
+    const subjectIds = extractActiveCellSubjectIds(cell);
+    const subjectLabel =
+      typeof cell?._displaySubject === 'string' && cell._displaySubject.trim()
+        ? cell._displaySubject.trim()
+        : subjectIds.length > 0
+          ? subjectIds.map(sid => resolveSubjectName(sid, effectiveSubjects)).join(' / ')
+          : 'Unassigned subject';
+    const rId = typeof cell?.roomId === 'string' && cell.roomId.trim() ? cell.roomId.trim() : undefined;
+    const rName = resolveRoomName(rId, rooms);
+
+    const occurrences: ConflictOccurrence[] = teacherIds.map(tid => ({
+      classId: cId,
+      className: cName,
+      subjectId: subjectIds[0],
+      subjectName: subjectLabel,
+      teacherId: tid,
+      teacherName: resolveTeacherName(tid, teachers),
+      roomId: rId,
+      roomName: rName,
+      isDouble: Boolean(cell?.isDouble),
+      isJamb: Boolean(cell?.isJamb),
+      isManual: Boolean(cell?.isManual)
+    }));
+
+    const subjectNames = subjectIds.map(sid => resolveSubjectName(sid, effectiveSubjects));
+    const roomNames = rName ? [rName] : [];
+    const plainSummary = `${cName} has ${teacherNames.length} teachers assigned to ${subjectLabel} at the same time: ${formatList(teacherNames)}.`;
+    const howToFix = `Open ${cName} at ${dayLabel} ${pLabel} and keep only the assigned teacher(s) allowed for ${subjectLabel}.`;
 
     const item: SlotConflictItem = {
       id: `extra-teacher-${ec.day}-${ec.period}-${cId}-${idx}`,
       category: 'EXTRA_CLASH',
-      kindLabel: 'Extraclash (2+ Teachers in One Class)',
+      kindLabel: 'Multiple Teachers in One Class',
       severity: 'CRITICAL',
       day: ec.day,
       period: ec.period,
+      dayLabel,
+      periodLabel: pLabel,
+      periodTime: pTime,
       classId: cId,
       classIds,
       classNames,
       teacherIds,
       teacherNames,
+      roomId: rId,
+      roomNames,
       subjectNames,
+      occurrences,
+      freePeriodsSameDay: [],
+      plainSummary,
+      howToFix,
       message: ec.message
     };
     allItems.push(item);
@@ -360,27 +530,79 @@ export function buildConflictAnalyticsData(
     }
   });
 
-  // 3. Extraclash Multi-Subject
+  // 3. Extraclash Multi-Subject (2+ subjects overlapping in one class slot)
   clashReport.extraclashMultiSubject.forEach((ecSub, idx) => {
     const cId = ecSub.classId || '';
     const classIds = cId ? [cId] : [];
     const classNames = classIds.map(id => resolveClassName(id, effectiveClasses));
-    const cell = cId ? grid[cId]?.[ecSub.day]?.[ecSub.period] : null;
-    const subjectNames = extractActiveCellSubjectIds(cell).map(sid => resolveSubjectName(sid, effectiveSubjects));
+    const cName = classNames[0] || cId || 'This class';
+    const rawCell = cId ? grid[cId]?.[ecSub.day]?.[ecSub.period] : null;
+    const dayLabel = DAYS[ecSub.day] || `Day ${ecSub.day + 1}`;
+    const pLabel = periodLabels[ecSub.period] || `P${ecSub.period + 1}`;
+    const pTime = periodTimes[ecSub.period] || '';
+
+    const subjectIds = extractActiveCellSubjectIds(rawCell);
+    const subjectNames = subjectIds.map(sid => resolveSubjectName(sid, effectiveSubjects));
+    const entries = Array.isArray(rawCell) ? rawCell : rawCell ? [rawCell] : [];
+    const teacherIdSet = new Set<string>();
+    const roomNameSet = new Set<string>();
+    const occurrences: ConflictOccurrence[] = [];
+
+    if (entries.length > 1) {
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue;
+        const occ = buildOccurrenceFromCell(entry, cId, effectiveClasses, teachers, effectiveSubjects, rooms);
+        if (occ.teacherId) teacherIdSet.add(occ.teacherId);
+        if (occ.roomName) roomNameSet.add(occ.roomName);
+        occurrences.push(occ);
+      }
+    } else {
+      const tids = extractUniqueCellTeacherIds(rawCell);
+      tids.forEach(tid => teacherIdSet.add(tid));
+      const rId = typeof rawCell?.roomId === 'string' && rawCell.roomId.trim() ? rawCell.roomId.trim() : undefined;
+      const rName = resolveRoomName(rId, rooms);
+      if (rName) roomNameSet.add(rName);
+      for (const sid of subjectIds) {
+        occurrences.push({
+          classId: cId,
+          className: cName,
+          subjectId: sid,
+          subjectName: resolveSubjectName(sid, effectiveSubjects),
+          teacherId: tids[0],
+          teacherName: tids.length > 0 ? tids.map(t => resolveTeacherName(t, teachers)).join(' & ') : undefined,
+          roomId: rId,
+          roomName: rName
+        });
+      }
+    }
+
+    const teacherIds = Array.from(teacherIdSet);
+    const teacherNames = teacherIds.map(tid => resolveTeacherName(tid, teachers));
+    const roomNames = Array.from(roomNameSet);
+    const plainSummary = `${cName} has ${subjectNames.length} subjects overlapping in the same period: ${formatList(subjectNames)}.`;
+    const howToFix = `Open ${cName} at ${dayLabel} ${pLabel} and move one of these subjects to another open period.`;
 
     const item: SlotConflictItem = {
       id: `extra-sub-${ecSub.day}-${ecSub.period}-${cId}-${idx}`,
       category: 'EXTRA_CLASH',
-      kindLabel: 'Extraclash (2+ Subjects in One Slot)',
+      kindLabel: 'Multiple Subjects in One Class',
       severity: 'CRITICAL',
       day: ecSub.day,
       period: ecSub.period,
+      dayLabel,
+      periodLabel: pLabel,
+      periodTime: pTime,
       classId: cId,
       classIds,
       classNames,
-      teacherIds: [],
-      teacherNames: [],
+      teacherIds,
+      teacherNames,
+      roomNames,
       subjectNames,
+      occurrences,
+      freePeriodsSameDay: [],
+      plainSummary,
+      howToFix,
       message: ecSub.message
     };
     allItems.push(item);
@@ -405,24 +627,48 @@ export function buildConflictAnalyticsData(
   for (const gc of gridConflicts) {
     if (gc.day === undefined || gc.period === undefined) continue;
     if (alreadyCoveredMessages.has(gc.message)) continue;
+    const dayLabel = DAYS[gc.day] || `Day ${gc.day + 1}`;
+    const pLabel = periodLabels[gc.period] || `P${gc.period + 1}`;
+    const pTime = periodTimes[gc.period] || '';
 
     if (gc.category === 'ROOM_CLASH') {
       const affectedClasses = gridClassIds.filter(cId => {
         const cell = grid[cId]?.[gc.day!]?.[gc.period!];
         return cell && cell.roomId && cell.roomId === gc.roomId;
       });
+      const rName = resolveRoomName(gc.roomId, rooms) || gc.roomId || 'Same room';
+      const occurrences = affectedClasses.map(cId =>
+        buildOccurrenceFromCell(grid[cId]?.[gc.day!]?.[gc.period!], cId, effectiveClasses, teachers, effectiveSubjects, rooms)
+      );
+      const teacherIds = Array.from(new Set(occurrences.map(o => o.teacherId).filter((t): t is string => Boolean(t))));
+      const teacherNames = teacherIds.map(tid => resolveTeacherName(tid, teachers));
+      const subjectNames = Array.from(new Set(occurrences.map(o => o.subjectName).filter(Boolean)));
+      const classNames = affectedClasses.map(id => resolveClassName(id, effectiveClasses));
+      const occSummary = occurrences.map(o => `${o.className} (${o.subjectName}${o.teacherName ? ` · ${o.teacherName}` : ''})`);
+      const plainSummary = `${rName} is booked by ${affectedClasses.length} classes at the same time: ${formatList(occSummary)}.`;
+      const howToFix = `Assign one of these classes to a different available room or move it to another period.`;
+
       const item: SlotConflictItem = {
         id: gc.id,
         category: 'ROOM_CLASH',
-        kindLabel: 'Venue / Room Double-Booked',
+        kindLabel: 'Room Double-Booked',
         severity: 'CRITICAL',
         day: gc.day,
         period: gc.period,
+        dayLabel,
+        periodLabel: pLabel,
+        periodTime: pTime,
         classIds: affectedClasses,
-        classNames: affectedClasses.map(id => resolveClassName(id, effectiveClasses)),
-        teacherIds: [],
-        teacherNames: [],
-        subjectNames: [],
+        classNames,
+        teacherIds,
+        teacherNames,
+        roomId: gc.roomId,
+        roomNames: [rName],
+        subjectNames,
+        occurrences,
+        freePeriodsSameDay: [],
+        plainSummary,
+        howToFix,
         message: gc.message
       };
       allItems.push(item);
@@ -443,19 +689,39 @@ export function buildConflictAnalyticsData(
     } else if (gc.type === 'CRITICAL') {
       // Structural violations (Worship, foreign class contamination, ineligible subject)
       const cId = gc.classId || '';
+      const cell = cId ? grid[cId]?.[gc.day]?.[gc.period] : null;
+      const occurrences: ConflictOccurrence[] = cId && cell
+        ? [buildOccurrenceFromCell(cell, cId, effectiveClasses, teachers, effectiveSubjects, rooms)]
+        : [];
+      const tIds = gc.teacherId ? [gc.teacherId] : occurrences.map(o => o.teacherId).filter((t): t is string => Boolean(t));
+      const tNames = Array.from(new Set(tIds.map(tid => resolveTeacherName(tid, teachers))));
+      const sNames = gc.subjectId
+        ? [resolveSubjectName(gc.subjectId, effectiveSubjects)]
+        : Array.from(new Set(occurrences.map(o => o.subjectName).filter(Boolean)));
+      const rNames = Array.from(new Set(occurrences.map(o => o.roomName).filter((r): r is string => Boolean(r))));
+
       const item: SlotConflictItem = {
         id: gc.id,
         category: gc.category === 'EXTRA_CLASH' ? 'EXTRA_CLASH' : 'INTER_CLASH',
-        kindLabel: 'Constraint Violation',
+        kindLabel: 'Schedule Rule Violation',
         severity: 'CRITICAL',
         day: gc.day,
         period: gc.period,
+        dayLabel,
+        periodLabel: pLabel,
+        periodTime: pTime,
         classId: cId || undefined,
         classIds: cId ? [cId] : [],
         classNames: cId ? [resolveClassName(cId, effectiveClasses)] : [],
-        teacherIds: gc.teacherId ? [gc.teacherId] : [],
-        teacherNames: gc.teacherId ? [resolveTeacherName(gc.teacherId, teachers)] : [],
-        subjectNames: gc.subjectId ? [resolveSubjectName(gc.subjectId, effectiveSubjects)] : [],
+        teacherId: gc.teacherId,
+        teacherIds: Array.from(new Set(tIds)),
+        teacherNames: tNames,
+        roomNames: rNames,
+        subjectNames: sNames,
+        occurrences,
+        freePeriodsSameDay: [],
+        plainSummary: gc.message,
+        howToFix: `Open ${cId ? resolveClassName(cId, effectiveClasses) : 'this class'} at ${dayLabel} ${pLabel} and replace or remove the invalid lesson.`,
         message: gc.message
       };
       allItems.push(item);
@@ -474,71 +740,22 @@ export function buildConflictAnalyticsData(
         cs.critical += 1;
         cs.total += 1;
       }
-    } else if (gc.type === 'WARNING') {
-      const cId = gc.classId || '';
-      const cell = cId ? grid[cId]?.[gc.day]?.[gc.period] : null;
-      const subjectId =
-        (cell && typeof cell.subjectId === 'string' && cell.subjectId.trim()) ||
-        (typeof gc.subjectId === 'string' && gc.subjectId.trim()) ||
-        '';
-      const subObj = subjectId
-        ? effectiveSubjects.find(s => s.id === subjectId) || ALL_SUBJECTS.find(s => s.id === subjectId)
-        : undefined;
-      const subjectLabel = subjectId ? (subObj?.name || subjectId) : '';
-      const dayLabel = DAYS[gc.day] || `Day ${gc.day + 1}`;
-
-      let repeatPeriods: string[] = [];
-      if (cId && subjectId && grid[cId]?.[gc.day]) {
-        for (let pp = 0; pp < periodsCount; pp++) {
-          const pCell = grid[cId]?.[gc.day]?.[pp];
-          if (pCell && pCell.subjectId === subjectId) {
-            repeatPeriods.push(PERIODS[pp]?.label || `P${pp + 1}`);
-          }
-        }
-      }
-
-      const allowedMax = subObj ? resolveMaxPerDay(subObj) : undefined;
-      const countOnDay = repeatPeriods.length;
-      const enrichedMessage = subjectLabel
-        ? countOnDay > 1
-          ? `${subjectLabel} appears ${countOnDay}× on ${dayLabel} (${repeatPeriods.join(', ')}) — balance notice, not a teacher clash${
-              allowedMax !== undefined
-                ? `. Daily limit: ${allowedMax}/day${countOnDay <= allowedMax ? ' (within limit)' : ' (above limit)'}.`
-                : '.'
-            }`
-          : `${subjectLabel} repeated on ${dayLabel} — balance notice, not a teacher clash.`
-        : gc.message;
-
-      const item: SlotConflictItem = {
-        id: gc.id,
-        category: 'BALANCE',
-        kindLabel: 'Balance Warning (Same-Day Repeat)',
-        severity: 'WARNING',
-        day: gc.day,
-        period: gc.period,
-        classId: cId || undefined,
-        classIds: cId ? [cId] : [],
-        classNames: cId ? [resolveClassName(cId, effectiveClasses)] : [],
-        teacherIds: [],
-        teacherNames: [],
-        subjectNames: subjectLabel ? [subjectLabel] : [],
-        message: enrichedMessage
-      };
-      allItems.push(item);
-
-      const bucket = matrix[gc.day]?.[gc.period];
-      if (bucket) {
-        bucket.warningCount += 1;
-        bucket.totalIssues += 1;
-        bucket.items.push(item);
-      }
-      if (cId) {
-        const cs = ensureClassSummary(cId);
-        cs.warning += 1;
-        cs.total += 1;
-      }
     }
+    // Skip unimportant soft balance warnings (e.g. same-day subject repeat notices)
   }
+
+  // Sort items so CRITICAL clashes always appear before soft WARNINGs
+  allItems.sort((a, b) => {
+    if (a.severity !== b.severity) return a.severity === 'CRITICAL' ? -1 : 1;
+    const catRank: Record<SlotConflictItem['category'], number> = {
+      INTER_CLASH: 0,
+      EXTRA_CLASH: 1,
+      ROOM_CLASH: 2,
+      BALANCE: 3
+    };
+    if (catRank[a.category] !== catRank[b.category]) return catRank[a.category] - catRank[b.category];
+    return a.day - b.day || a.period - b.period;
+  });
 
   // Aggregate Day, Period, and KPI summaries
   let totalInterclashes = 0;
@@ -578,7 +795,7 @@ export function buildConflictAnalyticsData(
         peakContentionSlot = {
           day: d,
           period: p,
-          label: `${DAYS[d].slice(0, 3)} · ${PERIODS[p]?.label || `P${p + 1}`}`,
+          label: `${DAYS[d].slice(0, 3)} · ${periodLabels[p]}`,
           activeLessons: b.activeLessonCount,
           critical: b.totalCritical
         };
@@ -622,8 +839,8 @@ export function buildConflictAnalyticsData(
     const totalCritical = interclash + extraclash + roomClash;
     byPeriod.push({
       period: p,
-      periodLabel: PERIODS[p]?.label || `P${p + 1}`,
-      periodTime: PERIODS[p]?.time || '',
+      periodLabel: periodLabels[p],
+      periodTime: periodTimes[p],
       avgActiveClasses: Number((sumLessons / daysCount).toFixed(1)),
       maxActiveClasses: maxLessons,
       avgDistinctTeachers: Number((sumTeachers / daysCount).toFixed(1)),

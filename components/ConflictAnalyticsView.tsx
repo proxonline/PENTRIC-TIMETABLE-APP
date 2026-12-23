@@ -3,17 +3,25 @@ import * as d3 from 'd3';
 import {
   AlertTriangle,
   ArrowRight,
+  BookOpen,
+  Calendar,
   CheckCircle2,
+  Clock,
+  DoorOpen,
+  Lightbulb,
+  Loader2,
+  Search,
   ShieldCheck,
   Sparkles,
-  Loader2,
+  User,
+  Users,
   X
 } from 'lucide-react';
 import { DAYS, TIMETABLE_CONFIG } from '../constants';
 import { useThemeMode } from '../services/themeMode';
 import { storage } from '../services/storage';
 import { buildBellSchedule } from '../services/bellSchedule';
-import { AppSettings, Class, Conflict, Subject, Teacher, TimetableGrid } from '../types';
+import { AppSettings, Class, Conflict, Room, Subject, Teacher, TimetableGrid } from '../types';
 import {
   buildConflictAnalyticsData,
   ConflictFilterKind,
@@ -28,6 +36,7 @@ interface ConflictAnalyticsViewProps {
   classes: Class[];
   teachers: Teacher[];
   subjects: Subject[];
+  rooms?: Room[];
   onJumpToClassInSchedule: (classId: string, useDraft?: boolean) => void;
   onRequestConflictFix?: (conflict: Conflict) => void;
   conflictFixes?: Record<string, string>;
@@ -50,6 +59,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
   classes,
   teachers,
   subjects,
+  rooms = [],
   onJumpToClassInSchedule,
   onRequestConflictFix,
   conflictFixes = {},
@@ -57,13 +67,16 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
   settings
 }) => {
   const { isDark } = useThemeMode();
-  const bellPeriods = useMemo(() => buildBellSchedule(settings || storage.getSettings()).periods, [settings]);
+  const effectiveSettings = useMemo(() => settings || storage.getSettings(), [settings]);
+  const bellPeriods = useMemo(() => buildBellSchedule(effectiveSettings).periods, [effectiveSettings]);
 
   const [liveTarget, setLiveTarget] = useState<'PUBLISHED' | 'DRAFT'>(() => (hasDraft && draftGrid ? 'DRAFT' : 'PUBLISHED'));
   const [filterKind, setFilterKind] = useState<ConflictFilterKind>('ALL');
   const [barGroupMode, setBarGroupMode] = useState<'DAY' | 'CLASS'>('DAY');
   const [selectedSlot, setSelectedSlot] = useState<{ day: number; period: number } | null>(null);
   const [selectedClassFilter, setSelectedClassFilter] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const inspectorRef = useRef<HTMLDivElement>(null);
 
   const activeLiveGrid = useMemo(() => {
     if (liveTarget === 'DRAFT' && draftGrid) return draftGrid;
@@ -76,9 +89,11 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
         activeLiveGrid,
         classes,
         teachers,
-        subjects
+        subjects,
+        rooms,
+        effectiveSettings
       ),
-    [activeLiveGrid, classes, teachers, subjects]
+    [activeLiveGrid, classes, teachers, subjects, rooms, effectiveSettings]
   );
 
   // Filtered counts & items based on category + optional class filter
@@ -86,16 +101,11 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
     if (filterKind === 'INTER_CLASH') return bucket.interclashCount;
     if (filterKind === 'EXTRA_CLASH') return bucket.extraclashTeacherCount + bucket.extraclashSubjectCount;
     if (filterKind === 'ROOM_CLASH') return bucket.roomClashCount;
-    if (filterKind === 'BALANCE') return bucket.warningCount;
-    return bucket.totalIssues;
+    return bucket.totalCritical;
   };
 
   const filterBucketCriticalCount = (bucket: SlotConflictBucket): number => {
-    if (filterKind === 'INTER_CLASH') return bucket.interclashCount;
-    if (filterKind === 'EXTRA_CLASH') return bucket.extraclashTeacherCount + bucket.extraclashSubjectCount;
-    if (filterKind === 'ROOM_CLASH') return bucket.roomClashCount;
-    if (filterKind === 'BALANCE') return 0;
-    return bucket.totalCritical;
+    return filterBucketCount(bucket);
   };
 
   const filteredItems = useMemo(() => {
@@ -111,8 +121,28 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
         i => i.classId === selectedClassFilter || (i.classIds && i.classIds.includes(selectedClassFilter))
       );
     }
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      items = items.filter(i => {
+        const haystack = [
+          i.kindLabel,
+          i.dayLabel,
+          i.periodLabel,
+          i.periodTime,
+          i.plainSummary,
+          i.message,
+          ...i.classNames,
+          ...i.teacherNames,
+          ...i.subjectNames,
+          ...i.roomNames
+        ]
+          .join(' ')
+          .toLowerCase();
+        return haystack.includes(q);
+      });
+    }
     return items;
-  }, [analytics.allItems, selectedSlot, filterKind, selectedClassFilter]);
+  }, [analytics.allItems, selectedSlot, filterKind, selectedClassFilter, searchQuery]);
 
   // --- D3 REFS & CONTAINER WIDTH TRACKING ---
   const heatmapWrapRef = useRef<HTMLDivElement>(null);
@@ -309,11 +339,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
       .text(d => {
         const count = filterBucketCount(d);
         if (count > 0) {
-          const critCount = filterBucketCriticalCount(d);
-          const warnCount = Math.max(0, count - critCount);
-          if (critCount === 0) return `${count} warn`;
-          if (warnCount === 0) return `${count} clash`;
-          return `${critCount}c · ${warnCount}w`;
+          return `${count} clash`;
         }
         if (d.isWorshipSlot) return 'Worship';
         if (!analytics.hasGrid) return '—';
@@ -327,12 +353,18 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
         const relY = wrapRect ? event.clientY - wrapRect.top : 20;
         const count = filterBucketCount(d);
         const lines: string[] = [
-          `Active Lessons: ${d.activeLessonCount} · Distinct Teachers: ${d.distinctTeachersCount}`,
-          `Interclashes: ${d.interclashCount} · Extraclashes: ${d.extraclashTeacherCount + d.extraclashSubjectCount}`,
-          `Venue Clashes: ${d.roomClashCount} · Repeat Warnings: ${d.warningCount}`
+          `${d.activeLessonCount} classes scheduled · ${d.distinctTeachersCount} teachers active`
         ];
+        if (d.totalCritical > 0) {
+          lines.push(
+            `${d.totalCritical} clash${d.totalCritical === 1 ? '' : 'es'} (${d.interclashCount} teacher · ${d.extraclashTeacherCount + d.extraclashSubjectCount} overlap · ${d.roomClashCount} room)`
+          );
+        }
         if (count > 0 && d.items[0]) {
-          lines.push(`Top Issue: ${d.items[0].message}`);
+          lines.push(d.items[0].plainSummary);
+          if (d.items.length > 1) {
+            lines.push(`+ ${d.items.length - 1} more — click this box to view all.`);
+          }
         }
         setTooltip({
           visible: true,
@@ -346,9 +378,13 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
         setTooltip(prev => ({ ...prev, visible: false }));
       })
       .on('click', (_event, d) => {
-        setSelectedSlot(prev =>
-          prev && prev.day === d.day && prev.period === d.period ? null : { day: d.day, period: d.period }
-        );
+        setSelectedSlot(prev => {
+          const next = prev && prev.day === d.day && prev.period === d.period ? null : { day: d.day, period: d.period };
+          if (next) {
+            setTimeout(() => inspectorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 40);
+          }
+          return next;
+        });
       });
   }, [analytics, chartWidths.heatmap, isDark, filterKind, bellPeriods]);
 
@@ -415,18 +451,16 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
             total: c.total
           }));
 
-    const keys = ['interclash', 'extraclash', 'roomClash', 'warning'] as const;
+    const keys = ['interclash', 'extraclash', 'roomClash'] as const;
     const colorMap: Record<(typeof keys)[number], string> = {
       interclash: '#dc2626',
       extraclash: '#ea580c',
-      roomClash: '#7c3aed',
-      warning: '#d97706'
+      roomClash: '#7c3aed'
     };
     const labelMap: Record<(typeof keys)[number], string> = {
-      interclash: 'Interclash',
-      extraclash: 'Extraclash',
-      roomClash: 'Venue Clash',
-      warning: 'Balance Warning'
+      interclash: 'Teacher Double-Booked',
+      extraclash: 'Class Overlap',
+      roomClash: 'Room Clash'
     };
 
     const textMuted = isDark ? '#94a3b8' : '#64748b';
@@ -488,8 +522,8 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
             y: wrapRect ? Math.max(8, event.clientY - wrapRect.top - 12) : 20,
             title: `${d.data.key} · ${labelMap[d.seriesKey]}`,
             lines: [
-              `Interclash: ${d.data.interclash} · Extraclash: ${d.data.extraclash}`,
-              `Venue: ${d.data.roomClash} · Warnings: ${d.data.warning}`
+              `Teacher Double-Booked: ${d.data.interclash} · Class Overlap: ${d.data.extraclash}`,
+              `Room Clash: ${d.data.roomClash}`
             ]
           });
         })
@@ -552,9 +586,9 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
             y: wrapRect ? Math.max(8, event.clientY - wrapRect.top - 12) : 20,
             title: `Class ${d.data.key}`,
             lines: [
-              `Interclash: ${d.data.interclash} · Extraclash: ${d.data.extraclash}`,
-              `Venue: ${d.data.roomClash} · Warnings: ${d.data.warning}`,
-              'Click bar to filter inspector by this class'
+              `Teacher Double-Booked: ${d.data.interclash} · Class Overlap: ${d.data.extraclash}`,
+              `Room Clash: ${d.data.roomClash}`,
+              'Click bar to filter details by this class'
             ]
           });
         })
@@ -688,7 +722,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
           lines: [
             `Avg Active Classes: ${d.avgActiveClasses} (Peak: ${d.maxActiveClasses})`,
             `Avg Distinct Teachers: ${d.avgDistinctTeachers}`,
-            `Critical Clashes: ${d.totalCritical} · Warnings: ${d.warning}`
+            `Clashes: ${d.totalCritical}`
           ]
         });
       })
@@ -712,17 +746,17 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 border-b border-slate-200/70 dark:border-slate-800/70">
         <div>
           <h2 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight text-balance">
-            Conflict Analytics
+            Conflict Analysis
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-x-2">
-            <span>D3 timeslot hotspot visualization</span>
+            <span>See exactly which teacher, class, subject, or room clashes — and how to fix it</span>
             <span aria-hidden="true">·</span>
-            <span>
+            <span className="font-medium text-slate-700 dark:text-slate-300">
               {!analytics.hasGrid
-                ? 'No Timetable Generated Yet'
+                ? 'No Timetable Yet'
                 : liveTarget === 'DRAFT' && draftGrid
-                ? 'Auditing Draft Timetable'
-                : 'Auditing Published Timetable'}
+                ? 'Checking Draft Timetable'
+                : 'Checking Published Timetable'}
             </span>
           </p>
         </div>
@@ -733,7 +767,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setLiveTarget('PUBLISHED')}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-all ${
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
                   liveTarget === 'PUBLISHED'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -744,7 +778,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setLiveTarget('DRAFT')}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-all ${
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
                   liveTarget === 'DRAFT'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -760,7 +794,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
       {/* 4-COLUMN KPI STRIP */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="studio-bento rounded-3xl p-5">
-          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Critical Clashes</div>
+          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Real Clashes</div>
           <div className="mt-2.5 flex items-baseline justify-between">
             <span
               className={`text-3xl font-extrabold font-mono-num ${
@@ -770,16 +804,16 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
               {analytics.totalCritical}
             </span>
             <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              {analytics.totalCritical === 0 ? 'Clear' : `${analytics.affectedSlotsCount} slot(s)`}
+              {analytics.totalCritical === 0 ? 'All Clear' : `${analytics.affectedSlotsCount} period(s)`}
             </span>
           </div>
           <div className="mt-2.5 text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-            {analytics.totalInterclashes} Inter · {analytics.totalExtraclashes} Extra · {analytics.totalRoomClashes} Venue
+            {analytics.totalInterclashes} Teacher · {analytics.totalExtraclashes} Overlap · {analytics.totalRoomClashes} Room
           </div>
         </div>
 
         <div className="studio-bento rounded-3xl p-5">
-          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Peak Contention Slot</div>
+          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Busiest Timeslot</div>
           <div className="mt-2.5 flex items-baseline justify-between gap-2">
             <span className="text-2xl font-extrabold text-slate-900 dark:text-white font-mono-num truncate">
               {analytics.peakContentionSlot ? analytics.peakContentionSlot.label : '—'}
@@ -789,7 +823,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
             </span>
           </div>
           <div className="mt-2.5 text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-            {analytics.totalActiveLessons} total active lessons scanned
+            {analytics.totalActiveLessons} lessons checked
           </div>
         </div>
 
@@ -801,22 +835,20 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
             </span>
             <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 font-mono-num shrink-0">
               {analytics.mostAffectedClass
-                ? analytics.mostAffectedClass.critical > 0
-                  ? `${analytics.mostAffectedClass.total} issue(s)`
-                  : `${analytics.mostAffectedClass.warning} warn(s)`
-                : '0 issues'}
+                ? `${analytics.mostAffectedClass.critical} clash(es)`
+                : '0 clashes'}
             </span>
           </div>
           <div className="mt-2.5 text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-            {analytics.totalWarnings} repeat warning(s) across {analytics.totalClasses} classes
+            Checked across {analytics.totalClasses} classes
           </div>
         </div>
 
         <div className="studio-bento rounded-3xl p-5">
-          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Prevention Engine</div>
+          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Clash Protection</div>
           <div className="mt-2.5 flex items-baseline justify-between gap-2">
             <span className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-400 font-mono-num">
-              5 Guards Active
+              5 Guards On
             </span>
             <div className="w-8 h-8 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
               <ShieldCheck size={17} />
@@ -824,8 +856,8 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
           </div>
           <div className="mt-2.5 text-xs text-slate-500 dark:text-slate-400">
             {teachers.length === 0
-              ? '0 registered teachers · Layout-only mode'
-              : 'Solver · Edit · Swap · Auto-Bind · Publish'}
+              ? 'No teachers registered yet · Class layout check only'
+              : 'Checks teacher, class, subject & room overlaps'}
           </div>
         </div>
       </div>
@@ -837,31 +869,30 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
             <AlertTriangle size={22} />
           </div>
           <h3 className="text-lg font-bold text-slate-900 dark:text-white text-balance">
-            No Generated Timetable Found to Audit
+            No Generated Timetable Found
           </h3>
           <p className="text-sm text-slate-500 dark:text-slate-400 max-w-lg mx-auto">
-            Generate a schedule in Master Schedule to inspect D3 timeslot conflict heatmaps, period contention curves, and slot diagnostics.
+            Generate a schedule in Master Schedule to check for double-booked teachers, overlapping classes, and room clashes.
           </p>
         </div>
       ) : (
         <>
-          {/* CATEGORY FILTER BAR */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* CATEGORY FILTER BAR + SEARCH */}
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
             <div className="studio-segmented flex flex-wrap items-center gap-1 p-1">
               {(
                 [
-                  { id: 'ALL', label: `All Issues (${analytics.totalIssues})` },
-                  { id: 'INTER_CLASH', label: `Interclash (${analytics.totalInterclashes})` },
-                  { id: 'EXTRA_CLASH', label: `Extraclash (${analytics.totalExtraclashes})` },
-                  { id: 'ROOM_CLASH', label: `Venue (${analytics.totalRoomClashes})` },
-                  { id: 'BALANCE', label: `Warnings (${analytics.totalWarnings})` }
+                  { id: 'ALL', label: `All Clashes (${analytics.totalCritical})` },
+                  { id: 'INTER_CLASH', label: `Teacher Double-Booked (${analytics.totalInterclashes})` },
+                  { id: 'EXTRA_CLASH', label: `Class Overlaps (${analytics.totalExtraclashes})` },
+                  { id: 'ROOM_CLASH', label: `Room Clashes (${analytics.totalRoomClashes})` }
                 ] as { id: ConflictFilterKind; label: string }[]
               ).map(tab => (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => setFilterKind(tab.id)}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap shrink-0 font-mono-num ${
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap shrink-0 font-mono-num cursor-pointer ${
                     filterKind === tab.id
                       ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                       : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -872,71 +903,315 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
               ))}
             </div>
 
-            {(selectedSlot || selectedClassFilter) && (
-              <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                {selectedSlot && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 sm:w-64 sm:flex-initial">
+                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                  placeholder="Search teacher, class, subject..."
+                  className="w-full pl-8 pr-8 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                />
+                {searchQuery && (
                   <button
                     type="button"
-                    onClick={() => setSelectedSlot(null)}
-                    className="studio-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-semibold"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                   >
-                    <span>Pinned: {DAYS[selectedSlot.day]} {bellPeriods[selectedSlot.period]?.label}</span>
                     <X size={13} />
                   </button>
                 )}
-                {selectedClassFilter && (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedClassFilter('')}
-                    className="studio-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-semibold"
-                  >
-                    <span>
-                      Class: {classes.find(c => c.id === selectedClassFilter)?.name || selectedClassFilter}
-                    </span>
-                    <X size={13} />
-                  </button>
-                )}
+              </div>
+
+              {selectedSlot && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedSlot(null)}
+                  className="studio-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
+                >
+                  <span>Slot: {DAYS[selectedSlot.day]} {bellPeriods[selectedSlot.period]?.label}</span>
+                  <X size={13} />
+                </button>
+              )}
+              {selectedClassFilter && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedClassFilter('')}
+                  className="studio-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
+                >
+                  <span>Class: {classes.find(c => c.id === selectedClassFilter)?.name || selectedClassFilter}</span>
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* PLAIN-ENGLISH CLASH INSPECTOR */}
+          <div ref={inspectorRef} className="studio-bento rounded-3xl p-4 sm:p-6 scroll-mt-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200/70 dark:border-slate-800/70">
+              <div>
+                <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                  {selectedSlot
+                    ? `${DAYS[selectedSlot.day]} · ${bellPeriods[selectedSlot.period]?.label} (${bellPeriods[selectedSlot.period]?.time})`
+                    : 'Clash Details — Who, Where & How to Fix'}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono-num">
+                  Showing {filteredItems.length} clash{filteredItems.length === 1 ? '' : 'es'}
+                </p>
+              </div>
+            </div>
+
+            {filteredItems.length === 0 ? (
+              <div className="py-12 text-center space-y-2.5">
+                <div className="w-11 h-11 rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto">
+                  <CheckCircle2 size={24} />
+                </div>
+                <div className="text-sm font-bold text-slate-900 dark:text-white">
+                  {searchQuery.trim()
+                    ? `No matches found for "${searchQuery.trim()}"`
+                    : selectedSlot
+                      ? `No clashes in ${DAYS[selectedSlot.day]} ${bellPeriods[selectedSlot.period]?.label}`
+                      : 'Zero clashes found in this view'}
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {searchQuery.trim()
+                    ? 'Try clearing your search or switching category tabs.'
+                    : 'No teacher, class, subject, or room overlaps were detected.'}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4 pt-4">
+                {filteredItems.map(item => {
+                  const aiConflict = toConflictForAI(item);
+                  const isCritical = item.severity === 'CRITICAL';
+                  const badgeStyle =
+                    item.category === 'INTER_CLASH'
+                      ? 'bg-rose-100 text-rose-800 border-rose-200 dark:bg-rose-500/15 dark:text-rose-200 dark:border-rose-500/30'
+                      : item.category === 'EXTRA_CLASH'
+                        ? 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-500/15 dark:text-orange-200 dark:border-orange-500/30'
+                        : item.category === 'ROOM_CLASH'
+                          ? 'bg-violet-100 text-violet-800 border-violet-200 dark:bg-violet-500/15 dark:text-violet-200 dark:border-violet-500/30'
+                          : 'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-500/15 dark:text-amber-200 dark:border-amber-500/30';
+                  const cardBorder =
+                    item.category === 'INTER_CLASH'
+                      ? 'border-rose-200/80 dark:border-rose-900/60'
+                      : item.category === 'EXTRA_CLASH'
+                        ? 'border-orange-200/80 dark:border-orange-900/60'
+                        : item.category === 'ROOM_CLASH'
+                          ? 'border-violet-200/80 dark:border-violet-900/60'
+                          : 'border-amber-200/70 dark:border-amber-900/50';
+                  const fallbackClassId = item.classId || item.classIds?.[0];
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`rounded-2xl border bg-slate-50/70 dark:bg-slate-900/70 p-4 sm:p-5 space-y-4 ${cardBorder}`}
+                    >
+                      {/* Top row: Clash Type + Exact When + AI Suggest Fix */}
+                      <div className="flex flex-col md:flex-row md:items-start justify-between gap-3">
+                        <div className="space-y-2 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-extrabold border ${badgeStyle}`}>
+                              {isCritical ? <AlertTriangle size={12} /> : <Lightbulb size={12} />}
+                              {item.kindLabel}
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-700 dark:text-slate-200 font-mono-num">
+                              <Calendar size={13} className="text-slate-400" />
+                              {item.dayLabel}
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-700 dark:text-slate-200 font-mono-num">
+                              <Clock size={13} className="text-slate-400" />
+                              {item.periodLabel}
+                              {item.periodTime ? ` (${item.periodTime})` : ''}
+                            </span>
+                          </div>
+
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white leading-snug">
+                            {item.plainSummary}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {item.occurrences.length === 0 && fallbackClassId && (
+                            <button
+                              type="button"
+                              onClick={() => onJumpToClassInSchedule(fallbackClassId, liveTarget === 'DRAFT')}
+                              className="studio-btn-ghost px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <span>Open {classes.find(c => c.id === fallbackClassId)?.name || fallbackClassId}</span>
+                              <ArrowRight size={13} />
+                            </button>
+                          )}
+                          {onRequestConflictFix && (
+                            <button
+                              type="button"
+                              onClick={() => onRequestConflictFix(aiConflict)}
+                              disabled={loadingFixId === item.id}
+                              className="studio-btn-ghost px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                            >
+                              {loadingFixId === item.id ? (
+                                <Loader2 size={13} className="animate-spin" />
+                              ) : (
+                                <Sparkles size={13} className="text-blue-600 dark:text-blue-400" />
+                              )}
+                              <span>Suggest Fix</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Quick Who / Where Facts Row */}
+                      <div className="flex flex-wrap gap-2 text-xs">
+                        {item.teacherNames.length > 0 && (
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                            <User size={13} className="text-blue-600 dark:text-blue-400 shrink-0" />
+                            <span className="text-slate-500 dark:text-slate-400 font-semibold">Teacher:</span>
+                            <span className="font-bold text-slate-900 dark:text-white">{item.teacherNames.join(', ')}</span>
+                          </div>
+                        )}
+                        {item.classNames.length > 0 && (
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                            <Users size={13} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
+                            <span className="text-slate-500 dark:text-slate-400 font-semibold">
+                              {item.classNames.length === 1 ? 'Class:' : 'Classes:'}
+                            </span>
+                            <span className="font-bold text-slate-900 dark:text-white">{item.classNames.join(', ')}</span>
+                          </div>
+                        )}
+                        {item.subjectNames.length > 0 && (
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                            <BookOpen size={13} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                            <span className="text-slate-500 dark:text-slate-400 font-semibold">
+                              {item.subjectNames.length === 1 ? 'Subject:' : 'Subjects:'}
+                            </span>
+                            <span className="font-bold text-slate-900 dark:text-white">{item.subjectNames.join(', ')}</span>
+                          </div>
+                        )}
+                        {item.roomNames.length > 0 && (
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                            <DoorOpen size={13} className="text-violet-600 dark:text-violet-400 shrink-0" />
+                            <span className="text-slate-500 dark:text-slate-400 font-semibold">Room:</span>
+                            <span className="font-bold text-slate-900 dark:text-white">{item.roomNames.join(', ')}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Side-by-side Breakdown of Every Conflicting Booking */}
+                      {item.occurrences.length > 0 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                          {item.occurrences.map((occ, idx) => (
+                            <div
+                              key={`${item.id}-occ-${idx}`}
+                              className="rounded-xl bg-white dark:bg-slate-800/90 border border-slate-200/90 dark:border-slate-700 p-3 flex flex-col justify-between gap-2.5"
+                            >
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                                    {occ.className}
+                                  </span>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {occ.isJamb && (
+                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase bg-indigo-600 text-white">
+                                        JAMB
+                                      </span>
+                                    )}
+                                    {occ.isDouble && (
+                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-blue-600 text-white">
+                                        2X
+                                      </span>
+                                    )}
+                                    {occ.isManual && (
+                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+                                        Locked
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="text-xs font-semibold text-slate-700 dark:text-slate-200 truncate">
+                                  {occ.subjectName}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-2 gap-y-0.5">
+                                  {occ.teacherName && <span>{occ.teacherName}</span>}
+                                  {occ.roomName && <span>· {occ.roomName}</span>}
+                                </div>
+                              </div>
+
+                              {occ.classId && (
+                                <button
+                                  type="button"
+                                  onClick={() => onJumpToClassInSchedule(occ.classId!, liveTarget === 'DRAFT')}
+                                  className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-700 dark:bg-slate-700/70 dark:hover:bg-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+                                >
+                                  <span>Open {occ.className.split(' (')[0]}</span>
+                                  <ArrowRight size={12} />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Helpful Action Tip + Free Periods for Double-Booked Teachers */}
+                      <div className="rounded-xl bg-white/80 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/70 px-3.5 py-2.5 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+                        <div className="flex items-start gap-2">
+                          <Lightbulb size={14} className="text-amber-500 shrink-0 mt-0.5" />
+                          <span>
+                            <strong className="text-slate-800 dark:text-slate-100">How to fix: </strong>
+                            {item.howToFix}
+                          </span>
+                        </div>
+                        {item.freePeriodsSameDay.length > 0 && item.teacherNames[0] && (
+                          <div className="flex flex-wrap items-center gap-1.5 pl-5 pt-0.5">
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">
+                              {item.teacherNames[0]} is free on {item.dayLabel}:
+                            </span>
+                            {item.freePeriodsSameDay.map(fp => (
+                              <span
+                                key={fp}
+                                className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30 font-mono-num text-[11px] font-bold"
+                              >
+                                {fp}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {conflictFixes[item.id] && (
+                        <div className="rounded-xl bg-blue-50/90 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/60 p-3.5 text-xs text-slate-800 dark:text-blue-100">
+                          <span className="font-bold text-blue-700 dark:text-blue-300">AI Suggested Fix: </span>
+                          {conflictFixes[item.id]}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
 
-          {/* Honest reassurance banner when there are ZERO critical clashes and only balance warnings */}
-          {analytics.totalCritical === 0 && analytics.totalWarnings > 0 && (
-            <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/30 px-4 py-3.5 flex items-start gap-3 text-xs sm:text-sm text-emerald-900 dark:text-emerald-100">
-              <CheckCircle2 size={18} className="text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-              <div className="space-y-0.5">
-                <div className="font-bold">0 Actual Clashes Found</div>
-                <p className="text-emerald-800/90 dark:text-emerald-200/90 leading-relaxed">
-                  All {analytics.totalWarnings} item(s) below are soft <strong>same-day subject repeat warnings</strong> (not teacher, multi-subject, or venue clashes).
-                  {teachers.length === 0 ? ' Because 0 teachers are registered yet, this is a class layout balance check only.' : ''}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* PRIMARY D3 CHART: WEEKLY TIMESLOT CONFLICT HEATMAP */}
+          {/* WEEKLY TIMESLOT CLASH MAP */}
           <div className="studio-bento rounded-3xl p-4 sm:p-6">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-5">
               <div>
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  Weekly Timeslot Conflict Heatmap (D3 Matrix)
+                  Weekly Timeslot Clash Map
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Hover any cell for class &amp; teacher contention counts. Click a timeslot to pin clashes or warnings in the inspector below.
+                  Hover any box to preview who clashes. Click a box to filter the details above.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 dark:text-slate-300">
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-3 h-3 rounded-sm bg-red-600 inline-block" /> Interclash
+                  <span className="w-3 h-3 rounded-sm bg-red-600 inline-block" /> Teacher Double-Booked
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-3 h-3 rounded-sm bg-orange-600 inline-block" /> Extraclash
+                  <span className="w-3 h-3 rounded-sm bg-orange-600 inline-block" /> Class Overlap
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-3 h-3 rounded-sm bg-violet-600 inline-block" /> Venue
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-3 h-3 rounded-sm bg-amber-500 inline-block" /> Warning
+                  <span className="w-3 h-3 rounded-sm bg-violet-600 inline-block" /> Room Clash
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-3 h-3 rounded-sm bg-slate-200 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 inline-block" /> Clean
@@ -948,13 +1223,13 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
               <svg ref={heatmapSvgRef} className="block w-full" />
               {tooltip.visible && (
                 <div
-                  className="studio-popover pointer-events-none absolute z-30 w-64 sm:w-72 max-w-[calc(100%-1rem)] rounded-2xl p-3.5 text-xs"
+                  className="studio-popover pointer-events-none absolute z-30 w-64 sm:w-80 max-w-[calc(100%-1rem)] rounded-2xl p-3.5 text-xs"
                   style={{ left: Math.max(8, tooltip.x), top: tooltip.y }}
                 >
                   <div className="font-bold text-slate-900 dark:text-white mb-1">{tooltip.title}</div>
-                  <div className="space-y-0.5 text-slate-600 dark:text-slate-300 font-mono-num">
+                  <div className="space-y-1 text-slate-600 dark:text-slate-300">
                     {tooltip.lines.map((line, i) => (
-                      <div key={i}>{line}</div>
+                      <div key={i} className="leading-snug">{line}</div>
                     ))}
                   </div>
                 </div>
@@ -962,28 +1237,26 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
             </div>
           </div>
 
-          {/* SECONDARY D3 CHARTS: STACKED BREAKDOWN + PERIOD CONTENTION */}
+          {/* SECONDARY CHARTS: BREAKDOWN + BUSIEST PERIODS */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* D3 Stacked Bar Chart */}
+            {/* Stacked Bar Chart */}
             <div className="studio-bento rounded-3xl p-4 sm:p-6">
               <div className="flex items-center justify-between gap-3 mb-5">
                 <div>
                   <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                    Conflict Distribution (D3 Stacked Bar)
+                    Clashes by Day or Class
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     {barGroupMode === 'DAY'
-                      ? analytics.totalCritical > 0
-                        ? 'Clashes & balance warnings grouped by weekday'
-                        : 'Balance warnings grouped by weekday (0 critical clashes)'
-                      : 'Top affected classes (click a bar to filter)'}
+                      ? 'Clashes grouped by weekday'
+                      : 'Most affected classes (click a bar to filter)'}
                   </p>
                 </div>
                 <div className="studio-segmented inline-flex items-center p-1">
                   <button
                     type="button"
                     onClick={() => setBarGroupMode('DAY')}
-                    className={`px-3 py-1 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-all ${
+                    className={`px-3 py-1 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
                       barGroupMode === 'DAY'
                         ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                         : 'text-slate-500 dark:text-slate-400'
@@ -994,7 +1267,7 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setBarGroupMode('CLASS')}
-                    className={`px-3 py-1 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-all ${
+                    className={`px-3 py-1 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
                       barGroupMode === 'CLASS'
                         ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                         : 'text-slate-500 dark:text-slate-400'
@@ -1009,139 +1282,25 @@ export const ConflictAnalyticsView: React.FC<ConflictAnalyticsViewProps> = ({
               </div>
             </div>
 
-            {/* D3 Period Contention Pressure Chart */}
-            <div className="studio-bento rounded-3xl p-6">
+            {/* Period Load Chart */}
+            <div className="studio-bento rounded-3xl p-4 sm:p-6">
               <div className="flex items-center justify-between gap-3 mb-5">
                 <div>
                   <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                    Period Contention Curve (P1–P8)
+                    Busiest Periods (P1–P8)
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Average simultaneous classes (sky line) vs. issues (amber = warnings, red = clashes)
+                    Average classes running at once (line) vs. clashes (bars)
                   </p>
                 </div>
-                <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                  Left: Classes · Right: Issues
+                <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num shrink-0">
+                  Left: Classes · Right: Clashes
                 </div>
               </div>
               <div ref={contentionWrapRef} className="relative w-full">
                 <svg ref={contentionSvgRef} className="block w-full" />
               </div>
             </div>
-          </div>
-
-          {/* SLOT DRILLDOWN & PROBLEMATIC AREAS INSPECTOR */}
-          <div className="studio-bento rounded-3xl p-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200/70 dark:border-slate-800/70">
-              <div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  {selectedSlot
-                    ? `Timeslot Drilldown · ${DAYS[selectedSlot.day]} ${bellPeriods[selectedSlot.period]?.label} (${bellPeriods[selectedSlot.period]?.time})`
-                    : analytics.totalCritical > 0
-                      ? 'Problematic Timeslots & Conflict Inspector'
-                      : 'Balance Warnings & Timeslot Inspector'}
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono-num">
-                  Showing {filteredItems.length} item(s) · {filteredItems.filter(i => i.severity === 'CRITICAL').length} critical clash(es) · {filteredItems.filter(i => i.severity === 'WARNING').length} warning(s)
-                </p>
-              </div>
-            </div>
-
-            {filteredItems.length === 0 ? (
-              <div className="py-12 text-center space-y-2.5">
-                <div className="w-11 h-11 rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto">
-                  <CheckCircle2 size={24} />
-                </div>
-                <div className="text-sm font-bold text-slate-900 dark:text-white">
-                  {selectedSlot
-                    ? `No conflicts in ${DAYS[selectedSlot.day]} ${bellPeriods[selectedSlot.period]?.label}`
-                    : 'Zero scheduling conflicts detected in this view'}
-                </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Both Interclash and Extraclash guards are satisfied across all inspected timeslots.
-                </p>
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-200/60 dark:divide-slate-800/60">
-                {filteredItems.map(item => {
-                  const targetClassId = item.classId || item.classIds?.[0];
-                  const aiConflict = toConflictForAI(item);
-                  return (
-                    <div key={item.id} className="py-4 flex flex-col gap-3">
-                      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <span
-                              className={`font-bold ${
-                                item.category === 'INTER_CLASH'
-                                  ? 'text-rose-600 dark:text-rose-400'
-                                  : item.category === 'EXTRA_CLASH'
-                                  ? 'text-orange-600 dark:text-orange-400'
-                                  : item.category === 'ROOM_CLASH'
-                                  ? 'text-violet-600 dark:text-violet-400'
-                                  : 'text-amber-600 dark:text-amber-400'
-                              }`}
-                            >
-                              {item.kindLabel}
-                            </span>
-                            <span aria-hidden="true" className="text-slate-400">·</span>
-                            <span className="font-mono-num font-semibold text-slate-700 dark:text-slate-200">
-                              {DAYS[item.day]} {bellPeriods[item.period]?.label} ({bellPeriods[item.period]?.time})
-                            </span>
-                            {item.classNames.length > 0 && (
-                              <>
-                                <span aria-hidden="true" className="text-slate-400">·</span>
-                                <span className="text-slate-600 dark:text-slate-300">
-                                  Classes: {item.classNames.join(', ')}
-                                </span>
-                              </>
-                            )}
-                          </div>
-                          <p className="text-sm text-slate-700 dark:text-slate-200">{item.message}</p>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          {targetClassId && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onJumpToClassInSchedule(targetClassId, liveTarget === 'DRAFT')
-                              }
-                              className="studio-btn-ghost px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1.5"
-                            >
-                              <span>Inspect in Schedule</span>
-                              <ArrowRight size={13} />
-                            </button>
-                          )}
-                          {onRequestConflictFix && (
-                            <button
-                              type="button"
-                              onClick={() => onRequestConflictFix(aiConflict)}
-                              disabled={loadingFixId === item.id}
-                              className="studio-btn-ghost px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1.5"
-                            >
-                              {loadingFixId === item.id ? (
-                                <Loader2 size={13} className="animate-spin" />
-                              ) : (
-                                <Sparkles size={13} className="text-blue-600 dark:text-blue-400" />
-                              )}
-                              <span>Suggest Fix</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {conflictFixes[item.id] && (
-                        <div className="studio-inset p-3.5 rounded-2xl text-xs text-slate-700 dark:text-slate-200">
-                          <span className="font-bold">Recommended Fix: </span>
-                          {conflictFixes[item.id]}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
           </div>
         </>
       )}

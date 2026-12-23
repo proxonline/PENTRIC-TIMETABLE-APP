@@ -97,7 +97,7 @@ test('buildConflictAnalyticsData maps Interclashes and Extraclashes to exact (da
   assert.equal(summary.matrix[1][0].extraclashSubjectCount, 1);
 });
 
-test('buildConflictAnalyticsData enriches same-day repeat warnings with subject name, periods, and zero critical clashes', () => {
+test('buildConflictAnalyticsData ignores unimportant same-day repeat warnings and reports zero clashes', () => {
   const grid: TimetableGrid = {
     JS3A: {
       1: {
@@ -112,14 +112,40 @@ test('buildConflictAnalyticsData enriches same-day repeat warnings with subject 
   assert.equal(summary.totalInterclashes, 0);
   assert.equal(summary.totalExtraclashes, 0);
   assert.equal(summary.totalRoomClashes, 0);
-  assert.equal(summary.totalWarnings, 1);
+  assert.equal(summary.totalWarnings, 0);
+  assert.equal(summary.totalIssues, 0);
+  assert.equal(summary.allItems.length, 0);
+});
 
-  const warningItem = summary.allItems[0];
-  assert.equal(warningItem.severity, 'WARNING');
-  assert.equal(warningItem.category, 'BALANCE');
-  assert.deepEqual(warningItem.subjectNames, ['Mathematics']);
-  assert.match(warningItem.message, /Mathematics appears 2× on Tuesday/i);
-  assert.match(warningItem.message, /P2, P7/);
-  assert.match(warningItem.message, /not a teacher clash/i);
+test('buildConflictAnalyticsData provides plain-English teacher, class, subject, room, and free-period details', () => {
+  const grid: TimetableGrid = {
+    JS1A: {
+      2: {
+        3: { subjectId: 'math_jss', teacherId: 't1', teacherIds: ['t1'], roomId: 'r1', classId: 'JS1A' }
+      }
+    },
+    JS1B: {
+      2: {
+        3: { subjectId: 'eng_jss', teacherId: 't1', teacherIds: ['t1'], roomId: 'r2', classId: 'JS1B' }
+      }
+    }
+  };
+  const rooms = [
+    { id: 'r1', name: 'Block A Room 1', type: 'CLASSROOM' as const, capacity: 40 },
+    { id: 'r2', name: 'Block B Room 3', type: 'CLASSROOM' as const, capacity: 40 }
+  ];
+
+  const summary = buildConflictAnalyticsData(grid, ALL_CLASSES.slice(0, 4), sampleTeachers, ALL_SUBJECTS, rooms);
+  const ic = summary.allItems.find(i => i.category === 'INTER_CLASH');
+  assert.ok(ic);
+  assert.equal(ic.kindLabel, 'Teacher Double-Booked');
+  assert.equal(ic.occurrences.length, 2);
+  assert.equal(ic.occurrences[0].teacherName, 'Mr. Adeyemi');
+  assert.equal(ic.occurrences[0].roomName, 'Block A Room 1');
+  assert.equal(ic.occurrences[1].roomName, 'Block B Room 3');
+  assert.match(ic.plainSummary, /Mr\. Adeyemi is scheduled in 2 classes/i);
+  assert.ok(ic.freePeriodsSameDay.includes('P1'));
+  assert.ok(!ic.freePeriodsSameDay.includes('P4'));
+  assert.ok(ic.howToFix.length > 0);
 });
 
