@@ -1655,6 +1655,15 @@ export const storage = {
           if (data.metadata) {
             memSet(KEYS.TIMETABLE_METADATA, JSON.stringify(data.metadata));
           }
+          if (data.jambConfig) {
+            memSet(KEYS.JAMB_CONFIG, JSON.stringify(data.jambConfig));
+          }
+          if (Array.isArray(data.jambSubjects)) {
+            memSet(KEYS.JAMB_SUBJECTS, JSON.stringify(data.jambSubjects));
+          }
+          if (Array.isArray(data.jambAssignments)) {
+            memSet(KEYS.JAMB_ASSIGNMENTS, JSON.stringify(data.jambAssignments));
+          }
           cloud.notify(true);
           return data.timetable;
         }

@@ -184,7 +184,7 @@ export function generatePDF(
         }
 
         if (cellData) {
-          const sub = getSubjectName(cellData.subjectId, subjects);
+          const sub = cellData._displaySubject || getSubjectName(cellData.subjectId, subjects);
           const tName = type === 'CLASS' ? getTeacherNames(cellData, teachers) : (cellData._displayClass ? `Class: ${cellData._displayClass}` : '');
           const roomStr = getRoomName(cellData.roomId, rooms);
           let text = `${sub}${roomStr}`;
@@ -518,7 +518,7 @@ export function generateEntityCSV(
           }
         }
         if (cell) {
-          const sub = getSubjectName(cell.subjectId, subjects);
+          const sub = cell._displaySubject || getSubjectName(cell.subjectId, subjects);
           const detail = type === 'CLASS' ? getTeacherNames(cell, teachers) : getClassName(foundClassId, classes);
           const roomStr = getRoomName(cell.roomId, rooms);
           const content = `${sub}${roomStr}${detail ? ` (${detail})` : ''}`;
@@ -571,7 +571,7 @@ export function generateAllClassesCSV(
           const p = colIdx as number;
           const cell = timetable[cls.id]?.[d]?.[p];
           if (cell) {
-            const sub = getSubjectName(cell.subjectId, subjects);
+            const sub = cell._displaySubject || getSubjectName(cell.subjectId, subjects);
             const tName = getTeacherNames(cell, teachers);
             const roomStr = getRoomName(cell.roomId, rooms);
             const content = `${sub}${roomStr}${tName ? ' (' + tName + ')' : ''}`;
@@ -632,7 +632,7 @@ export function generateAllTeachersCSV(
             if (cId === '_revisionId') continue;
             const cell = timetable[cId]?.[d]?.[p];
             if (cell && (cell.teacherId === t.id || (cell.teacherIds && cell.teacherIds.includes(t.id)))) {
-              const sub = getSubjectName(cell.subjectId, subjects);
+              const sub = cell._displaySubject || getSubjectName(cell.subjectId, subjects);
               const clsName = getClassName(cId, classes);
               const roomStr = getRoomName(cell.roomId, rooms);
               entries.push(`${sub}${roomStr}${clsName ? ` (${clsName})` : ''}`);
@@ -685,7 +685,7 @@ export function generateExcelWorkbook(
             const p = colIdx as number;
             const cell = timetable[cls.id]?.[d]?.[p];
             if (cell) {
-              const sub = getSubjectName(cell.subjectId, subjects);
+              const sub = cell._displaySubject || getSubjectName(cell.subjectId, subjects);
               const tName = getTeacherNames(cell, teachers);
               const roomStr = getRoomName(cell.roomId, rooms);
               row.push(`${sub}${roomStr}${tName ? ' (' + tName + ')' : ''}`);
@@ -734,7 +734,7 @@ export function generateExcelWorkbook(
             }
 
             if (foundCell) {
-              const sub = getSubjectName(foundCell.subjectId, subjects);
+              const sub = foundCell._displaySubject || getSubjectName(foundCell.subjectId, subjects);
               const roomStr = getRoomName(foundCell.roomId, rooms);
               row.push(`${sub}${roomStr} [Class: ${foundClass}]`);
             } else {

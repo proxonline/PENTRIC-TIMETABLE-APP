@@ -1002,12 +1002,55 @@ const PUBLIC_EXPOSED_KEYS = [
   'ota_subjects_v2',
   'ota_rooms',
   'ota_settings_v3',
-  'ota_theme'
+  'ota_theme',
+  'ota_jamb_config_v1',
+  'ota_jamb_subjects_v1',
+  'ota_jamb_assignments_v1'
 ];
+
+function sanitizePublicJambConfig(raw: any) {
+  const cfg = normalizeJambConfig(raw || DEFAULT_JAMB_CONFIG);
+  const { updatedBy: _updatedBy, ...rest } = cfg as any;
+  return rest;
+}
+
+function sanitizePublicJambSubjects(raw: any) {
+  const list = Array.isArray(raw) ? raw : Object.values(raw || {});
+  return list
+    .map((s: any) => normalizeJambSubject(s))
+    .filter((s: any) => Boolean(s))
+    .map((s: any) => {
+      const { notes: _notes, ...rest } = s;
+      return rest;
+    });
+}
+
+function sanitizePublicJambAssignments(raw: any) {
+  const list = Array.isArray(raw) ? raw : Object.values(raw || {});
+  return list
+    .map((a: any) => normalizeJambAssignment(a))
+    .filter((a: any) => Boolean(a))
+    .map((a: any) => {
+      const { createdBy: _createdBy, notes: _notes, ...rest } = a;
+      return rest;
+    });
+}
 
 function getPublicKeys(): Record<string, any> {
   const publicKeys: Record<string, any> = {};
   for (const k of PUBLIC_EXPOSED_KEYS) {
+    if (k === 'ota_jamb_config_v1') {
+      publicKeys[k] = sanitizePublicJambConfig(store.keys[k]);
+      continue;
+    }
+    if (k === 'ota_jamb_subjects_v1') {
+      publicKeys[k] = sanitizePublicJambSubjects(store.keys[k]);
+      continue;
+    }
+    if (k === 'ota_jamb_assignments_v1') {
+      publicKeys[k] = sanitizePublicJambAssignments(store.keys[k]);
+      continue;
+    }
     if (store.keys[k] !== undefined) {
       publicKeys[k] = store.keys[k];
     } else if (k === 'ota_timetable_v2') {
@@ -1172,6 +1215,10 @@ function filterPayloadForRole(payload: any, role: string, userId?: string): any 
           const list = Array.isArray(v) ? v : Object.values(v || {});
           filtered[k] = list.filter((n: any) => n && (n.recipientId === 'ALL' || n.recipientId === userId));
         }
+      } else if (k === 'ota_jamb_config_v1') {
+        filtered[k] = isTeacher ? v : sanitizePublicJambConfig(v);
+      } else if (k === 'ota_jamb_subjects_v1') {
+        filtered[k] = isTeacher ? v : sanitizePublicJambSubjects(v);
       } else if (k === 'ota_jamb_assignments_v1') {
         if (isTeacher && userId) {
           const rawAssignments = (Array.isArray(v) ? v : Object.values(v || {}))
@@ -1188,6 +1235,8 @@ function filterPayloadForRole(payload: any, role: string, userId?: string): any 
             assignments: rawAssignments,
             regularGrid: store.keys['ota_timetable_v2']
           });
+        } else {
+          filtered[k] = sanitizePublicJambAssignments(v);
         }
       } else if (PUBLIC_EXPOSED_KEYS.includes(k) || isTeacher) {
         filtered[k] = v;
@@ -4707,7 +4756,10 @@ app.get('/api/public/timetable', (req, res) => {
     schools: store.keys['ota_schools_v1'] || [],
     classes: store.keys['ota_classes'] || [],
     subjects: store.keys['ota_subjects_v2'] || [],
-    rooms: store.keys['ota_rooms'] || []
+    rooms: store.keys['ota_rooms'] || [],
+    jambConfig: sanitizePublicJambConfig(store.keys['ota_jamb_config_v1']),
+    jambSubjects: sanitizePublicJambSubjects(store.keys['ota_jamb_subjects_v1']),
+    jambAssignments: sanitizePublicJambAssignments(store.keys['ota_jamb_assignments_v1'])
   });
 });
 

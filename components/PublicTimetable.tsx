@@ -3,13 +3,16 @@ import { storage } from '../services/storage';
 import { buildBellSchedule } from '../services/bellSchedule';
 import { generatePDF, generateEntityCSV } from '../services/export_utils';
 import { exportTimetableElementAsPng } from '../services/imageExport';
-import { AppSettings, Class, Room, Subject, Teacher, TimetableGrid as TGridType } from '../types';
+import { AppSettings, Class, JambAssignment, JambConfig, JambSubject, Room, Subject, Teacher, TimetableGrid as TGridType } from '../types';
 import { ALL_SUBJECTS, DAYS } from '../constants';
+import { projectJambOntoClassGrid } from '../services/jamb';
 import { Calendar, School, ArrowLeft, Search, Clock, Sparkles, UserCheck, ShieldCheck, QrCode, X, Download, FileText, ClipboardList, Image as ImageIcon, ChevronDown } from 'lucide-react';
 import QRCode from 'qrcode';
 import html2canvas from 'html2canvas';
 import { ThemeToggle } from './ThemeToggle';
 import { ClassSelectMenu } from './ClassSelectMenu';
+
+const PUBLIC_TIMETABLE_QR_URL = 'https://pentric.onrender.com';
 
 interface Props {
   onBackToLogin: () => void;
@@ -34,6 +37,9 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
   const [teachers, setTeachers] = useState<Teacher[]>(() => storage.getTeachers());
   const [rooms, setRooms] = useState<Room[]>(() => storage.getRooms());
   const [settings, setSettings] = useState<AppSettings>(() => storage.getSettings());
+  const [jambConfig, setJambConfig] = useState<JambConfig>(() => storage.getJambConfig());
+  const [jambSubjects, setJambSubjects] = useState<JambSubject[]>(() => storage.getJambSubjects());
+  const [jambAssignments, setJambAssignments] = useState<JambAssignment[]>(() => storage.getJambAssignments());
   const [selectedClassId, setSelectedClassId] = useState<string>('');
   const [grid, setGrid] = useState<TGridType | null>(null);
   const [meta, setMeta] = useState(() => storage.getTimetableMetadata());
@@ -54,6 +60,9 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
     let vGrid = storage.getKeyVersion(K.TIMETABLE);
     let vMeta = storage.getKeyVersion(K.TIMETABLE_METADATA);
     let vSettings = storage.getKeyVersion(K.SETTINGS);
+    let vJambConfig = storage.getKeyVersion(K.JAMB_CONFIG);
+    let vJambSubjects = storage.getKeyVersion(K.JAMB_SUBJECTS);
+    let vJambAssignments = storage.getKeyVersion(K.JAMB_ASSIGNMENTS);
 
     const clsList = storage.getClasses();
     setClasses(clsList);
@@ -61,6 +70,9 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
     setTeachers(storage.getTeachers());
     setRooms(storage.getRooms());
     setSettings(storage.getSettings());
+    setJambConfig(storage.getJambConfig());
+    setJambSubjects(storage.getJambSubjects());
+    setJambAssignments(storage.getJambAssignments());
     if (clsList && clsList.length > 0 && clsList[0]?.id) {
       setSelectedClassId(clsList[0].id);
     }
@@ -75,6 +87,9 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
       const nextRooms = storage.getKeyVersion(K.ROOMS);
       const nextMeta = storage.getKeyVersion(K.TIMETABLE_METADATA);
       const nextSettings = storage.getKeyVersion(K.SETTINGS);
+      const nextJambConfig = storage.getKeyVersion(K.JAMB_CONFIG);
+      const nextJambSubjects = storage.getKeyVersion(K.JAMB_SUBJECTS);
+      const nextJambAssignments = storage.getKeyVersion(K.JAMB_ASSIGNMENTS);
       if (nextGrid !== vGrid) {
         vGrid = nextGrid;
         setGrid(storage.getTimetable());
@@ -103,6 +118,18 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
         vSettings = nextSettings;
         setSettings(storage.getSettings());
       }
+      if (nextJambConfig !== vJambConfig) {
+        vJambConfig = nextJambConfig;
+        setJambConfig(storage.getJambConfig());
+      }
+      if (nextJambSubjects !== vJambSubjects) {
+        vJambSubjects = nextJambSubjects;
+        setJambSubjects(storage.getJambSubjects());
+      }
+      if (nextJambAssignments !== vJambAssignments) {
+        vJambAssignments = nextJambAssignments;
+        setJambAssignments(storage.getJambAssignments());
+      }
     });
     return () => { unsub(); };
   }, []);
@@ -120,7 +147,7 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
 
   useEffect(() => {
     if (showQRModal && canvasRef.current) {
-      QRCode.toCanvas(canvasRef.current, window.location.href, { width: 220, margin: 2 }).catch(() => {});
+      QRCode.toCanvas(canvasRef.current, PUBLIC_TIMETABLE_QR_URL, { width: 220, margin: 2 }).catch(() => {});
     }
   }, [showQRModal]);
 
@@ -138,17 +165,35 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
     return s ? s.name : id;
   };
 
+  const roomMap = useMemo(() => {
+    const map = new Map<string, Room>();
+    for (const r of rooms) map.set(r.id, r);
+    return map;
+  }, [rooms]);
+
+  const projectedGrid = useMemo(() => {
+    if (!jambConfig.enabled || jambAssignments.length === 0) return grid;
+    return projectJambOntoClassGrid({
+      baseGrid: grid,
+      config: jambConfig,
+      jambSubjects,
+      assignments: jambAssignments,
+      classes,
+      settings,
+    });
+  }, [grid, jambConfig, jambSubjects, jambAssignments, classes, settings]);
+
   const selectedClass = useMemo(() => classes.find(c => c.id === selectedClassId), [classes, selectedClassId]);
-  const classData = grid && selectedClassId ? grid[selectedClassId] : null;
+  const classData = projectedGrid && selectedClassId ? projectedGrid[selectedClassId] : null;
   const bellSchedule = useMemo(() => buildBellSchedule(settings), [settings]);
   const gridColumns = bellSchedule.columns;
   const displaySchoolName = settings.schoolName || currentSchool.name;
 
   const handleDownloadPDF = () => {
-    if (!grid || !selectedClassId) return;
+    if (!projectedGrid || !selectedClassId) return;
     setShowDownloadMenu(false);
     generatePDF(
-      grid,
+      projectedGrid,
       selectedClassId,
       'CLASS',
       displaySchoolName,
@@ -162,10 +207,10 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
   };
 
   const handleDownloadCSV = () => {
-    if (!grid || !selectedClassId) return;
+    if (!projectedGrid || !selectedClassId) return;
     setShowDownloadMenu(false);
     generateEntityCSV(
-      grid,
+      projectedGrid,
       selectedClassId,
       'CLASS',
       displaySchoolName,
@@ -390,22 +435,48 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
                       }
 
                       const cell = classData?.[d]?.[col.index!];
-                      const subName = cell ? getSubjectName(cell.subjectId) : '';
-                      const styleClass = cell && SUBJECT_COLORS[cell.subjectId] ? SUBJECT_COLORS[cell.subjectId] : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700';
+                      const isJambCell = Boolean(cell?.isJamb);
+                      const isJambSharedCell = Boolean(cell?.isJambShared);
+                      const subName = cell ? (cell._displaySubject || getSubjectName(cell.subjectId)) : '';
+                      const roomLabel = cell?.roomId ? (roomMap.get(cell.roomId)?.name || cell.roomId) : '';
+                      const sharedLabel = isJambSharedCell
+                        ? (cell?.sharedClassNames?.join(' + ') || cell?._displayClass || '')
+                        : '';
+                      const styleClass = isJambCell
+                        ? isJambSharedCell
+                          ? 'bg-violet-50 dark:bg-[#26163a] text-violet-950 dark:text-violet-100 border-violet-300 dark:border-violet-400/60'
+                          : 'bg-indigo-50 dark:bg-[#12203b] text-indigo-950 dark:text-indigo-100 border-indigo-300 dark:border-indigo-400/60'
+                        : (cell && SUBJECT_COLORS[cell.subjectId] ? SUBJECT_COLORS[cell.subjectId] : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700');
 
                       return (
                         <td key={i} className={`p-2 border-r border-slate-100 dark:border-slate-800 h-20 text-center relative last:border-r-0 ${d < DAYS.length - 1 ? 'border-b' : ''}`}>
                           {cell ? (
-                            <div className={`min-h-20 h-full w-full rounded-lg p-2 border flex flex-col justify-between gap-1 ${
-                              cell.subjectId === 'FREE' ? 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500' : styleClass
-                            }`}>
-                              {(cell.isDouble || (cell.isSubstitute && cell.subjectId !== 'FREE' && cell.subjectId !== 'WORSHIP')) && (
-                                <div className="flex items-center justify-between gap-1 min-h-[16px]">
-                                  {cell.isDouble ? (
+                            <div
+                              title={
+                                isJambCell
+                                  ? `${subName}${sharedLabel ? ` (Shared: ${sharedLabel})` : ''}${cell.jambTimeLabel ? ` • ${cell.jambTimeLabel}` : ''}`
+                                  : undefined
+                              }
+                              className={`min-h-20 h-full w-full rounded-lg p-2 border flex flex-col justify-between gap-1 ${
+                                cell.subjectId === 'FREE' ? 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500' : styleClass
+                              }`}
+                            >
+                              {(isJambCell || cell.isDouble || (cell.isSubstitute && cell.subjectId !== 'FREE' && cell.subjectId !== 'WORSHIP')) && (
+                                <div className="flex items-center justify-center flex-wrap gap-1 min-h-[16px]">
+                                  {isJambCell && (
+                                    <span
+                                      className={`text-[8px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded text-white shrink-0 ${
+                                        isJambSharedCell ? 'bg-violet-600' : 'bg-indigo-600'
+                                      }`}
+                                    >
+                                      {isJambSharedCell ? 'JAMB • Shared' : 'JAMB'}
+                                    </span>
+                                  )}
+                                  {cell.isDouble && (
                                     <span className="bg-blue-600 text-white text-[8px] font-bold px-1 rounded shrink-0">
                                       2X
                                     </span>
-                                  ) : <span />}
+                                  )}
                                   {cell.isSubstitute && cell.subjectId !== 'FREE' && cell.subjectId !== 'WORSHIP' && (
                                     <span className="inline-flex items-center gap-0.5 bg-amber-500 text-white text-[8px] font-bold px-1.5 py-0.5 rounded-md truncate max-w-full" title="Substitute Assigned">
                                       <UserCheck className="w-2.5 h-2.5 shrink-0" /> substitute today
@@ -416,6 +487,11 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
                               <div className="font-extrabold text-[12px] leading-tight truncate my-auto">
                                 {subName}
                               </div>
+                              {(sharedLabel || roomLabel) && (
+                                <div className="text-[9px] font-semibold opacity-85 truncate">
+                                  {sharedLabel || roomLabel}
+                                </div>
+                              )}
                             </div>
                           ) : (
                             <div className="h-full w-full rounded-lg border border-dashed border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-300 dark:text-slate-600">
@@ -452,7 +528,7 @@ export const PublicTimetable: React.FC<Props> = ({ onBackToLogin }) => {
             <div className="p-4 bg-white rounded-xl border border-slate-200 inline-block mb-6">
               <canvas ref={canvasRef} className="mx-auto rounded-lg"></canvas>
             </div>
-            <p className="text-[11px] text-slate-400 font-mono break-all">{window.location.href}</p>
+            <p className="text-[11px] text-slate-400 font-mono break-all">{PUBLIC_TIMETABLE_QR_URL}</p>
           </div>
         </div>
       )}
