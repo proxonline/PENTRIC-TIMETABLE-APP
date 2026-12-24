@@ -7,6 +7,7 @@ import {
   findTimetableClashes
 } from './clashDetection';
 import { detectGridConflicts } from './generator';
+import { buildPersonalTeacherTimetable } from './teacherDashboardUtils';
 
 export type ConflictFilterKind = 'ALL' | 'INTER_CLASH' | 'EXTRA_CLASH' | 'ROOM_CLASH';
 
@@ -446,6 +447,125 @@ export function buildConflictAnalyticsData(
       cs.total += 1;
     }
   });
+
+  // 1b. Declared-Subject Schedule Clashes (open/clash-blocked slots from teachers' classSubjects/subjectsTaught
+  // that auto-bind skipped to avoid double-booking, which teachers still see in red on My Timetable)
+  const seenInterKeys = new Set<string>(
+    allItems
+      .filter(i => i.category === 'INTER_CLASH')
+      .map(i => `${i.day}::${i.period}::${i.teacherId || ''}`)
+  );
+
+  for (const t of teachers) {
+    if (!t || !t.id) continue;
+    if (
+      t.isApproved === false ||
+      t.approvalStatus === 'PENDING' ||
+      t.approvalStatus === 'REJECTED' ||
+      (t as any).isDisabled === true ||
+      (t as any).status === 'DISABLED' ||
+      t.isCompleted === false
+    ) {
+      continue;
+    }
+
+    const personalResult = buildPersonalTeacherTimetable({
+      teacherId: t.id,
+      teacher: t,
+      grid,
+      configuredSubjects: effectiveSubjects,
+      configuredClasses: effectiveClasses,
+      allTeachers: teachers,
+      settings
+    });
+
+    for (const clash of personalResult.clashes) {
+      if (!clash.kinds.includes('INTER_CLASH')) continue;
+      const dedupeKey = `${clash.dayIndex}::${clash.periodIndex}::${t.id}`;
+      if (seenInterKeys.has(dedupeKey)) continue;
+      seenInterKeys.add(dedupeKey);
+
+      const dayLabel = DAYS[clash.dayIndex] || clash.dayName || `Day ${clash.dayIndex + 1}`;
+      const pLabel = periodLabels[clash.periodIndex] || clash.periodLabel || `P${clash.periodIndex + 1}`;
+      const pTime = periodTimes[clash.periodIndex] || '';
+
+      const occurrences: ConflictOccurrence[] = clash.occurrences.map(occ => {
+        const rawCell = grid[occ.classId]?.[clash.dayIndex]?.[clash.periodIndex];
+        const entries = Array.isArray(rawCell) ? rawCell : rawCell ? [rawCell] : [];
+        const matchedEntry = entries.find((e: any) => e && e.subjectId === occ.subjectId) || entries[0];
+        const isBound = matchedEntry ? extractUniqueCellTeacherIds(matchedEntry).includes(t.id) : false;
+        const rId =
+          typeof matchedEntry?.roomId === 'string' && matchedEntry.roomId.trim()
+            ? matchedEntry.roomId.trim()
+            : undefined;
+        return {
+          classId: occ.classId,
+          className: occ.className,
+          subjectId: occ.subjectId,
+          subjectName: occ.subjectName,
+          teacherId: t.id,
+          teacherName: isBound ? t.name : `${t.name} (declared — not yet assigned)`,
+          roomId: rId,
+          roomName: resolveRoomName(rId, rooms),
+          isDouble: Boolean(matchedEntry?.isDouble),
+          isJamb: Boolean(matchedEntry?.isJamb),
+          isManual: Boolean(matchedEntry?.isManual)
+        };
+      });
+
+      const uniqueClassIds = Array.from(new Set(occurrences.map(o => o.classId).filter((id): id is string => Boolean(id))));
+      const classNames = Array.from(new Set(occurrences.map(o => o.className)));
+      const subjectNames = Array.from(new Set(occurrences.map(o => o.subjectName).filter(Boolean)));
+      const roomNames = Array.from(new Set(occurrences.map(o => o.roomName).filter((r): r is string => Boolean(r))));
+      const freePeriodsSameDay = getTeacherFreePeriodsForDay(grid, gridClassIds, t.id, clash.dayIndex, periodsCount, periodLabels);
+
+      const occSummary = occurrences.map(o => `${o.className} (${o.subjectName}${o.roomName ? ` · ${o.roomName}` : ''})`);
+      const plainSummary = `${t.name} has a clash across ${classNames.length} classes at the same time: ${formatList(occSummary)}.`;
+      const howToFix =
+        freePeriodsSameDay.length > 0
+          ? `Move one of these lessons to a free ${dayLabel} period for ${t.name} (e.g. ${freePeriodsSameDay.slice(0, 4).join(', ')}), assign another teacher, or ask ${t.name} to update their selected classes/subjects.`
+          : `Move one of these lessons to another day/period, assign a different teacher, or have ${t.name} update their selected classes/subjects.`;
+
+      const item: SlotConflictItem = {
+        id: `inter-declared-${clash.dayIndex}-${clash.periodIndex}-${t.id}`,
+        category: 'INTER_CLASH',
+        kindLabel: 'Teacher Schedule Clash',
+        severity: 'CRITICAL',
+        day: clash.dayIndex,
+        period: clash.periodIndex,
+        dayLabel,
+        periodLabel: pLabel,
+        periodTime: pTime,
+        classIds: uniqueClassIds,
+        classNames,
+        teacherId: t.id,
+        teacherIds: [t.id],
+        teacherNames: [t.name],
+        roomNames,
+        subjectNames,
+        occurrences,
+        freePeriodsSameDay,
+        plainSummary,
+        howToFix,
+        message: clash.messages.join(' ')
+      };
+      allItems.push(item);
+
+      const bucket = matrix[clash.dayIndex]?.[clash.periodIndex];
+      if (bucket) {
+        bucket.interclashCount += 1;
+        bucket.totalCritical += 1;
+        bucket.totalIssues += 1;
+        bucket.items.push(item);
+      }
+      for (const cId of uniqueClassIds) {
+        const cs = ensureClassSummary(cId);
+        cs.interclash += 1;
+        cs.critical += 1;
+        cs.total += 1;
+      }
+    }
+  }
 
   // 2. Extraclash Multi-Teacher (2+ teachers in the same class slot)
   clashReport.extraclashMultiTeacher.forEach((ec, idx) => {

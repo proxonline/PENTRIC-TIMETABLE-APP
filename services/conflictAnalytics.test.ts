@@ -149,3 +149,56 @@ test('buildConflictAnalyticsData provides plain-English teacher, class, subject,
   assert.ok(ic.howToFix.length > 0);
 });
 
+test('buildConflictAnalyticsData detects clashes between bound slots and open declared-subject slots without duplicating bound clashes', () => {
+  const teachers: Teacher[] = [
+    {
+      id: 't_ab',
+      name: 'Abdulmalik',
+      username: 'abdul',
+      recoveryCode: 'R3',
+      subjectsTaught: ['math_jss', 'eng_jss'],
+      assignedClasses: ['JS1A', 'JS1B'],
+      classSubjects: {
+        JS1A: ['math_jss'],
+        JS1B: ['eng_jss'],
+      },
+      availability: {},
+      isCompleted: true,
+      isApproved: true,
+      approvalStatus: 'APPROVED',
+    },
+  ];
+
+  const grid: TimetableGrid = {
+    JS1A: {
+      0: {
+        0: { subjectId: 'math_jss', teacherId: 't_ab', teacherIds: ['t_ab'], classId: 'JS1A' },
+        // Bound clash on Mon P2 (also bound in JS1B Mon P2) -> must appear only ONCE
+        1: { subjectId: 'math_jss', teacherId: 't_ab', teacherIds: ['t_ab'], classId: 'JS1A' },
+      },
+    },
+    JS1B: {
+      0: {
+        // Open unassigned slot matching t_ab's classSubjects['JS1B'] at Mon P1 -> clash-blocked by auto-bind!
+        0: { subjectId: 'eng_jss', teacherId: '', teacherIds: [], classId: 'JS1B' },
+        1: { subjectId: 'eng_jss', teacherId: 't_ab', teacherIds: ['t_ab'], classId: 'JS1B' },
+      },
+    },
+  };
+
+  const summary = buildConflictAnalyticsData(grid, ALL_CLASSES.slice(0, 4), teachers, ALL_SUBJECTS);
+  assert.equal(summary.totalInterclashes, 2);
+  assert.equal(summary.totalCritical, 2);
+  assert.equal(summary.matrix[0][0].interclashCount, 1);
+  assert.equal(summary.matrix[0][1].interclashCount, 1);
+
+  const declaredClash = summary.allItems.find(i => i.day === 0 && i.period === 0);
+  assert.ok(declaredClash);
+  assert.equal(declaredClash.kindLabel, 'Teacher Schedule Clash');
+  assert.match(declaredClash.plainSummary, /Abdulmalik has a clash across 2 classes/i);
+  assert.ok(declaredClash.occurrences.some(o => o.classId === 'JS1A' && o.teacherName === 'Abdulmalik'));
+  assert.ok(declaredClash.occurrences.some(o => o.classId === 'JS1B' && /declared/i.test(o.teacherName || '')));
+  assert.ok(declaredClash.freePeriodsSameDay.includes('P3'));
+});
+
+

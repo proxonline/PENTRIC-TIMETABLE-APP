@@ -226,3 +226,130 @@ test('bindTeacherToTimetableGrid claims manual TBD (SYSTEM) subject slots while 
   });
   assert.equal(summary.totalPeriods, 2);
 });
+
+test('bindTeacherToTimetableGrid unbinds removed classes/subjects even on manual/locked cells while keeping cell subject, co-teachers, FREE, WORSHIP, and JAMB intact', () => {
+  const grid: TimetableGrid = {
+    // Removed class with manual locked cell -> teacher MUST be detached, subject/room/lock kept
+    SS1A1: {
+      0: {
+        1: { subjectId: 'chem_sci', teacherId: 'tch_u1', teacherIds: ['tch_u1'], teacherName: 'Oyalowo Uthman', roomId: 'lab1', isManual: true } as any,
+        6: { subjectId: 'WORSHIP', teacherId: 'tch_u1', teacherIds: ['tch_u1'], isManual: true } as any,
+      },
+    },
+    // Removed class with co-teacher -> only tch_u1 removed, co-teacher preserved
+    SS1A3: {
+      1: {
+        6: { subjectId: 'fur_sci', teacherId: 'tch_u1', teacherIds: ['tch_u1', 'tch_jimmy'], teacherName: 'Oyalowo Uthman / Jimmy', isManual: true } as any,
+      },
+    },
+    // Kept class: kept subject stays, unchecked subject detached, newly picked open slot at freed Mon P2 binds cleanly
+    SS3A1: {
+      0: {
+        1: { subjectId: 'dgt_sci', teacherId: '', teacherIds: [] },
+      },
+      1: {
+        6: { subjectId: 'fur_sci', teacherId: 'tch_u1', teacherIds: ['tch_u1'], teacherName: 'Oyalowo Uthman', isManual: true } as any,
+        7: { subjectId: 'chem_sci', teacherId: 'tch_u1', teacherIds: ['tch_u1'], teacherName: 'Oyalowo Uthman', isManual: true } as any,
+      },
+      2: {
+        0: { subjectId: 'math_sci', teacherId: 'tch_u1', teacherIds: ['tch_u1'], isJamb: true } as any,
+      },
+    },
+  };
+
+  const teacher = makeTeacher({
+    id: 'tch_u1',
+    name: 'Oyalowo Uthman',
+    assignedClasses: ['SS3A1'],
+    subjectsTaught: ['fur_sci', 'dgt_sci'],
+    classSubjects: { SS3A1: ['fur_sci', 'dgt_sci'] },
+    isCompleted: true,
+  });
+
+  const res = bindTeacherToTimetableGrid({
+    teacher,
+    grid,
+    subjects: ALL_SUBJECTS,
+    classes: ALL_CLASSES,
+    unbindRemovedSlots: true,
+    allTeachers: [
+      { id: 'tch_u1', name: 'Oyalowo Uthman' },
+      { id: 'tch_jimmy', name: 'Jimmy' },
+    ],
+  });
+
+  assert.equal(res.updated, true);
+  assert.equal(res.unboundSlotsCount, 3); // SS1A1 chem, SS1A3 fur_sci, SS3A1 chem
+  assert.equal(res.boundSlotsCount, 1); // SS3A1 Mon P2 dgt_sci (freed from SS1A1 Mon P2!)
+
+  // SS1A1 manual cell detached, subject/room/lock preserved
+  assert.equal(res.grid.SS1A1[0][1]?.teacherId, '');
+  assert.deepEqual(res.grid.SS1A1[0][1]?.teacherIds, []);
+  assert.equal((res.grid.SS1A1[0][1] as any)?.teacherName, 'Unassigned');
+  assert.equal(res.grid.SS1A1[0][1]?.subjectId, 'chem_sci');
+  assert.equal(res.grid.SS1A1[0][1]?.roomId, 'lab1');
+  assert.equal(res.grid.SS1A1[0][1]?.isManual, true);
+
+  // WORSHIP untouched
+  assert.equal(res.grid.SS1A1[0][6]?.teacherId, 'tch_u1');
+
+  // Co-teacher preserved in SS1A3
+  assert.equal(res.grid.SS1A3[1][6]?.teacherId, 'tch_jimmy');
+  assert.deepEqual(res.grid.SS1A3[1][6]?.teacherIds, ['tch_jimmy']);
+  assert.equal((res.grid.SS1A3[1][6] as any)?.teacherName, 'Jimmy');
+
+  // Freed Mon P2 slot immediately bound to SS3A1 DGT
+  assert.equal(res.grid.SS3A1[0][1]?.teacherId, 'tch_u1');
+  assert.deepEqual(res.grid.SS3A1[0][1]?.teacherIds, ['tch_u1']);
+
+  // Kept subject in SS3A1 remains bound
+  assert.equal(res.grid.SS3A1[1][6]?.teacherId, 'tch_u1');
+  // Unchecked subject in SS3A1 detached
+  assert.equal(res.grid.SS3A1[1][7]?.teacherId, '');
+  // JAMB slot untouched
+  assert.equal(res.grid.SS3A1[2][0]?.teacherId, 'tch_u1');
+});
+
+test('bindTeacherToTimetableGrid unbinds all regular slots when teacher explicitly clears all classes with requireNonEmptyClasses=false', () => {
+  const grid: TimetableGrid = {
+    SS1A1: {
+      0: {
+        0: { subjectId: 'phy_sci', teacherId: 'tch_clear', teacherIds: ['tch_clear'], isManual: true },
+      },
+    },
+  };
+
+  const clearedTeacher = makeTeacher({
+    id: 'tch_clear',
+    assignedClasses: [],
+    subjectsTaught: [],
+    classSubjects: {},
+    isCompleted: true,
+  });
+
+  // Safety default leaves slots untouched if classes unexpectedly empty
+  const safeRes = bindTeacherToTimetableGrid({
+    teacher: clearedTeacher,
+    grid,
+    subjects: ALL_SUBJECTS,
+    classes: ALL_CLASSES,
+    unbindRemovedSlots: true,
+    requireNonEmptyClasses: true,
+  });
+  assert.equal(safeRes.updated, false);
+  assert.equal(safeRes.grid.SS1A1[0][0]?.teacherId, 'tch_clear');
+
+  // Explicit profile save clears them cleanly
+  const explicitRes = bindTeacherToTimetableGrid({
+    teacher: clearedTeacher,
+    grid,
+    subjects: ALL_SUBJECTS,
+    classes: ALL_CLASSES,
+    unbindRemovedSlots: true,
+    requireNonEmptyClasses: false,
+  });
+  assert.equal(explicitRes.updated, true);
+  assert.equal(explicitRes.unboundSlotsCount, 1);
+  assert.equal(explicitRes.grid.SS1A1[0][0]?.teacherId, '');
+});
+

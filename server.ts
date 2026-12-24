@@ -45,7 +45,7 @@ import {
   markFirestoreError,
   clearFirestoreQuotaState,
 } from './services/firebaseAdmin';
-import { bindTeacherToTimetableGrid } from './services/teacherAutoBind';
+import { bindTeacherToTimetableGrid, unbindStaleTeacherSlotsFromGrid } from './services/teacherAutoBind';
 import { findTimetableClashes, isPlaceholderOrSystemTeacherId } from './services/clashDetection';
 import {
   DEFAULT_JAMB_CONFIG,
@@ -1733,20 +1733,45 @@ function enqueueTimetableOperation<R>(fn: () => Promise<R>): Promise<R> {
  * on the active published timetable (and active draft, if any) without regenerating a batch.
  * Serialized through enqueueTimetableOperation so concurrent teacher updates never clobber each other.
  */
-async function autoBindTeacherToActiveTimetables(teacher: any): Promise<{
+async function autoBindTeacherToActiveTimetables(
+  teacher: any,
+  options?: {
+    unbindRemovedSlots?: boolean;
+    requireNonEmptyClasses?: boolean;
+    allTeachers?: any[];
+  }
+): Promise<{
   publishedBoundCount: number;
   draftBoundCount: number;
   totalBoundCount: number;
+  publishedUnboundCount: number;
+  draftUnboundCount: number;
+  totalUnboundCount: number;
   changedKeys: Record<string, any>;
 }> {
   if (!teacher || !teacher.id) {
-    return { publishedBoundCount: 0, draftBoundCount: 0, totalBoundCount: 0, changedKeys: {} };
+    return {
+      publishedBoundCount: 0,
+      draftBoundCount: 0,
+      totalBoundCount: 0,
+      publishedUnboundCount: 0,
+      draftUnboundCount: 0,
+      totalUnboundCount: 0,
+      changedKeys: {}
+    };
   }
+
+  const unbindRemovedSlots = options?.unbindRemovedSlots ?? false;
+  const requireNonEmptyClasses = options?.requireNonEmptyClasses ?? true;
+  const rawTeachers = options?.allTeachers ?? store.keys['ota_teachers_v3'];
+  const allTeachers = Array.isArray(rawTeachers) ? rawTeachers : Object.values(rawTeachers || {});
 
   return enqueueTimetableOperation(async () => {
     const changedKeys: Record<string, any> = {};
     let publishedBoundCount = 0;
     let draftBoundCount = 0;
+    let publishedUnboundCount = 0;
+    let draftUnboundCount = 0;
 
     const subjects = Array.isArray(store.keys['ota_subjects_v2'])
       ? store.keys['ota_subjects_v2']
@@ -1761,11 +1786,15 @@ async function autoBindTeacherToActiveTimetables(teacher: any): Promise<{
         teacher,
         grid: pubGrid,
         subjects: subjects as any[],
-        classes: classes as any[]
+        classes: classes as any[],
+        unbindRemovedSlots,
+        requireNonEmptyClasses,
+        allTeachers
       });
-      if (resPub.updated && resPub.boundSlotsCount > 0) {
+      if (resPub.updated && (resPub.boundSlotsCount > 0 || resPub.unboundSlotsCount > 0)) {
         store.keys['ota_timetable_v2'] = resPub.grid;
         publishedBoundCount = resPub.boundSlotsCount;
+        publishedUnboundCount = resPub.unboundSlotsCount;
         changedKeys['ota_timetable_v2'] = resPub.grid;
         try {
           await syncOtaStoreDocToFirestore('ota_timetable_v2', resPub.grid);
@@ -1781,11 +1810,15 @@ async function autoBindTeacherToActiveTimetables(teacher: any): Promise<{
         teacher,
         grid: draftGrid,
         subjects: subjects as any[],
-        classes: classes as any[]
+        classes: classes as any[],
+        unbindRemovedSlots,
+        requireNonEmptyClasses,
+        allTeachers
       });
-      if (resDraft.updated && resDraft.boundSlotsCount > 0) {
+      if (resDraft.updated && (resDraft.boundSlotsCount > 0 || resDraft.unboundSlotsCount > 0)) {
         store.keys['ota_timetable_draft_v1'] = resDraft.grid;
         draftBoundCount = resDraft.boundSlotsCount;
+        draftUnboundCount = resDraft.unboundSlotsCount;
         changedKeys['ota_timetable_draft_v1'] = resDraft.grid;
         try {
           await syncOtaStoreDocToFirestore('ota_timetable_draft_v1', resDraft.grid);
@@ -1799,8 +1832,84 @@ async function autoBindTeacherToActiveTimetables(teacher: any): Promise<{
       publishedBoundCount,
       draftBoundCount,
       totalBoundCount: publishedBoundCount + draftBoundCount,
+      publishedUnboundCount,
+      draftUnboundCount,
+      totalUnboundCount: publishedUnboundCount + draftUnboundCount,
       changedKeys
     };
+  });
+}
+
+async function reconcileStaleTeacherBindingsOnStartup(): Promise<void> {
+  return enqueueTimetableOperation(async () => {
+    const rawTeachers = store.keys['ota_teachers_v3'];
+    const allTeachers: any[] = Array.isArray(rawTeachers) ? rawTeachers : Object.values(rawTeachers || {});
+    if (allTeachers.length === 0) return;
+
+    const subjects = Array.isArray(store.keys['ota_subjects_v2'])
+      ? store.keys['ota_subjects_v2']
+      : Object.values(store.keys['ota_subjects_v2'] || ALL_SUBJECTS);
+    const classes = Array.isArray(store.keys['ota_classes'])
+      ? store.keys['ota_classes']
+      : Object.values(store.keys['ota_classes'] || ALL_CLASSES);
+
+    const eligibleTeachers = allTeachers.filter(
+      (t: any) =>
+        t &&
+        t.id &&
+        t.isCompleted === true &&
+        t.isApproved !== false &&
+        t.approvalStatus !== 'PENDING' &&
+        t.approvalStatus !== 'REJECTED' &&
+        t.isDisabled !== true &&
+        t.status !== 'DISABLED' &&
+        Array.isArray(t.assignedClasses)
+    );
+
+    const gridKeys: Array<'ota_timetable_v2' | 'ota_timetable_draft_v1'> = [
+      'ota_timetable_v2',
+      'ota_timetable_draft_v1'
+    ];
+    const changedKeys: Record<string, any> = {};
+    let totalDetached = 0;
+
+    for (const gKey of gridKeys) {
+      let currentGrid = store.keys[gKey];
+      if (!currentGrid || typeof currentGrid !== 'object' || Object.keys(currentGrid).length === 0) continue;
+
+      let keyDetached = 0;
+      for (const t of eligibleTeachers) {
+        const res = unbindStaleTeacherSlotsFromGrid({
+          teacher: t,
+          grid: currentGrid,
+          subjects: subjects as any[],
+          classes: classes as any[],
+          allTeachers,
+          requireNonEmptyClasses: true
+        });
+        if (res.updated && res.unboundSlotsCount > 0) {
+          currentGrid = res.grid;
+          keyDetached += res.unboundSlotsCount;
+        }
+      }
+
+      if (keyDetached > 0) {
+        store.keys[gKey] = currentGrid;
+        changedKeys[gKey] = currentGrid;
+        totalDetached += keyDetached;
+        try {
+          await syncOtaStoreDocToFirestore(gKey, currentGrid);
+        } catch (err) {
+          console.warn(`[AutoBind] Startup reconcile failed syncing ${gKey} to Firestore:`, err);
+        }
+      }
+    }
+
+    if (totalDetached > 0) {
+      store.version = Date.now();
+      console.log(`[AutoBind] Reconciled and detached ${totalDetached} stale teacher slot binding(s) on startup.`);
+      broadcastToClients('update', { version: store.version, changedKeys });
+    }
   });
 }
 
@@ -3878,8 +3987,17 @@ app.post('/api/teachers/:id/profile', requireAuth, async (req, res) => {
     store.keys['ota_teachers_v3'] = teacherList;
   }
 
-  // Auto-bind newly completed/updated teacher portfolio to any existing published/draft timetable
-  const bindRes = await autoBindTeacherToActiveTimetables(teacher);
+  // Auto-bind newly completed/updated teacher portfolio and unbind removed classes/subjects
+  const portfolioChanged =
+    assignedClasses !== undefined || classSubjects !== undefined || subjectsTaught !== undefined;
+  const activeTeachersList = Array.isArray(store.keys['ota_teachers_v3'])
+    ? store.keys['ota_teachers_v3']
+    : teacherList;
+  const bindRes = await autoBindTeacherToActiveTimetables(teacher, {
+    unbindRemovedSlots: portfolioChanged,
+    requireNonEmptyClasses: assignedClasses === undefined,
+    allTeachers: activeTeachersList
+  });
 
   store.version = Date.now();
   const sanitized = getSanitizedKeys('ADMIN');
@@ -3900,6 +4018,7 @@ app.post('/api/teachers/:id/profile', requireAuth, async (req, res) => {
     teacher: cleanUpdate,
     version: store.version,
     autoBoundCount: bindRes.publishedBoundCount,
+    unboundCount: bindRes.publishedUnboundCount,
     ...(bindRes.changedKeys['ota_timetable_v2'] ? { timetable: bindRes.changedKeys['ota_timetable_v2'] } : {}),
     ...(bindRes.changedKeys['ota_timetable_draft_v1'] ? { draftTimetable: bindRes.changedKeys['ota_timetable_draft_v1'] } : {})
   });
@@ -5516,7 +5635,11 @@ app.post('/api/sync/update', requireAuth, async (req, res) => {
     for (const tid of updatedTeacherIds) {
       const tObj = allTeachers.find((t: any) => t && t.id === tid);
       if (tObj) {
-        const bindRes = await autoBindTeacherToActiveTimetables(tObj);
+        const bindRes = await autoBindTeacherToActiveTimetables(tObj, {
+          unbindRemovedSlots: tObj.isCompleted === true && Array.isArray(tObj.assignedClasses),
+          requireNonEmptyClasses: true,
+          allTeachers
+        });
         Object.assign(changedKeys, bindRes.changedKeys);
       }
     }
@@ -8947,6 +9070,11 @@ function startServer() {
         }
       }
       await runStartupPreservationAndMigrations(hydrated);
+      if (hydrated) {
+        await reconcileStaleTeacherBindingsOnStartup().catch((err) => {
+          console.warn('[AutoBind] Startup reconciliation skipped:', err);
+        });
+      }
       // Note: scheduleFirestoreListenerReconnect handles quota cooldown (15m) & transient backoff automatically
       if (!hydrated && !hydResult.quotaExceeded && !getFirestoreHealthState().quotaExceeded && !unsubscribeStoreListener) {
         scheduleFirestoreListenerReconnect();
