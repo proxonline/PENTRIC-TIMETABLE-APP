@@ -5453,6 +5453,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                             const teacherScheduleSummary = modalGridWithJamb
                                 ? buildPersonalTeacherTimetable({
                                       teacherId: viewTeacher.id,
+                                      teacher: viewTeacher,
                                       grid: modalGridWithJamb,
                                       configuredSubjects: subjects,
                                       configuredClasses: classes,
@@ -5498,6 +5499,11 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                 </span>
                                             </div>
                                             <div className="text-xs text-slate-400">
+                                                {teacherScheduleSummary?.unlinkedClashCount
+                                                    ? `Bound periods (+${teacherScheduleSummary.unlinkedClashCount} clashing shown in red) · `
+                                                    : teacherScheduleSummary?.unlinkedPeriodsCount
+                                                        ? `Bound periods (+${teacherScheduleSummary.unlinkedPeriodsCount} pending auto-bind) · `
+                                                        : ''}
                                                 Cap: {viewTeacher.maxPeriodsPerWeek || settings.maxWeeklyPeriodsPerTeacher || 30} periods/week (max)
                                             </div>
                                         </div>

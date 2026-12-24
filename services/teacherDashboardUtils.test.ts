@@ -135,3 +135,72 @@ test('buildTeacherScheduleSummary propagates clash markers into Today Agenda ite
   assert.match(summary.todayAgenda[0].subjectName, /Mathematics \/ English Studies/);
   assert.equal(summary.todayAgenda[0].className, 'JSS 1A + JSS 2B');
 });
+
+test('buildPersonalTeacherTimetable surfaces clash-blocked and open declared slots without claiming another teacher slot', () => {
+  const teacher: Teacher = {
+    id: 't1',
+    name: 'Ada Lovelace',
+    username: 'ada',
+    recoveryCode: '111111',
+    subjectsTaught: ['MATH', 'ENG'],
+    assignedClasses: ['c_js1a', 'c_js2b'],
+    classSubjects: {
+      c_js1a: ['MATH'],
+      c_js2b: ['ENG'],
+    },
+    availability: {},
+    isCompleted: true,
+  };
+
+  const grid: TimetableGrid = {
+    c_js1a: {
+      0: {
+        // Bound to t1
+        0: { subjectId: 'MATH', teacherId: 't1', teacherIds: ['t1'], classId: 'c_js1a' },
+      },
+    },
+    c_js2b: {
+      0: {
+        // Unassigned ENG at the same Mon P1 slot -> skipped by auto-bind due to clash, must STILL appear as a clash!
+        0: { subjectId: 'ENG', teacherId: '', teacherIds: [], classId: 'c_js2b' },
+        // Unassigned ENG at Mon P2 -> must appear as pending unbound slot
+        1: { subjectId: 'ENG', teacherId: '', teacherIds: [], classId: 'c_js2b' },
+        // Owned by t2 -> must NOT be claimed onto t1's timetable
+        2: { subjectId: 'ENG', teacherId: 't2', teacherIds: ['t2'], classId: 'c_js2b' },
+      },
+    },
+  };
+
+  const result = buildPersonalTeacherTimetable({
+    teacherId: 't1',
+    teacher,
+    grid,
+    configuredClasses: sampleClasses,
+    configuredSubjects: sampleSubjects,
+    allTeachers: sampleTeachers,
+  });
+
+  // Bound period count stays 1, while both unlinked periods are surfaced
+  assert.equal(result.totalPeriods, 1);
+  assert.equal(result.unlinkedPeriodsCount, 2);
+  assert.equal(result.unlinkedClashCount, 1);
+
+  // Mon P1 shows BOTH clashing subjects with bound slot kept primary
+  const clashCell = result.personalDayGrid[0][0];
+  assert.ok(clashCell);
+  assert.equal(clashCell._realClassId, 'c_js1a');
+  assert.deepEqual(clashCell._clashTypes, ['INTER_CLASH']);
+  assert.equal(clashCell._interclashClasses?.length, 2);
+  assert.equal(clashCell._displaySubject, 'Mathematics / English Studies');
+  assert.equal(clashCell._displayClass, 'JSS 1A + JSS 2B');
+
+  // Mon P2 shows the pending unbound slot cleanly
+  const unboundCell = result.personalDayGrid[0][1];
+  assert.ok(unboundCell);
+  assert.equal(unboundCell._isUnbound, true);
+  assert.equal(unboundCell.subjectId, 'ENG');
+
+  // Mon P3 is owned by t2 and must remain hidden from t1
+  assert.equal(result.personalDayGrid[0][2], null);
+});
+

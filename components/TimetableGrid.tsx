@@ -337,7 +337,7 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                               ? isDark
                                 ? 'bg-[#121a2d] border-white/10 text-slate-400'
                                 : 'bg-slate-50 border-slate-200/70 text-slate-400'
-                              : styleClass
+                              : `${styleClass}${!hasClash && (cell as any)?._isUnbound ? ' border-dashed opacity-90' : ''}`
                           }`}
                         >
                           {cell.isManual && !isWorship && !hasClash && (

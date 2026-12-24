@@ -11,7 +11,11 @@ import {
   TimetableCell,
   TimetableGrid,
 } from '../types';
-import { isSubjectEligibleForClass } from './curriculum_eligibility';
+import {
+  getMaxTeachersPerSubjectSlot,
+  isSubjectEligibleForClass,
+  isTeacherQualifiedForSubject,
+} from './curriculum_eligibility';
 import { buildBellSchedule } from './bellSchedule';
 import { extractUniqueCellTeacherIds, findTimetableClashes } from './clashDetection';
 
@@ -76,6 +80,8 @@ export interface TeacherScheduleSummary {
   isWeekendPreview: boolean;
   todayAgenda: AgendaPeriodItem[];
   clashes: PersonalSlotClashInfo[];
+  unlinkedPeriodsCount: number;
+  unlinkedClashCount: number;
 }
 
 export function getTimeOfDayGreeting(now: Date = new Date()): string {
@@ -312,6 +318,7 @@ export function resolveTaughtSubjectsSummary(params: {
 
 export function buildPersonalTeacherTimetable(params: {
   teacherId: string;
+  teacher?: Teacher;
   grid?: TimetableGrid | null;
   configuredSubjects?: Subject[];
   configuredClasses?: Class[];
@@ -320,12 +327,15 @@ export function buildPersonalTeacherTimetable(params: {
 }): {
   personalDayGrid: Record<number, Record<number, TimetableCell | null>>;
   totalPeriods: number;
+  unlinkedPeriodsCount: number;
+  unlinkedClashCount: number;
   activeClassIds: string[];
   clashes: PersonalSlotClashInfo[];
   hasClasses: boolean;
 } {
   const {
     teacherId,
+    teacher,
     grid = null,
     configuredSubjects = [],
     configuredClasses = [],
@@ -349,6 +359,8 @@ export function buildPersonalTeacherTimetable(params: {
     return {
       personalDayGrid,
       totalPeriods: 0,
+      unlinkedPeriodsCount: 0,
+      unlinkedClashCount: 0,
       activeClassIds: [],
       clashes: [],
       hasClasses: false,
@@ -357,12 +369,15 @@ export function buildPersonalTeacherTimetable(params: {
 
   interface InternalOccurrence extends PersonalSlotOccurrence {
     rawCell: TimetableCell;
+    isBound: boolean;
   }
 
   const slotBuckets = new Map<string, InternalOccurrence[]>();
   const activeClassIdSet = new Set<string>();
   const countedUnitKeys = new Set<string>();
   let totalPeriods = 0;
+  let unlinkedPeriodsCount = 0;
+  let unlinkedClashCount = 0;
 
   for (const cId of Object.keys(grid)) {
     if (cId === '_revisionId') continue;
@@ -420,8 +435,109 @@ export function buildPersonalTeacherTimetable(params: {
             subjectName: displaySubjectName,
             subjectCode: matchedSubject?.code,
             rawCell: item as TimetableCell,
+            isBound: true,
           });
           slotBuckets.set(bucketKey, existing);
+        }
+      }
+    }
+  }
+
+  // Second pass: if teacher profile metadata is provided, also surface open/clash-blocked slots
+  // from the teacher's declared classes & subjects so incomplete auto-binds never hide periods.
+  if (teacher && teacher.id === teacherId) {
+    const classSubjectsMap =
+      teacher.classSubjects && typeof teacher.classSubjects === 'object' ? teacher.classSubjects : undefined;
+    const assignedClassSet = new Set<string>(Array.isArray(teacher.assignedClasses) ? teacher.assignedClasses : []);
+    if (classSubjectsMap) {
+      for (const cid of Object.keys(classSubjectsMap)) {
+        if (Array.isArray(classSubjectsMap[cid]) && classSubjectsMap[cid].length > 0) {
+          assignedClassSet.add(cid);
+        }
+      }
+    }
+
+    const matchesSubjectTokens = (tokens: string[], cellSid: string, matched?: Subject): boolean => {
+      const targets = new Set<string>([cellSid.trim().toUpperCase()]);
+      if (matched) {
+        if (matched.id) targets.add(matched.id.trim().toUpperCase());
+        if (matched.code) targets.add(matched.code.trim().toUpperCase());
+        if (matched.name) targets.add(matched.name.trim().toUpperCase());
+      }
+      return tokens.some(tok => typeof tok === 'string' && targets.has(tok.trim().toUpperCase()));
+    };
+
+    for (const cId of Object.keys(grid)) {
+      if (cId === '_revisionId' || !assignedClassSet.has(cId)) continue;
+      const days = grid[cId];
+      if (!days || typeof days !== 'object') continue;
+      const className = classCatalog.find(c => c.id === cId)?.name || cId;
+      const classTokens = classSubjectsMap?.[cId];
+
+      for (const dStr of Object.keys(days)) {
+        const d = parseInt(dStr, 10);
+        if (Number.isNaN(d) || !personalDayGrid[d]) continue;
+        const dayObj = days[d];
+        if (!dayObj || typeof dayObj !== 'object') continue;
+
+        for (const pStr of Object.keys(dayObj)) {
+          const p = parseInt(pStr, 10);
+          if (Number.isNaN(p) || p < 0 || p >= TIMETABLE_CONFIG.PERIODS_PER_DAY) continue;
+          if (teacher.availability?.[d]?.[p] === 'UNAVAILABLE') continue;
+
+          const rawCell = dayObj[p] as any;
+          if (!rawCell) continue;
+          const cellsToInspect: any[] = Array.isArray(rawCell) ? rawCell : [rawCell];
+
+          for (const item of cellsToInspect) {
+            if (!item || typeof item !== 'object') continue;
+            if (item.isViewOnly === true || item.isJamb === true) continue;
+            const sid = typeof item.subjectId === 'string' ? item.subjectId.trim() : '';
+            if (!sid || sid === 'FREE' || sid === 'WORSHIP') continue;
+
+            const tids = extractUniqueCellTeacherIds(item);
+            if (
+              tids.includes(teacherId) ||
+              item.teacherId === teacherId ||
+              (Array.isArray(item.teacherIds) && item.teacherIds.includes(teacherId))
+            ) {
+              continue;
+            }
+
+            const matchedSubject = findSubjectMatch(sid, subjectCatalog);
+            const isQualified =
+              Array.isArray(classTokens) && classTokens.length > 0
+                ? matchesSubjectTokens(classTokens, sid, matchedSubject)
+                : matchedSubject
+                  ? isTeacherQualifiedForSubject(teacher, matchedSubject)
+                  : matchesSubjectTokens(teacher.subjectsTaught || [], sid, undefined);
+            if (!isQualified) continue;
+
+            const maxTeachersForSlot = getMaxTeachersPerSubjectSlot(matchedSubject, sid);
+            if (tids.length >= maxTeachersForSlot) continue;
+
+            const bucketKey = `${d}::${p}`;
+            const existing = slotBuckets.get(bucketKey) || [];
+            if (existing.some(o => o.classId === cId && o.subjectId === sid)) continue;
+
+            const displaySubjectName =
+              typeof item._displaySubject === 'string' && item._displaySubject.trim()
+                ? item._displaySubject.trim()
+                : matchedSubject?.name || sid;
+
+            activeClassIdSet.add(cId);
+            unlinkedPeriodsCount += 1;
+            existing.push({
+              classId: cId,
+              className,
+              subjectId: sid,
+              subjectName: displaySubjectName,
+              subjectCode: matchedSubject?.code,
+              rawCell: item as TimetableCell,
+              isBound: false,
+            });
+            slotBuckets.set(bucketKey, existing);
+          }
         }
       }
     }
@@ -450,8 +566,13 @@ export function buildPersonalTeacherTimetable(params: {
 
   for (let d = 0; d < DAYS.length; d++) {
     for (let p = 0; p < TIMETABLE_CONFIG.PERIODS_PER_DAY; p++) {
-      const occs = slotBuckets.get(`${d}::${p}`);
-      if (!occs || occs.length === 0) continue;
+      const occsRaw = slotBuckets.get(`${d}::${p}`);
+      if (!occsRaw || occsRaw.length === 0) continue;
+
+      // Always keep actually bound slots ahead of projected unbound/clash-blocked slots
+      const occs = [...occsRaw].sort((a, b) => Number(b.isBound) - Number(a.isBound));
+      const hasUnbound = occs.some(o => !o.isBound);
+      const allUnbound = occs.every(o => !o.isBound);
 
       const clashKinds = new Set<PersonalSlotClashKind>();
       const clashMessages: string[] = [];
@@ -470,6 +591,9 @@ export function buildPersonalTeacherTimetable(params: {
 
       if (uniqueUnitKeys.length > 1) {
         clashKinds.add('INTER_CLASH');
+        if (hasUnbound) {
+          unlinkedClashCount += occs.filter(o => !o.isBound).length;
+        }
         clashMessages.push(
           `Interclash (${dayLabel} ${periodLabel}): Scheduled in ${occs
             .map(o => `${o.subjectName} (${o.className})`)
@@ -515,6 +639,7 @@ export function buildPersonalTeacherTimetable(params: {
         _realClassId: occs[0].classId,
         _displayClass: uniqueClassNames.join(' + '),
         ...(uniqueSubjectNames.length > 1 ? { _displaySubject: uniqueSubjectNames.join(' / ') } : {}),
+        ...(allUnbound ? { _isUnbound: true } : {}),
         ...(kindsArr.length > 0
           ? {
               _clashTypes: kindsArr,
@@ -541,9 +666,11 @@ export function buildPersonalTeacherTimetable(params: {
   return {
     personalDayGrid,
     totalPeriods,
+    unlinkedPeriodsCount,
+    unlinkedClashCount,
     activeClassIds: Array.from(activeClassIdSet),
     clashes,
-    hasClasses: totalPeriods > 0,
+    hasClasses: totalPeriods > 0 || unlinkedPeriodsCount > 0,
   };
 }
 
@@ -574,10 +701,13 @@ export function buildTeacherScheduleSummary(params: {
   const {
     personalDayGrid,
     totalPeriods,
+    unlinkedPeriodsCount,
+    unlinkedClashCount,
     activeClassIds,
     clashes,
   } = buildPersonalTeacherTimetable({
     teacherId: teacher.id,
+    teacher,
     grid,
     configuredSubjects,
     configuredClasses,
@@ -660,5 +790,7 @@ export function buildTeacherScheduleSummary(params: {
     isWeekendPreview,
     todayAgenda,
     clashes,
+    unlinkedPeriodsCount,
+    unlinkedClashCount,
   };
 }

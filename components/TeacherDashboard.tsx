@@ -505,6 +505,8 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
         isWeekendPreview: false,
         todayAgenda: [],
         clashes: [],
+        unlinkedPeriodsCount: 0,
+        unlinkedClashCount: 0,
       };
     }
     return buildTeacherScheduleSummary({
@@ -622,6 +624,10 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
     if (!cell || cell.subjectId === 'FREE') return;
     if (cell.isJamb) {
       showToast('JAMB lesson (schedule managed by Administration in JAMB Lessons).', 'INFO');
+      return;
+    }
+    if (cell._isUnbound) {
+      showToast('This slot matches your subjects but is not yet bound in the master timetable. Open Edit Subjects & Classes and save to bind non-clashing slots.', 'INFO');
       return;
     }
     const cId = cell._realClassId || '';
@@ -2450,6 +2456,11 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                   </div>
                   <span className={`text-xs mt-1 block font-mono-num ${theme.textSecondary}`}>
                     {scheduleSummary.freePeriods} free periods
+                    {scheduleSummary.unlinkedClashCount > 0
+                      ? ` · +${scheduleSummary.unlinkedClashCount} clashing`
+                      : scheduleSummary.unlinkedPeriodsCount > 0
+                        ? ` · +${scheduleSummary.unlinkedPeriodsCount} pending`
+                        : ''}
                   </span>
                 </div>
 

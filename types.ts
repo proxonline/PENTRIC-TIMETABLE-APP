@@ -371,6 +371,7 @@ export interface TimetableCell {
   _clashTypes?: PersonalSlotClashKind[];
   _clashMessages?: string[];
   _interclashClasses?: PersonalSlotOccurrence[];
+  _isUnbound?: boolean;
   classId?: string;
   isJamb?: boolean;
   isJambShared?: boolean;
