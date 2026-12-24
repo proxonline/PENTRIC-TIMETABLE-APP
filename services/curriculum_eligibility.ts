@@ -290,38 +290,57 @@ export function isTeacherQualifiedForSubject(teacher: Teacher, sub: Subject): bo
   });
 }
 
+const EXCLUDED_SLASH_CODES = new Set(['N/A', 'A/B', 'P/E', 'C/O', 'W/O', 'I/O']);
+
 /**
- * Checks whether a subject represents a concurrent split/co-taught subject pair
- * where 2 teachers teach parallel groups simultaneously in the same class period:
- * - IRS / CRS (Islamic & Christian Religious Studies: `rel_jss`, `rel_bc`, etc.)
- * - Agric / FM (Agricultural Science & Further Mathematics: `fur_sci`, `Agric / FM`, etc.)
+ * Counts how many simultaneous teachers a split/"slash" subject allows per class slot:
+ * - e.g. MKT/YOR -> 2
+ * - e.g. LITE/ACCT -> 2
+ * - e.g. IRS/CRS/COMM -> 3
+ * - e.g. IRS / CRS -> 2
+ * - e.g. Agric / FM -> 2
+ * Standalone subjects return 1.
  */
-export function isDualTeacherReligiousSubject(
+export function detectSlashSubjectTeacherCount(
   subject?: Partial<Subject> | null,
   subjectIdOrCode?: string
-): boolean {
-  if (subject?.allowCoTeaching === true || (typeof subject?.maxTeachers === 'number' && subject.maxTeachers >= 2)) {
-    return true;
-  }
-
+): number {
   const id = (subject?.id || subjectIdOrCode || '').trim().toLowerCase();
   const code = (subject?.code || '').trim().toUpperCase();
   const name = (subject?.name || '').trim().toUpperCase();
 
+  const countSlashSegments = (raw: string): number => {
+    const cleaned = raw.trim().toUpperCase();
+    if (!cleaned || !cleaned.includes('/') || EXCLUDED_SLASH_CODES.has(cleaned)) return 0;
+    const parts = cleaned
+      .split('/')
+      .map(p => p.replace(/[^A-Z0-9\s]/g, '').trim())
+      .filter(p => p.replace(/\s+/g, '').length >= 2);
+    const unique = new Set(parts);
+    return unique.size >= 2 ? Math.min(6, unique.size) : 0;
+  };
+
+  let count = Math.max(
+    countSlashSegments(code),
+    countSlashSegments(name),
+    countSlashSegments((subjectIdOrCode || '').trim().toUpperCase())
+  );
+
+  // Known dual-teacher subject IDs & keyword pairs
   if (id === 'rel_jss' || id === 'rel_bc' || id === 'fur_sci') {
-    return true;
+    count = Math.max(count, 2);
   }
 
   const hay = `${id.toUpperCase()} ${code} ${name}`;
 
-  // Dual Religious Studies pair: IRS / CRS
+  // Religious Studies pairs/trios (IRS / CRS, IRS/CRS/COMM, etc.)
   const hasIrs = /\bIRS\b/.test(hay) || hay.includes('ISLAMIC');
   const hasCrs = /\bCRS\b/.test(hay) || /\bCRK\b/.test(hay) || hay.includes('CHRISTIAN');
   if (hasIrs && hasCrs) {
-    return true;
+    count = Math.max(count, 2);
   }
   if (/IRS\s*[\/&,\-]\s*CRS|CRS\s*[\/&,\-]\s*IRS/i.test(hay)) {
-    return true;
+    count = Math.max(count, 2);
   }
 
   // Dual Agric / Further Maths pair: Agric / FM, Further Maths / Agric, AGR/FM, FM/AGRIC, etc.
@@ -333,23 +352,50 @@ export function isDualTeacherReligiousSubject(
     /\bFURT(?:HER)?\b/.test(hay) ||
     /FURTHER\s+MATH(?:S|EMATICS)?/.test(hay);
   if (hasAgric && hasFm) {
-    return true;
+    count = Math.max(count, 2);
   }
 
-  return false;
+  return count >= 2 ? count : 1;
 }
 
 /**
- * Maximum simultaneous teachers permitted in one class slot (2 for IRS / CRS and Agric / FM, 1 for standard subjects).
+ * Checks whether a subject represents a concurrent split/co-taught subject
+ * where 2 or more teachers teach parallel groups simultaneously in the same class period:
+ * - Slash subjects: MKT/YOR (2), LITE/ACCT (2), IRS/CRS/COMM (3), etc.
+ * - IRS / CRS (`rel_jss`, `rel_bc`, etc.)
+ * - Agric / FM (`fur_sci`, `Agric / FM`, etc.)
+ */
+export function isDualTeacherReligiousSubject(
+  subject?: Partial<Subject> | null,
+  subjectIdOrCode?: string
+): boolean {
+  return getMaxTeachersPerSubjectSlot(subject, subjectIdOrCode) >= 2;
+}
+
+/**
+ * Maximum simultaneous teachers permitted in one class slot:
+ * - 1 for standard standalone subjects
+ * - 2 for dual slash subjects (e.g. IRS / CRS, Agric / FM, MKT/YOR, LITE/ACCT)
+ * - 3 for triple slash subjects (e.g. IRS/CRS/COMM)
+ * - Respects explicit `subject.maxTeachers` while never under-counting slash segments.
  */
 export function getMaxTeachersPerSubjectSlot(
   subject?: Partial<Subject> | null,
   subjectIdOrCode?: string
 ): number {
-  if (typeof subject?.maxTeachers === 'number' && subject.maxTeachers >= 2) {
-    return Math.min(2, Math.floor(subject.maxTeachers));
+  const detected = detectSlashSubjectTeacherCount(subject, subjectIdOrCode);
+  const explicit =
+    typeof subject?.maxTeachers === 'number' && Number.isFinite(subject.maxTeachers) && subject.maxTeachers >= 1
+      ? Math.min(6, Math.floor(subject.maxTeachers))
+      : 0;
+
+  if (detected >= 2 || explicit >= 2) {
+    return Math.max(detected, explicit);
   }
-  return isDualTeacherReligiousSubject(subject, subjectIdOrCode) ? 2 : 1;
+  if (subject?.allowCoTeaching === true) {
+    return 2;
+  }
+  return 1;
 }
 
 /**

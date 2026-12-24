@@ -1457,13 +1457,13 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                         </div>
                         {isTaken ? (
                           <div className={`mt-1 text-[11px] font-semibold ${theme.isDark ? 'text-rose-300' : 'text-rose-600'}`}>
-                            {isDualReligious ? `2/2 Assigned to ${assignedNames}` : `Assigned to ${assignedNames}`}
+                            {isDualReligious ? `${maxTeachers}/${maxTeachers} Assigned to ${assignedNames}` : `Assigned to ${assignedNames}`}
                           </div>
                         ) : isDualReligious ? (
-                          <div className={`mt-1 text-[11px] font-semibold ${otherAssigned.length === 1 ? (theme.isDark ? 'text-amber-300' : 'text-amber-700') : theme.textMuted}`}>
-                            {otherAssigned.length === 1
-                              ? `1/2 Co-Teaching (${assignedNames}) · 1 slot open`
-                              : 'Co-Teaching Slot (Up to 2 Teachers)'}
+                          <div className={`mt-1 text-[11px] font-semibold ${otherAssigned.length > 0 ? (theme.isDark ? 'text-amber-300' : 'text-amber-700') : theme.textMuted}`}>
+                            {otherAssigned.length > 0
+                              ? `${otherAssigned.length}/${maxTeachers} Shared (${assignedNames}) · ${maxTeachers - otherAssigned.length} slot${maxTeachers - otherAssigned.length === 1 ? '' : 's'} open`
+                              : `Shared Subject (Up to ${maxTeachers} Teachers)`}
                           </div>
                         ) : null}
                       </div>

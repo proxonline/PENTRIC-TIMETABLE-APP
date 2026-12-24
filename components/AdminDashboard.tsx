@@ -2,7 +2,7 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { storage } from '../services/storage';
 import { generateTimetable, detectGridConflicts } from '../services/generator';
-import { getEligibleSubjectsForClass, isSubjectEligibleForClass, getSubjectStream, getClassStream, getSubjectTargetClasses, computeClassesWeeklyLoadSummary, formatSubjectScopeLabel, isDualTeacherReligiousSubject, isTeacherAssignedToSubjectInClass } from '../services/curriculum_eligibility';
+import { getEligibleSubjectsForClass, getMaxTeachersPerSubjectSlot, isSubjectEligibleForClass, getSubjectStream, getClassStream, getSubjectTargetClasses, computeClassesWeeklyLoadSummary, formatSubjectScopeLabel, isTeacherAssignedToSubjectInClass } from '../services/curriculum_eligibility';
 import { checkTeacherBusyAtSlot, extractUniqueCellTeacherIds, findTimetableClashes, validateAutomatedSwap } from '../services/clashDetection';
 import { evaluateManualPlacement } from '../services/manualPlacement';
 import { ALL_CLASSES, ALL_SUBJECTS, DAYS, TIMETABLE_CONFIG } from '../constants';
@@ -423,7 +423,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
   const [generationProgress, setGenerationProgress] = useState(0);
   const [generationStatus, setGenerationStatus] = useState('');
   const [showCellEditModal, setShowCellEditModal] = useState<{d: number, p: number, cell: any} | null>(null);
-  const [cellEditForm, setCellEditForm] = useState<{subjectId: string, teacherId: string, coTeacherId?: string, roomId?: string}>({subjectId: '', teacherId: '', coTeacherId: '', roomId: ''});
+  const [cellEditForm, setCellEditForm] = useState<{subjectId: string, teacherId: string, coTeacherId?: string, extraTeacherIds?: string[], roomId?: string}>({subjectId: '', teacherId: '', coTeacherId: '', extraTeacherIds: [], roomId: ''});
   const [modalType, setModalType] = useState<'ADMIN' | 'CLASS' | 'SUBJECT' | 'TEACHER' | null>(null);
   const [confirmSystemReset, setConfirmSystemReset] = useState(false);
   const bellSchedule = useMemo(() => buildBellSchedule(settings), [settings]);
@@ -1234,10 +1234,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
 
           const resolvedCode = (entityForm.code || trimmedName.substring(0, 4)).trim().toUpperCase();
           const existingSubject = subjects.find(s => s.id === entityForm.id);
-          const isDualReligious =
-              entityForm.allowCoTeaching === true ||
-              existingSubject?.allowCoTeaching === true ||
-              isDualTeacherReligiousSubject({ id, name: trimmedName, code: resolvedCode });
+          const detectedMaxTeachers = getMaxTeachersPerSubjectSlot({
+              ...existingSubject,
+              id,
+              name: trimmedName,
+              code: resolvedCode,
+              allowCoTeaching: entityForm.allowCoTeaching === true || existingSubject?.allowCoTeaching === true,
+          });
+          const isSharedSubject = detectedMaxTeachers >= 2;
 
           storage.saveSubject({ 
               id, 
@@ -1253,7 +1257,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
               maxPerDay,
               preferredTeacherId: entityForm.preferredTeacherId || undefined,
               color: entityForm.color,
-              ...(isDualReligious ? { allowCoTeaching: true, maxTeachers: 2 } : {}),
+              ...(isSharedSubject ? { allowCoTeaching: true, maxTeachers: detectedMaxTeachers } : {}),
           });
       }
       else if (modalType === 'ADMIN') {
@@ -1471,6 +1475,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
           subjectId: cell?.subjectId || '',
           teacherId: existingTeachers[0] || cell?.teacherId || '',
           coTeacherId: existingTeachers[1] || '',
+          extraTeacherIds: existingTeachers.slice(2),
           roomId: cell?.roomId || ''
       });
   };
@@ -1498,14 +1503,18 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
       } else if (cellEditForm.subjectId && cellEditForm.subjectId !== '') {
           const isFree = cellEditForm.subjectId === 'FREE';
           const editSubObj = subjects.find(s => s.id === cellEditForm.subjectId);
-          const isDualReligious = !isFree && isDualTeacherReligiousSubject(editSubObj, cellEditForm.subjectId);
+          const maxTeachersForEdit = isFree ? 1 : getMaxTeachersPerSubjectSlot(editSubObj, cellEditForm.subjectId);
           const resolvedTeacherId = isFree ? 'SYSTEM' : (cellEditForm.teacherId || 'SYSTEM');
-          const resolvedCoTeacherId = (
-              isDualReligious &&
-              cellEditForm.coTeacherId &&
-              cellEditForm.coTeacherId !== 'SYSTEM' &&
-              cellEditForm.coTeacherId !== resolvedTeacherId
-          ) ? cellEditForm.coTeacherId : '';
+          const resolvedCoTeacherIds: string[] = [];
+          if (!isFree && maxTeachersForEdit >= 2) {
+              const candidateCoIds = [cellEditForm.coTeacherId || '', ...(cellEditForm.extraTeacherIds || [])];
+              for (const cid of candidateCoIds) {
+                  if (cid && cid !== 'SYSTEM' && cid !== resolvedTeacherId && !resolvedCoTeacherIds.includes(cid)) {
+                      resolvedCoTeacherIds.push(cid);
+                  }
+                  if (resolvedCoTeacherIds.length >= maxTeachersForEdit - 1) break;
+              }
+          }
 
           if (!isFree && resolvedTeacherId !== 'SYSTEM') {
               const busyCheck = checkTeacherBusyAtSlot(newGrid, resolvedTeacherId, d, p, selectedClassId, classes);
@@ -1519,10 +1528,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
               }
           }
 
-          if (resolvedCoTeacherId) {
-              const coBusyCheck = checkTeacherBusyAtSlot(newGrid, resolvedCoTeacherId, d, p, selectedClassId, classes);
+          for (const coTid of resolvedCoTeacherIds) {
+              const coBusyCheck = checkTeacherBusyAtSlot(newGrid, coTid, d, p, selectedClassId, classes);
               if (coBusyCheck.busy) {
-                  const coTeacherName = teachers.find(t => t.id === resolvedCoTeacherId)?.name || resolvedCoTeacherId;
+                  const coTeacherName = teachers.find(t => t.id === coTid)?.name || coTid;
                   showToast(
                       `Interclash blocked: Co-teacher ${coTeacherName} is already teaching ${coBusyCheck.conflictingClassNames.join(', ')} on ${DAYS[d]} P${p + 1}.`,
                       'ALERT'
@@ -1531,10 +1540,10 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
               }
           }
 
-          const resolvedTeacherIds = resolvedCoTeacherId && resolvedTeacherId !== 'SYSTEM'
-              ? [resolvedTeacherId, resolvedCoTeacherId]
-              : resolvedCoTeacherId
-                  ? [resolvedCoTeacherId]
+          const resolvedTeacherIds = resolvedCoTeacherIds.length > 0 && resolvedTeacherId !== 'SYSTEM'
+              ? [resolvedTeacherId, ...resolvedCoTeacherIds]
+              : resolvedCoTeacherIds.length > 0
+                  ? resolvedCoTeacherIds
                   : [resolvedTeacherId];
 
           newGrid[selectedClassId][d][p] = {
@@ -3962,6 +3971,12 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                                                 <CalendarRange size={14} className="text-slate-400 shrink-0"/> 
                                                                 <span>Max <strong className="text-slate-800 dark:text-slate-100">{maxPerDay}</strong> period{maxPerDay > 1 ? 's' : ''}/day</span>
                                                             </div>
+                                                            {getMaxTeachersPerSubjectSlot(s) >= 2 && (
+                                                                <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-semibold">
+                                                                    <Users size={14} className="shrink-0" />
+                                                                    <span>Up to <strong>{getMaxTeachersPerSubjectSlot(s)}</strong> teachers per class</span>
+                                                                </div>
+                                                            )}
                                                             {preferredTeacher && (
                                                                 <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400 text-[11px] pt-1">
                                                                     <Users size={12} className="text-slate-400 shrink-0" />
@@ -4592,13 +4607,24 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
         {showCellEditModal && (() => {
             const modalGrid = (activeScheduleTab === 'DRAFT' && draftGrid) ? draftGrid : grid;
             const editSubjectObj = subjects.find(s => s.id === cellEditForm.subjectId);
-            const isDualReligiousSlot =
-                Boolean(cellEditForm.subjectId && cellEditForm.subjectId !== 'FREE') &&
-                isDualTeacherReligiousSubject(editSubjectObj, cellEditForm.subjectId);
-            const effectiveCoTeacherId =
-                isDualReligiousSlot && cellEditForm.coTeacherId && cellEditForm.coTeacherId !== cellEditForm.teacherId
-                    ? cellEditForm.coTeacherId
-                    : undefined;
+            const maxTeachersForEditSlot =
+                cellEditForm.subjectId && cellEditForm.subjectId !== 'FREE'
+                    ? getMaxTeachersPerSubjectSlot(editSubjectObj, cellEditForm.subjectId)
+                    : 1;
+            const isDualReligiousSlot = maxTeachersForEditSlot >= 2;
+            const coSlotCount = Math.max(0, maxTeachersForEditSlot - 1);
+            const activeCoTeacherIds: string[] = isDualReligiousSlot
+                ? Array.from({ length: coSlotCount }, (_, idx) =>
+                      idx === 0 ? (cellEditForm.coTeacherId || '') : (cellEditForm.extraTeacherIds?.[idx - 1] || '')
+                  )
+                : [];
+            const effectiveCoTeacherIds = activeCoTeacherIds.filter(
+                (id, idx, arr) => Boolean(id && id !== 'SYSTEM' && id !== cellEditForm.teacherId && arr.indexOf(id) === idx)
+            );
+            const effectiveTeacherIdsForEval = [
+                ...(cellEditForm.teacherId && cellEditForm.teacherId !== 'SYSTEM' ? [cellEditForm.teacherId] : []),
+                ...effectiveCoTeacherIds
+            ];
 
             const slotEval = evaluateManualPlacement({
                 grid: modalGrid,
@@ -4607,7 +4633,8 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 period: showCellEditModal.p,
                 subjectId: cellEditForm.subjectId,
                 teacherId: cellEditForm.teacherId,
-                coTeacherId: effectiveCoTeacherId,
+                coTeacherId: effectiveCoTeacherIds[0],
+                teacherIds: effectiveTeacherIdsForEval.length > 0 ? effectiveTeacherIdsForEval : undefined,
                 roomId: cellEditForm.roomId,
                 classes,
                 teachers,
@@ -4622,15 +4649,14 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                 cellEditForm.teacherId !== 'SYSTEM'
                     ? checkTeacherBusyAtSlot(modalGrid, cellEditForm.teacherId, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes)
                     : { busy: false, conflictingClassIds: [] as string[], conflictingClassNames: [] as string[] };
-            const selectedCoTeacherBusy =
-                isDualReligiousSlot &&
-                effectiveCoTeacherId &&
-                effectiveCoTeacherId !== 'SYSTEM'
-                    ? checkTeacherBusyAtSlot(modalGrid, effectiveCoTeacherId, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes)
-                    : { busy: false, conflictingClassIds: [] as string[], conflictingClassNames: [] as string[] };
+            const selectedCoTeacherBusyMap = effectiveCoTeacherIds.map(id => ({
+                id,
+                check: checkTeacherBusyAtSlot(modalGrid, id, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes)
+            }));
+            const anyCoTeacherBusy = selectedCoTeacherBusyMap.some(item => item.check.busy);
             const hasBlockingClash =
                 selectedTeacherBusy.busy ||
-                selectedCoTeacherBusy.busy ||
+                anyCoTeacherBusy ||
                 slotEval.criticalIssues.some(i => i.code === 'ROOM_CLASH' || i.code === 'INELIGIBLE_SUBJECT' || i.code === 'TEACHER_UNAVAILABLE');
 
             const isQualifiedTeacher = (t: Teacher) =>
@@ -4659,11 +4685,13 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 onChange={e => {
                                     const nextSubId = e.target.value;
                                     const nextSubObj = subjects.find(s => s.id === nextSubId);
-                                    const keepCo = nextSubId && nextSubId !== 'FREE' && isDualTeacherReligiousSubject(nextSubObj, nextSubId);
+                                    const nextMax = nextSubId && nextSubId !== 'FREE' ? getMaxTeachersPerSubjectSlot(nextSubObj, nextSubId) : 1;
+                                    const keepCo = nextMax >= 2;
                                     setCellEditForm({
                                         ...cellEditForm,
                                         subjectId: nextSubId,
                                         coTeacherId: keepCo ? (cellEditForm.coTeacherId || '') : '',
+                                        extraTeacherIds: keepCo ? (cellEditForm.extraTeacherIds || []).slice(0, Math.max(0, nextMax - 2)) : [],
                                     });
                                 }}
                             >
@@ -4725,52 +4753,75 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
                                 </div>
 
                                 {isDualReligiousSlot && (
-                                    <div>
-                                        <label className="text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase mb-1 block ml-1">
-                                            Co-Teacher ({editSubjectObj?.name || 'Pair'} — Optional)
-                                        </label>
-                                        <select
-                                            className={`w-full p-4 bg-slate-50 dark:bg-slate-800 border rounded-xl outline-none font-bold text-sm ${selectedCoTeacherBusy.busy ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/40 text-red-900 dark:text-red-200' : 'border-indigo-200 dark:border-indigo-700/70 text-slate-900 dark:text-slate-100'}`}
-                                            value={cellEditForm.coTeacherId || ''}
-                                            onChange={e => setCellEditForm({...cellEditForm, coTeacherId: e.target.value})}
-                                        >
-                                            <option value="">None (Single Teacher)</option>
-                                            {teachers.filter(t => t.id !== cellEditForm.teacherId && isQualifiedTeacher(t)).map(t => {
-                                                const busyCheck = checkTeacherBusyAtSlot(modalGrid, t.id, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes);
-                                                const label = busyCheck.busy
-                                                    ? `${t.name} (Clash: Busy in ${busyCheck.conflictingClassNames.join(', ')})`
-                                                    : t.name;
-                                                return (
-                                                    <option key={t.id} value={t.id} disabled={busyCheck.busy && cellEditForm.coTeacherId !== t.id}>
-                                                        {label}
-                                                    </option>
-                                                );
-                                            })}
-                                            <optgroup label="Other Teachers">
-                                                {teachers.filter(t => t.id !== cellEditForm.teacherId && !isQualifiedTeacher(t)).map(t => {
-                                                    const busyCheck = checkTeacherBusyAtSlot(modalGrid, t.id, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes);
-                                                    const label = busyCheck.busy
-                                                        ? `${t.name} (Clash: Busy in ${busyCheck.conflictingClassNames.join(', ')})`
-                                                        : t.name;
-                                                    return (
-                                                        <option key={t.id} value={t.id} disabled={busyCheck.busy && cellEditForm.coTeacherId !== t.id}>
-                                                            {label}
-                                                        </option>
-                                                    );
-                                                })}
-                                            </optgroup>
-                                        </select>
+                                    <div className="space-y-3">
+                                        {activeCoTeacherIds.map((coValue, coIdx) => {
+                                            const takenElsewhere = new Set([
+                                                cellEditForm.teacherId,
+                                                ...activeCoTeacherIds.filter((_, i) => i !== coIdx)
+                                            ]);
+                                            const busyEntry = coValue ? selectedCoTeacherBusyMap.find(x => x.id === coValue)?.check : undefined;
+                                            const isCoBusy = Boolean(busyEntry?.busy);
+                                            const setCoSlotValue = (val: string) => {
+                                                if (coIdx === 0) {
+                                                    setCellEditForm({ ...cellEditForm, coTeacherId: val });
+                                                } else {
+                                                    const nextExtras = [...(cellEditForm.extraTeacherIds || [])];
+                                                    nextExtras[coIdx - 1] = val;
+                                                    setCellEditForm({ ...cellEditForm, extraTeacherIds: nextExtras });
+                                                }
+                                            };
+                                            return (
+                                                <div key={`co-slot-${coIdx}`}>
+                                                    <label className="text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase mb-1 block ml-1">
+                                                        {coSlotCount > 1
+                                                            ? `Co-Teacher ${coIdx + 2} (${editSubjectObj?.name || 'Shared'} — Optional)`
+                                                            : `Co-Teacher (${editSubjectObj?.name || 'Shared'} — Optional)`}
+                                                    </label>
+                                                    <select
+                                                        className={`w-full p-4 bg-slate-50 dark:bg-slate-800 border rounded-xl outline-none font-bold text-sm ${isCoBusy ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/40 text-red-900 dark:text-red-200' : 'border-indigo-200 dark:border-indigo-700/70 text-slate-900 dark:text-slate-100'}`}
+                                                        value={coValue}
+                                                        onChange={e => setCoSlotValue(e.target.value)}
+                                                    >
+                                                        <option value="">None</option>
+                                                        {teachers.filter(t => !takenElsewhere.has(t.id) && isQualifiedTeacher(t)).map(t => {
+                                                            const busyCheck = checkTeacherBusyAtSlot(modalGrid, t.id, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes);
+                                                            const label = busyCheck.busy
+                                                                ? `${t.name} (Clash: Busy in ${busyCheck.conflictingClassNames.join(', ')})`
+                                                                : t.name;
+                                                            return (
+                                                                <option key={t.id} value={t.id} disabled={busyCheck.busy && coValue !== t.id}>
+                                                                    {label}
+                                                                </option>
+                                                            );
+                                                        })}
+                                                        <optgroup label="Other Teachers">
+                                                            {teachers.filter(t => !takenElsewhere.has(t.id) && !isQualifiedTeacher(t)).map(t => {
+                                                                const busyCheck = checkTeacherBusyAtSlot(modalGrid, t.id, showCellEditModal.d, showCellEditModal.p, selectedClassId, classes);
+                                                                const label = busyCheck.busy
+                                                                    ? `${t.name} (Clash: Busy in ${busyCheck.conflictingClassNames.join(', ')})`
+                                                                    : t.name;
+                                                                return (
+                                                                    <option key={t.id} value={t.id} disabled={busyCheck.busy && coValue !== t.id}>
+                                                                        {label}
+                                                                    </option>
+                                                                );
+                                                            })}
+                                                        </optgroup>
+                                                    </select>
+                                                    {isCoBusy && busyEntry && (
+                                                        <div className="mt-2 p-2.5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs font-semibold text-red-700 dark:text-red-300 flex items-start gap-2">
+                                                            <AlertTriangle size={14} className="shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                                                            <span>
+                                                                Co-teacher Interclash: Already teaching {busyEntry.conflictingClassNames.join(', ')} on {DAYS[showCellEditModal.d]} P{showCellEditModal.p + 1}.
+                                                            </span>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })}
                                         <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                                            Up to 2 teachers are permitted to co-teach this split subject (e.g. IRS / CRS or Agric / FM) simultaneously in this class slot.
+                                            Up to {maxTeachersForEditSlot} teachers can teach this split subject simultaneously in this class slot.
                                         </p>
-                                        {selectedCoTeacherBusy.busy && (
-                                            <div className="mt-2 p-2.5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs font-semibold text-red-700 dark:text-red-300 flex items-start gap-2">
-                                                <AlertTriangle size={14} className="shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
-                                                <span>
-                                                    Co-teacher Interclash: Already teaching {selectedCoTeacherBusy.conflictingClassNames.join(', ')} on {DAYS[showCellEditModal.d]} P{showCellEditModal.p + 1}.
-                                                </span>
-                                            </div>
-                                        )}
                                     </div>
                                 )}
 

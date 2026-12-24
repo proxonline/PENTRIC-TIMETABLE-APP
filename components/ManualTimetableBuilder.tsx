@@ -11,7 +11,7 @@ import {
   normalizeManualGrid,
   scanManualGridSummary
 } from '../services/manualPlacement';
-import { isDualTeacherReligiousSubject, isSubjectEligibleForClass, isTeacherQualifiedForSubject } from '../services/curriculum_eligibility';
+import { getMaxTeachersPerSubjectSlot, isSubjectEligibleForClass, isTeacherQualifiedForSubject } from '../services/curriculum_eligibility';
 import { extractUniqueCellTeacherIds } from '../services/clashDetection';
 import {
   AlertOctagon,
@@ -208,6 +208,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>('');
   const [selectedTeacherId, setSelectedTeacherId] = useState<string>('');
   const [selectedCoTeacherId, setSelectedCoTeacherId] = useState<string>('');
+  const [selectedExtraCoTeacherIds, setSelectedExtraCoTeacherIds] = useState<string[]>([]);
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
   const [isDoublePeriod, setIsDoublePeriod] = useState<boolean>(false);
   const [blockCriticalClashes, setBlockCriticalClashes] = useState<boolean>(true);
@@ -294,12 +295,15 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
   useEffect(() => {
     if (!selectedSubjectId || selectedSubjectId === 'FREE') {
       if (selectedCoTeacherId) setSelectedCoTeacherId('');
+      if (selectedExtraCoTeacherIds.length > 0) setSelectedExtraCoTeacherIds([]);
       return;
     }
     const sub = subjects.find(s => s.id === selectedSubjectId);
     if (!sub) return;
-    if (!isDualTeacherReligiousSubject(sub, selectedSubjectId) && selectedCoTeacherId) {
+    const maxForSub = getMaxTeachersPerSubjectSlot(sub, selectedSubjectId);
+    if (maxForSub < 2 && (selectedCoTeacherId || selectedExtraCoTeacherIds.length > 0)) {
       setSelectedCoTeacherId('');
+      setSelectedExtraCoTeacherIds([]);
     }
     const currentTeacher = teachers.find(t => t.id === selectedTeacherId);
     if (currentTeacher && isTeacherQualifiedForSubject(currentTeacher, sub)) return;
@@ -311,16 +315,22 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
             t => t.assignedClasses?.includes(activeClass.id) || t.classSubjects?.[activeClass.id]?.includes(sub.id)
           )
         : undefined;
-      setSelectedTeacherId((assignedMatch || qualified[0]).id);
-      if (isDualTeacherReligiousSubject(sub, selectedSubjectId) && qualified.length > 1) {
-        const secondMatch = qualified.find(t => t.id !== (assignedMatch || qualified[0]).id);
-        setSelectedCoTeacherId(secondMatch ? secondMatch.id : '');
+      const primary = assignedMatch || qualified[0];
+      setSelectedTeacherId(primary.id);
+      if (maxForSub >= 2 && qualified.length > 1) {
+        const extraMatches = qualified.filter(t => t.id !== primary.id).slice(0, maxForSub - 1);
+        setSelectedCoTeacherId(extraMatches[0]?.id || '');
+        setSelectedExtraCoTeacherIds(extraMatches.slice(1).map(t => t.id));
+      } else {
+        setSelectedCoTeacherId('');
+        setSelectedExtraCoTeacherIds([]);
       }
     } else {
       setSelectedTeacherId('SYSTEM');
       setSelectedCoTeacherId('');
+      setSelectedExtraCoTeacherIds([]);
     }
-  }, [selectedSubjectId, activeClass, subjects, teachers, selectedTeacherId, selectedCoTeacherId]);
+  }, [selectedSubjectId, activeClass, subjects, teachers, selectedTeacherId, selectedCoTeacherId, selectedExtraCoTeacherIds.length]);
 
   const auditSummary = useMemo(
     () => scanManualGridSummary(workingGrid, classes, subjects, teachers, rooms, periodsPerDay),
@@ -394,7 +404,8 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
 
       const targetSubjectId = options?.subjectId !== undefined ? options.subjectId : selectedSubjectId;
       const targetSubjectObj = subjects.find(s => s.id === targetSubjectId);
-      const allowCoTeach = isDualTeacherReligiousSubject(targetSubjectObj, targetSubjectId);
+      const maxForTarget = getMaxTeachersPerSubjectSlot(targetSubjectObj, targetSubjectId);
+      const allowCoTeach = maxForTarget >= 2;
       const targetTeacherId =
         options?.teacherId !== undefined
           ? options.teacherId
@@ -407,6 +418,14 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
           : options?.coTeacherId !== undefined
           ? options.coTeacherId
           : selectedCoTeacherId;
+      const combinedTeacherIds =
+        options?.teacherIds !== undefined
+          ? options.teacherIds
+          : allowCoTeach && targetSubjectId && targetSubjectId !== 'FREE'
+          ? [targetTeacherId, targetCoTeacherId, ...selectedExtraCoTeacherIds]
+              .filter((id, idx, arr) => Boolean(id && id !== 'SYSTEM' && arr.indexOf(id) === idx))
+              .slice(0, maxForTarget)
+          : undefined;
       const targetRoomId =
         options?.roomId !== undefined
           ? options.roomId
@@ -433,7 +452,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
         subjectId: targetSubjectId,
         teacherId: targetTeacherId,
         coTeacherId: targetCoTeacherId || undefined,
-        teacherIds: options?.teacherIds,
+        teacherIds: combinedTeacherIds,
         roomId: targetRoomId,
         isDouble: targetDouble,
         classes,
@@ -481,7 +500,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
         subjectId: targetSubjectId,
         teacherId: targetTeacherId,
         coTeacherId: targetCoTeacherId || undefined,
-        teacherIds: options?.teacherIds,
+        teacherIds: combinedTeacherIds,
         roomId: targetRoomId,
         isDouble: targetDouble,
         classes,
@@ -573,6 +592,16 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
 
     if (!subId) return null;
 
+    const evalMax = getMaxTeachersPerSubjectSlot(resolveSubject(subId), subId);
+    const previewTeacherIds =
+      previewPlace && evalMax >= 2 && subId !== 'FREE'
+        ? [tId, cId, ...selectedExtraCoTeacherIds]
+            .filter((id, idx, arr) => Boolean(id && id !== 'SYSTEM' && arr.indexOf(id) === idx))
+            .slice(0, evalMax)
+        : !previewPlace && evalCell
+        ? extractUniqueCellTeacherIds(evalCell)
+        : undefined;
+
     return evaluateManualPlacement({
       grid: workingGrid,
       classId: activeClassId,
@@ -581,6 +610,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
       subjectId: subId,
       teacherId: tId,
       coTeacherId: cId || undefined,
+      teacherIds: previewTeacherIds,
       roomId: rId,
       isDouble: dbl,
       classes,
@@ -597,6 +627,7 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
     selectedSubjectId,
     selectedTeacherId,
     selectedCoTeacherId,
+    selectedExtraCoTeacherIds,
     selectedRoomId,
     isDoublePeriod,
     workingGrid,
@@ -1036,43 +1067,74 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
                   </select>
                 </div>
 
-                {isDualTeacherReligiousSubject(selectedSubjectObj, selectedSubjectId) && (
-                  <div>
-                    <label className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 block mb-1">
-                      Co-Teacher ({selectedSubjectObj?.name || 'Pair'} — Optional)
-                    </label>
-                    <select
-                      value={selectedCoTeacherId}
-                      onChange={e => setSelectedCoTeacherId(e.target.value)}
-                      className="w-full bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500/30"
-                    >
-                      <option value="">Single Teacher Only</option>
-                      <optgroup label="Qualified Co-Teachers">
-                        {armedTeacherOptions
-                          .filter(o => o.isQualified && o.teacher.id !== selectedTeacherId)
-                          .map(opt => (
-                            <option key={opt.teacher.id} value={opt.teacher.id}>
-                              {opt.teacher.name}
-                              {opt.status === 'BUSY_CLASH'
-                                ? ` (Busy: ${opt.conflictingClassNames.join(', ')})`
-                                : opt.status === 'UNAVAILABLE'
-                                ? ' (Unavailable)'
-                                : ` (${opt.weeklyLoad}/wk)`}
-                            </option>
-                          ))}
-                      </optgroup>
-                      <optgroup label="Other Staff">
-                        {armedTeacherOptions
-                          .filter(o => !o.isQualified && o.teacher.id !== selectedTeacherId)
-                          .map(opt => (
-                            <option key={opt.teacher.id} value={opt.teacher.id}>
-                              {opt.teacher.name} ({opt.weeklyLoad}/wk)
-                            </option>
-                          ))}
-                      </optgroup>
-                    </select>
-                  </div>
-                )}
+                {(() => {
+                  const maxForSelected = getMaxTeachersPerSubjectSlot(selectedSubjectObj, selectedSubjectId);
+                  if (maxForSelected < 2) return null;
+                  const coCount = maxForSelected - 1;
+                  const coValues = Array.from({ length: coCount }, (_, idx) =>
+                    idx === 0 ? selectedCoTeacherId : (selectedExtraCoTeacherIds[idx - 1] || '')
+                  );
+                  return (
+                    <div className="space-y-2.5">
+                      {coValues.map((coVal, coIdx) => {
+                        const taken = new Set([
+                          selectedTeacherId,
+                          ...coValues.filter((_, i) => i !== coIdx)
+                        ]);
+                        const setCoVal = (val: string) => {
+                          if (coIdx === 0) {
+                            setSelectedCoTeacherId(val);
+                          } else {
+                            setSelectedExtraCoTeacherIds(prev => {
+                              const next = [...prev];
+                              next[coIdx - 1] = val;
+                              return next;
+                            });
+                          }
+                        };
+                        return (
+                          <div key={`manual-co-${coIdx}`}>
+                            <label className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 block mb-1">
+                              {coCount > 1
+                                ? `Co-Teacher ${coIdx + 2} (${selectedSubjectObj?.name || 'Shared'} — Optional)`
+                                : `Co-Teacher (${selectedSubjectObj?.name || 'Shared'} — Optional)`}
+                            </label>
+                            <select
+                              value={coVal}
+                              onChange={e => setCoVal(e.target.value)}
+                              className="w-full bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500/30"
+                            >
+                              <option value="">None</option>
+                              <optgroup label="Qualified Co-Teachers">
+                                {armedTeacherOptions
+                                  .filter(o => o.isQualified && !taken.has(o.teacher.id))
+                                  .map(opt => (
+                                    <option key={opt.teacher.id} value={opt.teacher.id}>
+                                      {opt.teacher.name}
+                                      {opt.status === 'BUSY_CLASH'
+                                        ? ` (Busy: ${opt.conflictingClassNames.join(', ')})`
+                                        : opt.status === 'UNAVAILABLE'
+                                        ? ' (Unavailable)'
+                                        : ` (${opt.weeklyLoad}/wk)`}
+                                    </option>
+                                  ))}
+                              </optgroup>
+                              <optgroup label="Other Staff">
+                                {armedTeacherOptions
+                                  .filter(o => !o.isQualified && !taken.has(o.teacher.id))
+                                  .map(opt => (
+                                    <option key={opt.teacher.id} value={opt.teacher.id}>
+                                      {opt.teacher.name} ({opt.weeklyLoad}/wk)
+                                    </option>
+                                  ))}
+                              </optgroup>
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
 
                 <div className="flex items-center justify-between gap-2">
                   <button
@@ -1641,12 +1703,13 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
               focusedCell.subjectId !== 'FREE' &&
               focusedCellEvaluation && (() => {
                 const focusedSubObj = resolveSubject(focusedCell.subjectId);
-                const isDualFocused = isDualTeacherReligiousSubject(focusedSubObj, focusedCell.subjectId);
+                const maxTeachersFocused = getMaxTeachersPerSubjectSlot(focusedSubObj, focusedCell.subjectId);
+                const isDualFocused = maxTeachersFocused >= 2;
                 const activeIds = extractUniqueCellTeacherIds(focusedCell);
                 return (
                 <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-2">
                   <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mr-1">
-                    {isDualFocused ? `Co-Teachers (${focusedSubObj?.name || 'Pair'}, up to 2):` : 'Assign Teacher for this slot:'}
+                    {isDualFocused ? `Co-Teachers (${focusedSubObj?.name || 'Shared'}, up to ${maxTeachersFocused}):` : 'Assign Teacher for this slot:'}
                   </span>
                   {focusedCellEvaluation.teacherOptions
                     .filter(o => o.isQualified && o.status !== 'BUSY_CLASH' && o.status !== 'UNAVAILABLE')
@@ -1662,10 +1725,10 @@ export const ManualTimetableBuilder: React.FC<ManualTimetableBuilderProps> = Rea
                               let nextIds: string[];
                               if (isCurrent) {
                                 nextIds = activeIds.filter(id => id !== opt.teacher.id);
-                              } else if (activeIds.length < 2) {
+                              } else if (activeIds.length < maxTeachersFocused) {
                                 nextIds = [...activeIds, opt.teacher.id];
                               } else {
-                                nextIds = [activeIds[0], opt.teacher.id];
+                                nextIds = [...activeIds.slice(0, maxTeachersFocused - 1), opt.teacher.id];
                               }
                               placeAtSlot(focusedSlot.day, focusedSlot.period, {
                                 subjectId: focusedCell.subjectId,

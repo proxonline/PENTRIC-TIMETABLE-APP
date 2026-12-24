@@ -476,4 +476,162 @@ test('Dual-teacher Agric / FM slots allow 2 co-teachers cleanly while blocking 3
   assert.deepEqual(bindRes.grid.SS1A1[0][3].teacherIds, ['t_agric']);
 });
 
+test('Slash subjects allow multiple teachers per class (MKT/YOR=2, LITE/ACCT=2, IRS/CRS/COMM=3) without clash', () => {
+  const mktYor: Subject = {
+    id: 'mkt_yor',
+    name: 'MKT/YOR',
+    code: 'MKT/YOR',
+    category: 'SSS_BC',
+    level: 'SENIOR',
+    stream: 'BC',
+    isCore: true,
+    defaultPeriodCount: 2,
+    periodsPerWeek: 2,
+  };
+  const liteAcct: Subject = {
+    id: 'lite_acct',
+    name: 'LITE/ACCT',
+    code: 'LITE/ACCT',
+    category: 'SSS_BC',
+    level: 'SENIOR',
+    stream: 'BC',
+    isCore: true,
+    defaultPeriodCount: 3,
+    periodsPerWeek: 3,
+  };
+  const irsCrsComm: Subject = {
+    id: 'irs_crs_comm',
+    name: 'IRS/CRS/COMM',
+    code: 'IRS/CRS/COMM',
+    category: 'SSS_BC',
+    level: 'SENIOR',
+    stream: 'BC',
+    isCore: true,
+    defaultPeriodCount: 4,
+    periodsPerWeek: 4,
+    // Even if a stale maxTeachers: 2 exists, slash count detects 3 teachers.
+    maxTeachers: 2,
+  };
+  const catalog = [...ALL_SUBJECTS, mktYor, liteAcct, irsCrsComm];
+  const teachers: Teacher[] = [
+    {
+      id: 't1',
+      name: 'Teacher One',
+      username: 't1',
+      recoveryCode: 'R1',
+      subjectsTaught: ['mkt_yor', 'lite_acct', 'irs_crs_comm'],
+      assignedClasses: ['SS1BC', 'SS2BC'],
+      classSubjects: { SS1BC: ['mkt_yor', 'lite_acct', 'irs_crs_comm'] },
+      availability: {},
+      isCompleted: true,
+    },
+    {
+      id: 't2',
+      name: 'Teacher Two',
+      username: 't2',
+      recoveryCode: 'R2',
+      subjectsTaught: ['mkt_yor', 'lite_acct', 'irs_crs_comm'],
+      assignedClasses: ['SS1BC'],
+      classSubjects: { SS1BC: ['mkt_yor', 'lite_acct', 'irs_crs_comm'] },
+      availability: {},
+      isCompleted: true,
+    },
+    {
+      id: 't3',
+      name: 'Teacher Three',
+      username: 't3',
+      recoveryCode: 'R3',
+      subjectsTaught: ['mkt_yor', 'lite_acct', 'irs_crs_comm'],
+      assignedClasses: ['SS1BC'],
+      classSubjects: { SS1BC: ['mkt_yor', 'lite_acct', 'irs_crs_comm'] },
+      availability: {},
+      isCompleted: true,
+    },
+    {
+      id: 't4',
+      name: 'Teacher Four',
+      username: 't4',
+      recoveryCode: 'R4',
+      subjectsTaught: ['irs_crs_comm'],
+      assignedClasses: ['SS1BC'],
+      classSubjects: { SS1BC: ['irs_crs_comm'] },
+      availability: {},
+      isCompleted: true,
+    },
+  ];
 
+  // Valid: MKT/YOR (2), LITE/ACCT (2), IRS/CRS/COMM (3) -> 0 clashes!
+  const validGrid: TimetableGrid = {
+    SS1BC: {
+      0: {
+        0: { subjectId: 'mkt_yor', teacherId: 't1', teacherIds: ['t1', 't2'] },
+        1: { subjectId: 'lite_acct', teacherId: 't1', teacherIds: ['t1', 't2'] },
+        2: { subjectId: 'irs_crs_comm', teacherId: 't1', teacherIds: ['t1', 't2', 't3'] },
+      },
+    },
+  };
+  assert.equal(findTimetableClashes(validGrid, ALL_CLASSES, teachers, catalog).hasClashes, false);
+
+  // Overbooked: 3 on MKT/YOR, 3 on LITE/ACCT, 4 on IRS/CRS/COMM -> 3 extraclash errors!
+  const overbookedGrid: TimetableGrid = {
+    SS1BC: {
+      0: {
+        0: { subjectId: 'mkt_yor', teacherId: 't1', teacherIds: ['t1', 't2', 't3'] },
+        1: { subjectId: 'lite_acct', teacherId: 't1', teacherIds: ['t1', 't2', 't3'] },
+        2: { subjectId: 'irs_crs_comm', teacherId: 't1', teacherIds: ['t1', 't2', 't3', 't4'] },
+      },
+    },
+  };
+  const overRes = findTimetableClashes(overbookedGrid, ALL_CLASSES, teachers, catalog);
+  assert.equal(overRes.extraclashMultiTeacher.length, 3);
+
+  // Interclash still strictly enforced when a co-teacher is busy in another class at same period!
+  const interClashGrid: TimetableGrid = {
+    SS1BC: {
+      0: {
+        2: { subjectId: 'irs_crs_comm', teacherId: 't1', teacherIds: ['t1', 't2', 't3'] },
+      },
+    },
+    SS2BC: {
+      0: {
+        2: { subjectId: 'mkt_yor', teacherId: 't3', teacherIds: ['t3'] },
+      },
+    },
+  };
+  const interRes = findTimetableClashes(interClashGrid, ALL_CLASSES, teachers, catalog);
+  assert.equal(interRes.interclashes.length, 1);
+
+  // teacherAutoBind allows 3rd teacher onto IRS/CRS/COMM while skipping 3rd on MKT/YOR
+  const bindRes = bindTeacherToTimetableGrid({
+    grid: {
+      SS1BC: {
+        0: {
+          0: { subjectId: 'mkt_yor', teacherId: 't1', teacherIds: ['t1', 't2'] },
+          2: { subjectId: 'irs_crs_comm', teacherId: 't1', teacherIds: ['t1', 't2'] },
+        },
+      },
+    },
+    teacher: teachers[2],
+    classes: ALL_CLASSES,
+    subjects: catalog,
+  });
+  assert.equal(bindRes.updated, true);
+  assert.equal(bindRes.boundSlotsCount, 1);
+  assert.deepEqual(bindRes.grid.SS1BC[0][0].teacherIds, ['t1', 't2']);
+  assert.deepEqual(bindRes.grid.SS1BC[0][2].teacherIds, ['t1', 't2', 't3']);
+
+  // manualPlacement evaluates 3 co-teachers on IRS/CRS/COMM cleanly
+  const evalRes = evaluateManualPlacement({
+    grid: {},
+    classId: 'SS1BC',
+    day: 0,
+    period: 2,
+    subjectId: 'irs_crs_comm',
+    teacherId: 't1',
+    teacherIds: ['t1', 't2', 't3'],
+    classes: ALL_CLASSES,
+    teachers,
+    subjects: catalog,
+  });
+  assert.equal(evalRes.hasCritical, false);
+});

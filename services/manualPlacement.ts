@@ -1,7 +1,7 @@
 import { Availability, Class, Room, Subject, Teacher, TimetableCell, TimetableGrid } from '../types';
 import { DAYS, TIMETABLE_CONFIG } from '../constants';
 import { checkTeacherBusyAtSlot, extractUniqueCellTeacherIds, findTimetableClashes } from './clashDetection';
-import { getEligibleSubjectsForClass, isDualTeacherReligiousSubject, isSubjectEligibleForClass, isTeacherQualifiedForSubject, resolveMaxPerDay } from './curriculum_eligibility';
+import { getEligibleSubjectsForClass, getMaxTeachersPerSubjectSlot, isSubjectEligibleForClass, isTeacherQualifiedForSubject, resolveMaxPerDay } from './curriculum_eligibility';
 
 export type PlacementSeverity = 'CRITICAL' | 'WARNING' | 'INFO';
 
@@ -392,7 +392,8 @@ export function evaluateManualPlacement(input: PlacementEvaluationInput): Placem
   const classObj = classes.find(c => c.id === classId);
   const subject = subjects.find(s => s.id === subjectId);
   const teacher = teacherId && teacherId !== 'SYSTEM' ? teachers.find(t => t.id === teacherId) : undefined;
-  const allowCoTeaching = isDualTeacherReligiousSubject(subject, subjectId);
+  const maxTeachersForSlot = getMaxTeachersPerSubjectSlot(subject, subjectId);
+  const allowCoTeaching = maxTeachersForSlot >= 2;
   const rawCoTeacherIds: string[] = [];
   if (allowCoTeaching) {
     if (Array.isArray(input.teacherIds)) {
@@ -407,7 +408,7 @@ export function evaluateManualPlacement(input: PlacementEvaluationInput): Placem
     }
   }
   const coTeachers = rawCoTeacherIds
-    .slice(0, 1)
+    .slice(0, Math.max(0, maxTeachersForSlot - 1))
     .map(id => teachers.find(t => t.id === id))
     .filter((t): t is Teacher => Boolean(t));
   const evaluatedTeachers = [teacher, ...coTeachers].filter((t): t is Teacher => Boolean(t));
