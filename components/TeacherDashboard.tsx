@@ -2590,14 +2590,17 @@ export const TeacherDashboard: React.FC<Props> = ({ onLogout }) => {
                         {scheduleSummary.clashes.length === 1 ? 'Clash Detected' : 'Clashes Detected'} in Your Personal Schedule
                       </span>
                     </div>
-                    <ul className="space-y-1 text-xs font-medium pl-6 list-disc">
+                    <ul className="space-y-1.5 text-xs font-medium pl-5 list-disc">
                       {scheduleSummary.clashes.map(clash => (
-                        <li key={`${clash.dayIndex}-${clash.periodIndex}`}>
-                          <strong className="font-bold">
-                            {clash.dayName} {clash.periodLabel} (
-                            {clash.kinds.includes('INTER_CLASH') ? 'Interclash' : 'Extra Clash'}):
-                          </strong>{' '}
-                          {clash.messages.join(' ')}
+                        <li key={`${clash.dayIndex}-${clash.periodIndex}`} className="space-y-1">
+                          <div>
+                            <strong className="font-bold">
+                              {clash.dayName} {clash.periodLabel}:
+                            </strong>{' '}
+                            {clash.occurrences.length >= 2
+                              ? clash.occurrences.map(o => `${o.subjectName} (${o.className})`).join('  vs.  ')
+                              : clash.messages.join(' ')}
+                          </div>
                         </li>
                       ))}
                     </ul>

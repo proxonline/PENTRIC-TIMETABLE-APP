@@ -2740,6 +2740,31 @@ app.post('/api/notifications/send-email', requireAuth, async (req, res) => {
   }
 
   const cleanEmail = recipientEmail.trim().toLowerCase();
+  const caller = (req as any).user;
+  const callerRole = String(caller?.role || '').toUpperCase();
+  const isPrivilegedCaller = callerRole === 'ADMIN' || callerRole === 'SUPER_ADMIN' || callerRole === 'DEVELOPER';
+  if (!isPrivilegedCaller) {
+    const knownEmails = new Set<string>();
+    const rawTeachers = Array.isArray(store.keys['ota_teachers_v3'])
+      ? store.keys['ota_teachers_v3']
+      : Object.values(store.keys['ota_teachers_v3'] || {});
+    for (const t of rawTeachers as any[]) {
+      if (typeof t?.contactEmail === 'string' && t.contactEmail.trim()) {
+        knownEmails.add(t.contactEmail.trim().toLowerCase());
+      }
+    }
+    const rawAdmins = Array.isArray(store.keys['ota_admins'])
+      ? store.keys['ota_admins']
+      : Object.values(store.keys['ota_admins'] || {});
+    for (const a of rawAdmins as any[]) {
+      if (typeof a?.email === 'string' && a.email.trim()) {
+        knownEmails.add(a.email.trim().toLowerCase());
+      }
+    }
+    if (!knownEmails.has(cleanEmail)) {
+      return res.status(403).json({ success: false, error: 'You can only send notifications to registered staff email addresses.' });
+    }
+  }
   const rawTitle = typeof title === 'string' && title.trim() ? title.trim() : 'Important Notice';
   const rawMessage = typeof message === 'string' ? message : '';
   const rawDetails = typeof details === 'string' ? details : '';
@@ -3579,6 +3604,38 @@ app.post('/api/teachers/approve', requireAdmin, async (req, res) => {
       ...autoBindResult.changedKeys
     }
   });
+
+  // Dispatch email notification to teacher on approval or rejection (non-blocking)
+  if ((action === 'APPROVE' || action === 'REJECT') && teacher) {
+    const recipientEmail = typeof teacher.contactEmail === 'string' ? teacher.contactEmail.trim().toLowerCase() : '';
+    const optedOut = teacher.preferences?.emailNotifications === false;
+    if (recipientEmail && isValidEmailAddress(recipientEmail) && !optedOut) {
+      const emailTitle = action === 'APPROVE'
+        ? 'Your Faculty Account Has Been Approved'
+        : 'Update on Your Faculty Account';
+      const emailBody = action === 'APPROVE'
+        ? `Hello ${teacher.name || 'Teacher'}, your faculty account has been approved by ${actor}. You can now sign in and view your school timetable.`
+        : `Hello ${teacher.name || 'Teacher'}, your faculty account could not be approved by ${actor}. Reason: ${reason || 'Please contact school administration.'}`;
+      const htmlContent = buildEmailTemplate({
+        title: emailTitle,
+        preheader: emailBody.substring(0, 100),
+        accentColor: action === 'APPROVE' ? '#059669' : '#dc2626',
+        badgeText: action === 'APPROVE' ? 'APPROVED' : 'ACCOUNT UPDATE',
+        heroTitle: emailTitle,
+        mainContentHtml: `<p style="font-size: 14px; color: #334155; line-height: 1.65; margin: 0;">${escapeEmailHtml(emailBody)}</p>`,
+        footerNote: 'You received this update from your school timetable administrator.'
+      });
+      sendEmailMessage({
+        to: recipientEmail,
+        subject: emailTitle,
+        text: emailBody,
+        html: htmlContent,
+        fromName: 'Pentric Notification'
+      }).catch((err: any) => {
+        console.warn('[Email] Teacher approval email skipped:', err?.message || err);
+      });
+    }
+  }
 
   return res.json({
     success: true,
@@ -6448,6 +6505,48 @@ app.post('/api/developer/selective-purge', requireDeveloper, async (req, res) =>
     store.keys['ota_subjects_v2'] = [...ALL_SUBJECTS];
     await syncOtaStoreDocToFirestore('ota_subjects_v2', store.keys['ota_subjects_v2']);
     changedKeys['ota_subjects_v2'] = store.keys['ota_subjects_v2'];
+  } else if (target === 'chat') {
+    store.keys['ota_chat_messages'] = [];
+    await deleteOtaStoreDocFromFirestore('ota_chat_messages');
+    changedKeys['ota_chat_messages'] = [];
+  } else if (target === 'absences') {
+    store.keys['ota_absences_v1'] = [];
+    await syncOtaStoreDocToFirestore('ota_absences_v1', []);
+    changedKeys['ota_absences_v1'] = [];
+  } else if (target === 'requests_only') {
+    store.keys['ota_requests_v2'] = [];
+    await syncOtaStoreDocToFirestore('ota_requests_v2', []);
+    changedKeys['ota_requests_v2'] = [];
+  } else if (target === 'notifications') {
+    store.keys['ota_notifications_v2'] = [];
+    await deleteOtaStoreDocFromFirestore('ota_notifications_v2');
+    changedKeys['ota_notifications_v2'] = [];
+  } else if (target === 'audit_logs') {
+    store.keys['ota_audit_logs_v1'] = [];
+    await deleteOtaStoreDocFromFirestore('ota_audit_logs_v1');
+    changedKeys['ota_audit_logs_v1'] = [];
+  } else if (target === 'history') {
+    store.keys['ota_history_v2'] = [];
+    await deleteOtaStoreDocFromFirestore('ota_history_v2');
+    changedKeys['ota_history_v2'] = [];
+  } else if (target === 'all_app_activity') {
+    store.keys['ota_chat_messages'] = [];
+    store.keys['ota_absences_v1'] = [];
+    store.keys['ota_requests_v2'] = [];
+    store.keys['ota_notifications_v2'] = [];
+    store.keys['ota_audit_logs_v1'] = [];
+    await Promise.all([
+      deleteOtaStoreDocFromFirestore('ota_chat_messages'),
+      syncOtaStoreDocToFirestore('ota_absences_v1', []),
+      syncOtaStoreDocToFirestore('ota_requests_v2', []),
+      deleteOtaStoreDocFromFirestore('ota_notifications_v2'),
+      deleteOtaStoreDocFromFirestore('ota_audit_logs_v1')
+    ]);
+    changedKeys['ota_chat_messages'] = [];
+    changedKeys['ota_absences_v1'] = [];
+    changedKeys['ota_requests_v2'] = [];
+    changedKeys['ota_notifications_v2'] = [];
+    changedKeys['ota_audit_logs_v1'] = [];
   } else if (target === 'logs') {
     store.keys['ota_audit_logs_v1'] = [];
     store.keys['ota_chat_messages'] = [];
@@ -6462,6 +6561,113 @@ app.post('/api/developer/selective-purge', requireDeveloper, async (req, res) =>
 
   broadcastToClients('update', { version: store.version, key: target, changedKeys });
   res.json({ success: true, target });
+});
+
+const DEV_CLEANUP_ALLOWLIST = new Set([
+  'ota_chat_messages',
+  'ota_absences_v1',
+  'ota_requests_v2',
+  'ota_notifications_v2',
+  'ota_audit_logs_v1'
+]);
+
+const toCleanupList = (raw: any): any[] => {
+  if (Array.isArray(raw)) return raw.filter(Boolean);
+  if (raw && typeof raw === 'object') return Object.values(raw).filter(Boolean);
+  return [];
+};
+
+app.get('/api/developer/cleanup-items', requireDeveloper, (_req, res) => {
+  const chat = toCleanupList(store.keys['ota_chat_messages']);
+  const absences = toCleanupList(store.keys['ota_absences_v1']);
+  const requests = toCleanupList(store.keys['ota_requests_v2']);
+  const notifications = toCleanupList(store.keys['ota_notifications_v2']);
+  const auditLogs = toCleanupList(store.keys['ota_audit_logs_v1']);
+  const history = toCleanupList(store.keys['ota_history_v2']);
+
+  res.json({
+    success: true,
+    counts: {
+      chat: chat.length,
+      absences: absences.length,
+      requests: requests.length,
+      notifications: notifications.length,
+      auditLogs: auditLogs.length,
+      history: history.length
+    },
+    items: {
+      ota_chat_messages: chat.slice(-100).reverse().map((m: any) => ({
+        id: String(m.id || ''),
+        title: String(m.senderName || 'Staff Member'),
+        subtitle: String(m.content || m.message || m.text || ''),
+        meta: String(m.senderRole || 'STAFF'),
+        timestamp: Number(m.timestamp || 0)
+      })),
+      ota_absences_v1: absences.slice(0, 100).map((a: any) => ({
+        id: String(a.id || ''),
+        title: String(a.teacherName || 'Teacher'),
+        subtitle: `${a.startDate || ''}${a.endDate ? ` → ${a.endDate}` : ''}${a.reason ? ` · ${a.reason}` : ''}`,
+        meta: String(a.status || 'PENDING'),
+        timestamp: Number(a.timestamp || a.createdAt || 0)
+      })),
+      ota_requests_v2: requests.slice(0, 100).map((r: any) => ({
+        id: String(r.id || ''),
+        title: String(r.teacherName || 'Teacher'),
+        subtitle: String(r.message || r.reason || r.type || 'Schedule request'),
+        meta: String(r.status || 'PENDING'),
+        timestamp: Number(r.timestamp || r.createdAt || 0)
+      })),
+      ota_notifications_v2: notifications.slice(0, 100).map((n: any) => ({
+        id: String(n.id || ''),
+        title: String(n.title || 'Notification'),
+        subtitle: String(n.message || ''),
+        meta: String(n.category || n.type || 'INFO'),
+        timestamp: Number(n.timestamp || 0)
+      })),
+      ota_audit_logs_v1: auditLogs.slice(0, 100).map((l: any) => ({
+        id: String(l.id || ''),
+        title: `${l.actorName || 'System'} · ${l.action || 'LOG'}`,
+        subtitle: String(l.details || ''),
+        meta: String(l.actorRole || 'SYSTEM'),
+        timestamp: Number(l.timestamp || 0)
+      }))
+    }
+  });
+});
+
+app.post('/api/developer/delete-record', requireDeveloper, async (req, res) => {
+  const { key, id } = req.body || {};
+  if (typeof key !== 'string' || !DEV_CLEANUP_ALLOWLIST.has(key)) {
+    return res.status(400).json({ success: false, error: 'Collection is not allowed for individual cleanup.' });
+  }
+  if (typeof id !== 'string' || !id.trim()) {
+    return res.status(400).json({ success: false, error: 'A valid record ID is required.' });
+  }
+  const targetId = id.trim();
+  const currentList = toCleanupList(store.keys[key]);
+  const nextList = currentList.filter((item: any) => String(item?.id || '') !== targetId);
+
+  if (nextList.length === currentList.length) {
+    return res.status(404).json({ success: false, error: 'Record not found.' });
+  }
+
+  store.version = Date.now();
+  store.keys[key] = nextList;
+  if (nextList.length === 0 && (key === 'ota_chat_messages' || key === 'ota_notifications_v2' || key === 'ota_audit_logs_v1')) {
+    await deleteOtaStoreDocFromFirestore(key);
+  } else {
+    await syncOtaStoreDocToFirestore(key, nextList);
+  }
+
+  broadcastToClients('update', {
+    version: store.version,
+    key,
+    item_id: targetId,
+    isDelete: true,
+    changedKeys: { [key]: nextList }
+  });
+
+  return res.json({ success: true, key, deletedId: targetId, remaining: nextList.length });
 });
 
 app.post('/api/developer/force-sync', requireDeveloper, async (req, res) => {

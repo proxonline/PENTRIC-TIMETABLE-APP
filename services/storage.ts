@@ -2021,11 +2021,19 @@ export const storage = {
         }
       }
 
+      const readableType =
+        req.type === 'AUTOMATED_SWAP' || req.type === 'SWAP'
+          ? 'Period Swap'
+          : req.type === 'OFF_DAY'
+            ? 'Off-Day'
+            : String(req.type || 'Schedule').replace(/_/g, ' ');
+      const readableStatus = req.status === 'APPROVED' ? 'Approved' : req.status === 'REJECTED' ? 'Rejected' : req.status;
+
       storage.addNotification({
         recipientId: req.teacherId,
-        title: `Request ${req.status}`,
-        message: `Your ${req.type} request has been processed.`,
-        details: `Status: ${req.status}. ${req.status === 'APPROVED' ? 'Changes have been applied.' : 'Please contact admin for details.'}`,
+        title: `${readableType} Request ${readableStatus}`,
+        message: `Your ${readableType.toLowerCase()} request has been ${readableStatus.toLowerCase()} by Administration.`,
+        details: `Status: ${readableStatus}. ${req.status === 'APPROVED' ? 'Approved changes have been applied to your timetable.' : 'Please contact Administration if you have questions.'}`,
         type: req.status === 'APPROVED' ? 'SUCCESS' : 'ALERT',
         category: 'REQUEST'
       });
@@ -2255,7 +2263,12 @@ export const storage = {
   },
 
   // --- EMAIL DISPATCH ---
-  sendEmailNotification: async (recipientEmail: string, title: string, message: string) => {
+  sendEmailNotification: async (
+    recipientEmail: string,
+    title: string,
+    message: string,
+    options?: { details?: string; category?: string; recipientName?: string }
+  ) => {
     try {
       const token = memGet(KEYS.AUTH_TOKEN);
       await fetch('/api/notifications/send-email', {
@@ -2264,7 +2277,14 @@ export const storage = {
           'Content-Type': 'application/json',
           ...(token ? { 'Authorization': `Bearer ${token}` } : {})
         },
-        body: JSON.stringify({ recipientEmail, title, message })
+        body: JSON.stringify({
+          recipientEmail,
+          title,
+          message,
+          details: options?.details || '',
+          category: options?.category || 'ACADEMIC NOTICE',
+          recipientName: options?.recipientName || ''
+        })
       });
     } catch (e) {
       console.warn('[Mailer] Could not send email notification:', e);
@@ -2301,11 +2321,21 @@ export const storage = {
     memSet(KEYS.NOTIFICATIONS, JSON.stringify(bounded));
     cloud.pushItem(KEYS.NOTIFICATIONS, newNote.id, newNote);
 
-    if (note.category === 'REQUEST' || note.category === 'TIMETABLE') {
+    const shouldEmail =
+      note.category === 'REQUEST' ||
+      note.category === 'TIMETABLE' ||
+      note.category === 'SYSTEM' ||
+      note.type === 'ALERT' ||
+      note.type === 'SUCCESS';
+    if (shouldEmail && note.recipientId && note.recipientId !== 'ALL') {
       const teachers = storage.getTeachers();
       const teacher = teachers.find(t => t.id === note.recipientId);
       if (teacher && teacher.contactEmail && teacher.preferences?.emailNotifications !== false) {
-        storage.sendEmailNotification(teacher.contactEmail, note.title, note.message);
+        storage.sendEmailNotification(teacher.contactEmail, note.title, note.message, {
+          details: note.details,
+          category: note.type === 'ALERT' ? 'ALERT' : note.category,
+          recipientName: teacher.name
+        });
       }
     }
   },

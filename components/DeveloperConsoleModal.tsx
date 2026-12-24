@@ -211,6 +211,39 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
   const [selectedStoreKey, setSelectedStoreKey] = useState<string | null>(null);
   const [copiedStoreKey, setCopiedStoreKey] = useState<string | null>(null);
 
+  // Safe App Cleanup (Timetable-Preserving)
+  type CleanupCollectionKey =
+    | 'ota_chat_messages'
+    | 'ota_absences_v1'
+    | 'ota_requests_v2'
+    | 'ota_notifications_v2'
+    | 'ota_audit_logs_v1';
+  interface CleanupPreviewItem {
+    id: string;
+    title: string;
+    subtitle: string;
+    meta: string;
+    timestamp: number;
+  }
+  const [cleanupCounts, setCleanupCounts] = useState({
+    chat: 0,
+    absences: 0,
+    requests: 0,
+    notifications: 0,
+    auditLogs: 0,
+    history: 0,
+  });
+  const [cleanupItems, setCleanupItems] = useState<Record<CleanupCollectionKey, CleanupPreviewItem[]>>({
+    ota_chat_messages: [],
+    ota_absences_v1: [],
+    ota_requests_v2: [],
+    ota_notifications_v2: [],
+    ota_audit_logs_v1: [],
+  });
+  const [cleanupTab, setCleanupTab] = useState<CleanupCollectionKey>('ota_chat_messages');
+  const [cleanupLoading, setCleanupLoading] = useState(false);
+  const [confirmCleanupTarget, setConfirmCleanupTarget] = useState<string | null>(null);
+
   // Full Live Firebase Firestore Explorer & Editor
   const [firebaseDocs, setFirebaseDocs] = useState<FirebaseExplorerDoc[]>([]);
   const [firebaseCollectionStats, setFirebaseCollectionStats] = useState<Record<string, { count: number; totalBytes: number }>>({});
@@ -1138,9 +1171,69 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
   };
 
   // Selective Purge
-  const handleSelectivePurge = async (target: 'timetable' | 'teachers' | 'logs' | 'draft' | 'requests') => {
+  type SelectivePurgeTarget =
+    | 'timetable'
+    | 'teachers'
+    | 'logs'
+    | 'draft'
+    | 'requests'
+    | 'chat'
+    | 'absences'
+    | 'requests_only'
+    | 'notifications'
+    | 'audit_logs'
+    | 'history'
+    | 'all_app_activity';
+
+  const loadCleanupItems = async () => {
+    setCleanupLoading(true);
+    try {
+      const res = await fetch('/api/developer/cleanup-items', {
+        headers: devHeaders(false),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        if (data.counts) setCleanupCounts(data.counts);
+        if (data.items) setCleanupItems(data.items);
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      setCleanupLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isOpen && isAuthenticated && activeTab === 'ACTIONS') {
+      loadCleanupItems();
+    }
+  }, [isOpen, isAuthenticated, activeTab]);
+
+  const handleDeleteCleanupRecord = async (key: CleanupCollectionKey, id: string) => {
     setIsLoading(true);
     setErrorMsg('');
+    try {
+      const res = await fetch('/api/developer/delete-record', {
+        method: 'POST',
+        headers: devHeaders(true),
+        body: JSON.stringify({ key, id }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Delete failed');
+      await storage.fetchLatestFromApi(true);
+      await loadCleanupItems();
+      showSuccess('Deleted item without affecting your timetable.');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to delete record.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleSelectivePurge = async (target: SelectivePurgeTarget) => {
+    setIsLoading(true);
+    setErrorMsg('');
+    setConfirmCleanupTarget(null);
     try {
       const res = await fetch('/api/developer/selective-purge', {
         method: 'POST',
@@ -1152,7 +1245,22 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
       await storage.fetchLatestFromApi(true);
       await loadTeachers();
       await fetchTelemetry();
-      showSuccess(`Successfully cleared ${target}.`);
+      await loadCleanupItems();
+      const friendlyNames: Record<SelectivePurgeTarget, string> = {
+        timetable: 'published timetable',
+        draft: 'draft timetable',
+        teachers: 'teachers list',
+        requests: 'requests & absences',
+        logs: 'logs, chat & notifications',
+        chat: 'Staff Room messages',
+        absences: 'Absences & Substitute records',
+        requests_only: 'Requests & Swap tickets',
+        notifications: 'Inbox notifications',
+        audit_logs: 'Audit & Generation logs',
+        history: 'revision history snapshots',
+        all_app_activity: 'all activity data (timetable kept safe)',
+      };
+      showSuccess(`Cleared ${friendlyNames[target]}.`);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Selective purge failed.');
     } finally {
@@ -2254,10 +2362,185 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
                   </div>
                 </div>
 
-                {/* Selective Resets */}
+                {/* Safe App Cleanup (Never Touches Timetable) */}
+                <div className="studio-bento p-5 rounded-2xl space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <label className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <ShieldCheck size={14} className="text-emerald-600 dark:text-emerald-400" />
+                        Safe App Cleanup (Timetable Protected)
+                      </label>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        Delete Staff Room messages, absences, requests, inbox notices, or logs without changing your timetable, classes, subjects, or teachers.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={loadCleanupItems}
+                        disabled={cleanupLoading}
+                        className="studio-btn-ghost px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <RefreshCw size={12} className={cleanupLoading ? 'animate-spin' : ''} />
+                        Refresh
+                      </button>
+                      {confirmCleanupTarget === 'all_app_activity' ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectivePurge('all_app_activity')}
+                            disabled={isLoading}
+                            className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                          >
+                            Confirm Clear All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmCleanupTarget(null)}
+                            className="studio-btn-ghost px-2 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmCleanupTarget('all_app_activity')}
+                          disabled={isLoading}
+                          className="px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 text-[11px] font-bold hover:bg-rose-100 cursor-pointer"
+                        >
+                          Clear All Activity
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Per-Area Clear Buttons with Live Counts */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                    {(
+                      [
+                        { target: 'chat' as const, label: 'Staff Room', count: cleanupCounts.chat },
+                        { target: 'absences' as const, label: 'Absences & Subs', count: cleanupCounts.absences },
+                        { target: 'requests_only' as const, label: 'Requests', count: cleanupCounts.requests },
+                        { target: 'notifications' as const, label: 'Inbox Notices', count: cleanupCounts.notifications },
+                        { target: 'audit_logs' as const, label: 'Audit Logs', count: cleanupCounts.auditLogs },
+                        { target: 'history' as const, label: 'Rev. History', count: cleanupCounts.history },
+                      ]
+                    ).map(card => {
+                      const isConfirming = confirmCleanupTarget === card.target;
+                      return (
+                        <div
+                          key={card.target}
+                          className="rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-900/60 p-2.5 flex flex-col justify-between gap-2"
+                        >
+                          <div>
+                            <div className="text-[11px] font-bold text-slate-700 dark:text-slate-200 truncate">{card.label}</div>
+                            <div className="text-lg font-extrabold font-mono text-slate-900 dark:text-white leading-tight">{card.count}</div>
+                          </div>
+                          {isConfirming ? (
+                            <div className="flex gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleSelectivePurge(card.target)}
+                                disabled={isLoading}
+                                className="flex-1 py-1 rounded-lg bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
+                              >
+                                Clear
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmCleanupTarget(null)}
+                                className="px-1.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-[10px] font-bold cursor-pointer"
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmCleanupTarget(card.target)}
+                              disabled={isLoading || card.count === 0}
+                              className="w-full py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 dark:hover:bg-rose-950/50 text-slate-600 dark:text-slate-300 text-[10px] font-bold transition disabled:opacity-40 cursor-pointer"
+                            >
+                              Clear All
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Browse & Delete Individual Items */}
+                  <div className="border-t border-slate-200/70 dark:border-slate-800/70 pt-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { key: 'ota_chat_messages' as const, label: `Staff Room (${cleanupCounts.chat})` },
+                          { key: 'ota_absences_v1' as const, label: `Absences (${cleanupCounts.absences})` },
+                          { key: 'ota_requests_v2' as const, label: `Requests (${cleanupCounts.requests})` },
+                          { key: 'ota_notifications_v2' as const, label: `Inbox (${cleanupCounts.notifications})` },
+                          { key: 'ota_audit_logs_v1' as const, label: `Audit Logs (${cleanupCounts.auditLogs})` },
+                        ]
+                      ).map(tab => (
+                        <button
+                          key={tab.key}
+                          type="button"
+                          onClick={() => setCleanupTab(tab.key)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                            cleanupTab === tab.key
+                              ? 'bg-blue-600 text-white shadow-xs'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-200/80 dark:border-slate-700/80 divide-y divide-slate-100 dark:divide-slate-800 bg-white/80 dark:bg-slate-900/50 custom-scrollbar">
+                      {(cleanupItems[cleanupTab] || []).length === 0 ? (
+                        <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                          No items in this section.
+                        </div>
+                      ) : (
+                        (cleanupItems[cleanupTab] || []).map(item => (
+                          <div key={item.id} className="px-3 py-2 flex items-start justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <span className="text-xs font-bold text-slate-900 dark:text-white truncate">{item.title}</span>
+                                <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
+                                  {item.meta}
+                                </span>
+                                {item.timestamp > 0 && (
+                                  <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                                    {new Date(item.timestamp).toLocaleDateString()}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate mt-0.5">
+                                {item.subtitle || '(No text)'}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCleanupRecord(cleanupTab, item.id)}
+                              disabled={isLoading}
+                              title="Delete this item"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition shrink-0 cursor-pointer"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Structural Resets */}
                 <div className="studio-bento p-5 rounded-2xl space-y-2.5">
-                  <label className="text-xs font-bold text-slate-700 dark:text-slate-200 block">Selective Data Resets</label>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-200 block">Structural Resets (Affects Schedule / Staff)</label>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                     <button
                       onClick={() => handleSelectivePurge('timetable')}
                       disabled={isLoading}
@@ -2275,28 +2558,12 @@ export const DeveloperConsoleModal: React.FC<DeveloperConsoleModalProps> = ({
                       <span>Discard Draft</span>
                     </button>
                     <button
-                      onClick={() => handleSelectivePurge('requests')}
-                      disabled={isLoading}
-                      className="studio-btn-ghost px-3 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
-                    >
-                      <Clock size={13} className="text-indigo-600 dark:text-indigo-400" />
-                      <span>Clear Requests</span>
-                    </button>
-                    <button
                       onClick={() => handleSelectivePurge('teachers')}
                       disabled={isLoading}
                       className="studio-btn-ghost px-3 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
                     >
                       <Trash2 size={13} className="text-amber-600 dark:text-amber-400" />
                       <span>Clear Teachers</span>
-                    </button>
-                    <button
-                      onClick={() => handleSelectivePurge('logs')}
-                      disabled={isLoading}
-                      className="studio-btn-ghost px-3 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
-                    >
-                      <BookOpen size={13} className="text-slate-600 dark:text-slate-400" />
-                      <span>Clear Logs</span>
                     </button>
                   </div>
                 </div>

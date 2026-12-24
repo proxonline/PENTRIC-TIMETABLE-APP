@@ -371,12 +371,16 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
         return;
       }
 
+      const classLabel = classes.find(c => c.id === classId)?.name || classId;
+      const dayLabel = DAYS[day] || `Day ${day + 1}`;
+      const periodLabel = bellSchedule.periods[period]?.label || `P${period + 1}`;
+
       // Send outcome notification to substitute teacher
       if (subTeacher) {
         storage.addNotification({
           recipientId: subTeacher.id,
           title: 'New Substitution Duty Assigned',
-          message: `You have been assigned as substitute teacher covering class ${classId} on Day ${day + 1}, Period ${period + 1}.`,
+          message: `You have been assigned as substitute teacher covering ${classLabel} on ${dayLabel}, ${periodLabel}.`,
           details: `Substitution coverage assigned by Administration.`,
           type: 'INFO',
           category: 'REQUEST'
@@ -388,7 +392,7 @@ export const AdminDashboard: React.FC<Props> = ({ onLogout }) => {
         storage.addNotification({
           recipientId: previousTeacherId,
           title: 'Substitute Assigned for Your Class',
-          message: `${subTeacher?.name || 'A substitute teacher'} has been assigned to cover your class (${classId}, Day ${day + 1}, Period ${period + 1}).`,
+          message: `${subTeacher?.name || 'A substitute teacher'} has been assigned to cover your class (${classLabel}, ${dayLabel}, ${periodLabel}).`,
           details: `Substitution arranged by Administration.`,
           type: 'INFO',
           category: 'REQUEST'

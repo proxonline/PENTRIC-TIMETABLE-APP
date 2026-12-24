@@ -286,7 +286,7 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                     hasInterclash && hasExtraclash
                       ? 'INTER + EXTRA'
                       : hasInterclash
-                        ? 'INTERCLASH'
+                        ? (interclashClasses.length >= 2 ? `CLASH (${interclashClasses.length})` : 'INTERCLASH')
                         : 'EXTRA CLASH';
                   const roomObj = cell?.roomId ? roomMap.get(cell.roomId) : null;
                   const roomLabel = roomObj ? roomObj.name : cell?.roomId;
@@ -319,7 +319,7 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                     <td
                       key={i}
                       onClick={() => onCellClick && onCellClick(d, col.index!)}
-                      className={`p-1.5 border-r ${d < DAYS.length - 1 ? 'border-b' : ''} min-h-20 h-20 text-center relative last:border-r-0 ${isDark ? darkCellBorder : 'border-slate-200/70'} ${
+                      className={`p-1.5 border-r ${d < DAYS.length - 1 ? 'border-b' : ''} min-h-20 ${hasClash && interclashClasses.length > 1 ? 'align-top' : 'h-20'} text-center relative last:border-r-0 ${isDark ? darkCellBorder : 'border-slate-200/70'} ${
                         onCellClick ? (isDark ? 'cursor-pointer hover:bg-white/5' : 'cursor-pointer hover:bg-blue-50/50') : ''
                       }`}
                     >
@@ -396,36 +396,52 @@ export const TimetableGrid: React.FC<Props> = React.memo(({
                             </div>
                           )}
 
-                          <div className={`font-bold text-[11px] leading-tight truncate ${hasClash || isJambCell ? '' : 'mt-0.5'} ${isWorship ? (isDark ? 'text-amber-200 tracking-wide uppercase' : 'text-amber-800 tracking-wide uppercase') : ''}`}>
-                            {subName}
-                          </div>
-
-                          {cell.subjectId !== 'FREE' && (
-                            <div className="text-[10px] font-semibold opacity-90 font-mono tabular-nums mt-0.5 flex flex-col">
-                              {isWorship ? (
-                                <span className={`text-[9px] font-semibold ${isDark ? 'text-amber-200/80' : 'text-amber-700'}`}>Non-Teaching</span>
-                              ) : interclashClasses.length > 1 ? (
-                                <div className="flex flex-col gap-0.5 text-[9px] leading-tight">
-                                  {interclashClasses.map((occ, idx) => (
-                                    <span key={`${occ.classId}-${occ.subjectId}-${idx}`} className="truncate font-bold">
-                                      {occ.className}: {occ.subjectName}
-                                    </span>
-                                  ))}
+                          {hasClash && interclashClasses.length > 1 ? (
+                            <div className="flex flex-col gap-1 mt-0.5 text-left">
+                              {interclashClasses.map((occ, idx) => (
+                                <div
+                                  key={`${occ.classId}-${occ.subjectId}-${idx}`}
+                                  className={`rounded-md px-1.5 py-1 border ${
+                                    isDark
+                                      ? 'bg-rose-900/50 border-rose-400/40 text-rose-50'
+                                      : 'bg-white/90 border-rose-300 text-rose-950'
+                                  }`}
+                                >
+                                  <div className="text-[10px] font-extrabold leading-tight break-words">
+                                    {occ.subjectName}
+                                  </div>
+                                  <div className={`text-[9px] font-semibold font-mono tabular-nums leading-tight ${isDark ? 'text-rose-200/90' : 'text-rose-700'}`}>
+                                    {occ.className}
+                                  </div>
                                 </div>
-                              ) : (
-                                <>
-                                  <span className="truncate">{displayClass || teacherName}</span>
-                                  {isJambCell && displayClass && teacherName && (
-                                    <span className="text-[9px] opacity-80 truncate">{teacherName}</span>
-                                  )}
-                                  {roomLabel && (
-                                    <span className={`text-[9px] font-bold truncate ${isPurpleDark ? 'text-violet-300' : isDark ? 'text-cyan-300' : 'text-blue-700'}`}>
-                                      {roomLabel}
-                                    </span>
-                                  )}
-                                </>
-                              )}
+                              ))}
                             </div>
+                          ) : (
+                            <>
+                              <div className={`font-bold text-[11px] leading-tight truncate ${hasClash || isJambCell ? '' : 'mt-0.5'} ${isWorship ? (isDark ? 'text-amber-200 tracking-wide uppercase' : 'text-amber-800 tracking-wide uppercase') : ''}`}>
+                                {subName}
+                              </div>
+
+                              {cell.subjectId !== 'FREE' && (
+                                <div className="text-[10px] font-semibold opacity-90 font-mono tabular-nums mt-0.5 flex flex-col">
+                                  {isWorship ? (
+                                    <span className={`text-[9px] font-semibold ${isDark ? 'text-amber-200/80' : 'text-amber-700'}`}>Non-Teaching</span>
+                                  ) : (
+                                    <>
+                                      <span className="truncate">{displayClass || teacherName}</span>
+                                      {isJambCell && displayClass && teacherName && (
+                                        <span className="text-[9px] opacity-80 truncate">{teacherName}</span>
+                                      )}
+                                      {roomLabel && (
+                                        <span className={`text-[9px] font-bold truncate ${isPurpleDark ? 'text-violet-300' : isDark ? 'text-cyan-300' : 'text-blue-700'}`}>
+                                          {roomLabel}
+                                        </span>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </>
                           )}
                         </div>
                       ) : (
